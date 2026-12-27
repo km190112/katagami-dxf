@@ -358,7 +358,8 @@ pub struct Path {
 /// 円弧を、ずれが `tol` 以下の折れ線にするときの本数。
 fn arc_steps(a: &Arc, tol: f64) -> usize {
     let step = 2.0 * (1.0 - (tol / a.r).min(0.5)).acos();
-    (a.sweep.abs() / step).ceil().clamp(1.0, 20_000.0) as usize
+    // 数でない値 (NaN) は 0 になるので、最後にもう一度 1 以上にする
+    ((a.sweep.abs() / step).ceil().clamp(1.0, 20_000.0) as usize).max(1)
 }
 /// 変換で長さがいちばん伸びる倍率。
 fn stretch(m: &Affine) -> f64 {
@@ -531,7 +532,7 @@ impl Path {
         }
         let tol = tol * 0.2 / stretch(m);
         let steps = |s: Seg| s.arc().map_or(1, |a| arc_steps(&a, tol));
-        self.segs().map(steps).sum()
+        self.segs().map(steps).sum::<usize>().max(self.v.len())
     }
     /// 円が円でなくなる変換では、先に細かい折れ線にする。`tol` は変換後の長さ。
     pub fn transform(&self, m: &Affine, tol: f64) -> Path {

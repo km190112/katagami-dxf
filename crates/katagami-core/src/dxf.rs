@@ -573,6 +573,8 @@ impl Reader<'_> {
     fn all(&mut self, list: &[Raw], m: &Affine, depth: usize) {
         for e in list {
             self.visits += 1;
+            // 読み取る手間の分を、読む前に数える。後で読めないと分かる図形も、読むのに時間はかかる
+            self.points += (e.g.len() + e.vertices.len() * 4) / 4;
             if self.full() {
                 return;
             }
@@ -593,7 +595,8 @@ impl Reader<'_> {
             *m
         };
         let add = |s: &mut Self, p: Path, m: &Affine| {
-            if p.v.len() < 2 || !p.v.iter().all(|v| v.p.x.is_finite() && v.p.y.is_finite()) {
+            let real = |v: &Vertex| v.p.x.is_finite() && v.p.y.is_finite() && v.bulge.is_finite();
+            if p.v.len() < 2 || !p.v.iter().all(real) {
                 return;
             }
             // 縦横の倍率が違うと、円弧 1 本が何千もの点になる。作る前に数える
@@ -716,6 +719,14 @@ impl Reader<'_> {
                         .then(&Affine::rotate(e.f(50).to_radians()))
                         .then(&Affine::translate(e.p(10)))
                         .then(&ocs);
+                    // 倍率に数でない値や、とほうもない値が入っている
+                    let p = &place;
+                    if ![p.a, p.b, p.c, p.d, p.e, p.f]
+                        .iter()
+                        .all(|v| v.abs() < 1e12)
+                    {
+                        return self.skip("INSERT");
+                    }
                     self.all(list, &place, depth + 1);
                 }
             }
@@ -1128,6 +1139,41 @@ mod tests {
         let body = format!("0\nSECTION\n2\nENTITIES\n{e}0\nENDSEC\n");
         assert!(many(read(&entities(&body, "4"), None)));
         // 断れても、待たせすぎれば固まったのと同じ
+        assert!(t.elapsed().as_secs() < 15, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn 数でない値を混ぜても_数え漏らさない() {
+        let t = std::time::Instant::now();
+        let read_grid = |vertex: &dyn Fn(usize) -> String, scale: &str| {
+            let mut line = String::from("0\nLWPOLYLINE\n70\n0\n");
+            for i in 0..2000 {
+                line += &vertex(i);
+            }
+            let body = format!(
+                "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nA\n{line}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nA\n42\n{scale}\n70\n500\n71\n500\n0\nENDSEC\n"
+            );
+            read(&entities(&body, "4"), None)
+        };
+        let many = |r| matches!(r, Err(DxfError::Broken(e)) if e.contains("多すぎて"));
+        // 最後の点だけが無限大。読み終わってから捨てる線
+        let last = |i: usize| {
+            let x = if i == 1999 {
+                "inf".to_string()
+            } else {
+                i.to_string()
+            };
+            format!("10\n{x}\n20\n0\n")
+        };
+        assert!(many(read_grid(&last, "1")));
+        // 曲がりが数でない線
+        assert!(many(read_grid(
+            &|i| format!("10\n{i}\n20\n0\n42\nnan\n"),
+            "2"
+        )));
+        // 倍率が数でないブロックは、読めなかった図形として知らせる
+        let r = read_grid(&|i| format!("10\n{i}\n20\n0\n"), "nan").unwrap();
+        assert!(r.paths.is_empty() && r.skipped.len() == 1);
         assert!(t.elapsed().as_secs() < 15, "{:?}", t.elapsed());
     }
 
