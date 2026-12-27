@@ -1,10 +1,10 @@
 import { ScrollView, Palette } from "std-widgets.slint";
-import { App, Cmd, Dialog, Field, Step, Tool, State, Item, JointRow } from "types.slint";
+import { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow } from "types.slint";
 import { Look, Note, Do, Row } from "parts.slint";
-import { ImportPanel, CorrectPanel, ArrangePanel, ShapePanel, OutputPanel } from "panels.slint";
+import { ImportPanel, CorrectPanel, ArrangePanel, ShapePanel, OutputPanel, RecogPanel } from "panels.slint";
 import { Dialogs } from "dialogs.slint";
 
-export { App, Cmd, Dialog, Field, Step, Tool, State, Item, JointRow }
+export { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow }
 
 component StepTab inherits Rectangle {
     in property <Step> step;
@@ -95,7 +95,7 @@ export component MainWindow inherits Window {
                     spacing: 4px;
                     VerticalLayout {
                         alignment: center;
-                        HorizontalLayout {
+                        if !App.s.recog: HorizontalLayout {
                             spacing: 2px;
                             StepTab { no: 1; text: "取り込み"; step: Step.import; }
                             StepTab { no: 2; text: "補正"; step: Step.correct; }
@@ -113,7 +113,8 @@ export component MainWindow inherits Window {
                             Do { text: "やり直す"; cmd: Cmd.redo; enabled: App.s.can-redo; }
                             Do { text: "保存"; cmd: Cmd.save; }
                             Do { text: "別名で保存"; cmd: Cmd.save-as; }
-                            Do { text: "情報"; cmd: Cmd.about; }
+                            Do { text: "設定"; cmd: Cmd.settings-open; enabled: !App.s.recog; }
+                            Do { text: "情報"; cmd: Cmd.about; enabled: !App.s.recog; }
                         }
                     }
                 }
@@ -122,7 +123,8 @@ export component MainWindow inherits Window {
 
             HorizontalLayout {
                 vertical-stretch: 1;
-                Rectangle {
+                // 認識の画面では、左の一覧を出さない
+                if !App.s.recog: Rectangle {
                     width: 196px;
                     background: Look.card;
                     VerticalLayout {
@@ -165,6 +167,9 @@ export component MainWindow inherits Window {
                     background: #e2e6ec;
                     changed width => { App.resized(self.width, self.height); }
                     changed height => { App.resized(self.width, self.height); }
+                    // 拡大率の違うディスプレイへ移ると、幅と高さは同じまま画素の数だけが変わる
+                    property <float> density: 1px / 1phx;
+                    changed density => { App.resized(self.width, self.height); }
                     Image {
                         width: 100%;
                         height: 100%;
@@ -178,7 +183,8 @@ export component MainWindow inherits Window {
                             if (e.kind == PointerEventKind.down) {
                                 App.down(self.mouse-x, self.mouse-y, e.button == PointerEventButton.left ? 0 : 1, e.modifiers.control, e.modifiers.shift);
                             } else if (e.kind == PointerEventKind.move) {
-                                App.moved(self.mouse-x, self.mouse-y, e.modifiers.shift);
+                                // PDF の紙は、Alt か Shift を押している間は吸い付かない
+                                App.moved(self.mouse-x, self.mouse-y, e.modifiers.shift || (App.s.step == Step.output && App.s.out == Out.pdf && e.modifiers.alt));
                             } else {
                                 App.up(self.mouse-x, self.mouse-y);
                             }
@@ -186,6 +192,27 @@ export component MainWindow inherits Window {
                         scroll-event(e) => {
                             App.wheel(self.mouse-x, self.mouse-y, e.delta-y);
                             accept
+                        }
+                    }
+                    // 出力の画面の帯。TouchArea を持たないので、下のシートの操作は遮らない
+                    if App.s.step == Step.output || App.s.recog: Rectangle {
+                        y: 0;
+                        width: 100%;
+                        height: band.preferred-height + 12px;
+                        background: #4a5568;
+                        band := Text {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            y: 6px;
+                            text: App.s.recog
+                                ? "外形の認識の画面です。赤い線を確かめて、右の「この外形で決める」を押してください"
+                                : App.s.out == Out.pdf
+                                ? "紙に印刷する画面です。動くのは紙だけです。形を直すときは「外形・寸法」へ"
+                                : "出力の画面です。部品は動きません。形を直すときは「外形・寸法」へ";
+                            color: white;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -202,11 +229,12 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             alignment: start;
-                            if App.s.step == Step.import: ImportPanel { }
-                            if App.s.step == Step.correct: CorrectPanel { }
-                            if App.s.step == Step.arrange: ArrangePanel { }
-                            if App.s.step == Step.shape: ShapePanel { }
-                            if App.s.step == Step.output: OutputPanel { }
+                            if App.s.recog: RecogPanel { }
+                            if !App.s.recog && App.s.step == Step.import: ImportPanel { }
+                            if !App.s.recog && App.s.step == Step.correct: CorrectPanel { }
+                            if !App.s.recog && App.s.step == Step.arrange: ArrangePanel { }
+                            if !App.s.recog && App.s.step == Step.shape: ShapePanel { }
+                            if !App.s.recog && App.s.step == Step.output: OutputPanel { }
                         }
                     }
                 }

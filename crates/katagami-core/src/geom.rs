@@ -454,6 +454,45 @@ impl Path {
         true
     }
 
+    /// `picked` の点をまとめて消し、残った両側の点をまっすぐつなぐ。
+    /// 消す点がないときと、形が残らないとき (閉じた線は 3 点、開いた線は 2 点を下回る) は None。
+    pub fn remove_all(&self, picked: &[usize]) -> Option<Path> {
+        let n = self.v.len();
+        let mut gone = vec![false; n];
+        for &i in picked {
+            if let Some(g) = gone.get_mut(i) {
+                *g = true;
+            }
+        }
+        let left = gone.iter().filter(|g| !**g).count();
+        if left == n || left < if self.closed { 3 } else { 2 } {
+            return None;
+        }
+        let v = (0..n).filter(|i| !gone[*i]).map(|i| Vertex {
+            p: self.v[i].p,
+            bulge: if gone[(i + 1) % n] {
+                0.0
+            } else {
+                self.v[i].bulge
+            },
+        });
+        Some(Path {
+            v: v.collect(),
+            closed: self.closed,
+        })
+    }
+
+    /// 角を消して直線にする。開いた線の両端は残す。できないときは `remove_all` と同じ。
+    pub fn straighten(&self, picked: &[usize]) -> Option<Path> {
+        let last = self.v.len().checked_sub(1)?;
+        let inner: Vec<usize> = picked
+            .iter()
+            .copied()
+            .filter(|i| self.closed || (*i != 0 && *i != last))
+            .collect();
+        self.remove_all(&inner)
+    }
+
     pub fn segs(&self) -> impl Iterator<Item = Seg> + '_ {
         let n = self.v.len();
         let count = if n < 2 {
@@ -586,6 +625,71 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    fn at(path: &Path) -> Vec<(f64, f64)> {
+        path.v.iter().map(|v| (v.p.x, v.p.y)).collect()
+    }
+
+    /// 100×100 の四角の上の辺と下の辺に、中点を足したもの
+    fn six() -> Path {
+        let xy = [
+            (0.0, 0.0),
+            (50.0, -10.0),
+            (100.0, 0.0),
+            (100.0, 100.0),
+            (50.0, 110.0),
+            (0.0, 100.0),
+        ];
+        Path::poly(xy.map(|(x, y)| pt(x, y)), true)
+    }
+
+    #[test]
+    fn 離れた_2_か所は_それぞれ直線になる() {
+        let p = six().straighten(&[1, 4]).unwrap();
+        assert_eq!(
+            at(&p),
+            [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
+        );
+        assert!(p.closed);
+    }
+
+    #[test]
+    fn 始点をまたぐ範囲と円弧は_まっすぐになる() {
+        let mut p = six();
+        // すべての辺を円弧にする
+        p.v.iter_mut().for_each(|v| v.bulge = 0.3);
+        let s = p.straighten(&[5, 0]).unwrap();
+        assert_eq!(
+            at(&s),
+            [(50.0, -10.0), (100.0, 0.0), (100.0, 100.0), (50.0, 110.0)]
+        );
+        // 消した所をつなぐ辺 (最後の点から始点へ) だけが直線
+        let bulge: Vec<f64> = s.v.iter().map(|v| v.bulge).collect();
+        assert_eq!(bulge, [0.3, 0.3, 0.3, 0.0]);
+    }
+
+    #[test]
+    fn 下限を下回るときと円は_直線にしない() {
+        assert!(six().straighten(&[0, 1, 2]).is_some());
+        assert!(six().straighten(&[0, 1, 2, 3]).is_none());
+        assert!(six().straighten(&[]).is_none());
+        assert!(six().straighten(&[99]).is_none());
+        assert!(Path::circle(pt(0.0, 0.0), 10.0).straighten(&[0]).is_none());
+    }
+
+    #[test]
+    fn 開いた線は_両端を残す() {
+        let open = Path::poly([0.0, 1.0, 2.0, 3.0].map(|x| pt(x, x * x)), false);
+        let s = open.straighten(&[0, 1, 2, 3]).unwrap();
+        assert_eq!(at(&s), [(0.0, 0.0), (3.0, 9.0)]);
+        assert!(open.straighten(&[0, 3]).is_none());
+        // Delete は端も消す
+        assert_eq!(
+            at(&open.remove_all(&[0, 1]).unwrap()),
+            [(2.0, 4.0), (3.0, 9.0)]
+        );
+        assert!(open.remove_all(&[0, 1, 2]).is_none());
     }
 
     #[test]

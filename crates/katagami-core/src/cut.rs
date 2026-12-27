@@ -164,8 +164,49 @@ pub struct Region {
 impl Region {
     /// (閉じた線, 穴か)
     pub fn new<'a>(lines: impl IntoIterator<Item = (&'a Path, bool)>) -> Region {
+        let lines: Vec<(&Path, bool)> = lines
+            .into_iter()
+            .filter(|(p, _)| p.closed && p.v.len() > 1)
+            .collect();
+        // 穴の中にある外形 (島) は、穴を引いた後に足す。一緒に引くと、島が丸ごと消える
+        // (線, 範囲, 面積)。線の多い図面もあるので、範囲で先にふるう
+        let boxed = |p: &'a Path| Some((p, p.bounds()?, p.area().abs()));
+        let holes: Vec<_> = lines
+            .iter()
+            .filter(|l| l.1)
+            .filter_map(|l| boxed(l.0))
+            .collect();
+        let within = |p: &Path, size: f64, o: &(&Path, Rect, f64)| {
+            o.2 > size && o.1.contains(p.v[0].p) && o.0.contains(p.v[0].p)
+        };
+        let islands: Vec<_> = lines
+            .iter()
+            .filter(|l| !l.1)
+            .filter(|l| {
+                let size = l.0.area().abs();
+                holes.iter().any(|h| within(l.0, size, h))
+            })
+            .filter_map(|l| boxed(l.0))
+            .collect();
+        if islands.is_empty() {
+            return Region::flat(lines);
+        }
+        // 島と、島の中にある線をまとめて、同じ決まりで作る
+        let (in_island, rest): (Vec<_>, Vec<_>) = lines.iter().copied().partition(|l| {
+            let size = l.0.area().abs();
+            islands
+                .iter()
+                .any(|i| std::ptr::eq(i.0, l.0) || within(l.0, size, i))
+        });
+        // 外側に何も残らないことはない (島があるのは、穴より外に外形があるとき) が、念のため止める
+        if rest.is_empty() {
+            return Region::flat(in_island);
+        }
+        Region::union(&[Region::new(rest), Region::new(in_island)])
+    }
+    fn flat<'a>(lines: impl IntoIterator<Item = (&'a Path, bool)>) -> Region {
         let (mut outer, mut holes) = (Vec::new(), Vec::new());
-        for (p, hole) in lines.into_iter().filter(|(p, _)| p.closed && p.v.len() > 1) {
+        for (p, hole) in lines {
             if hole {
                 holes.push(ring(p, true))
             } else {
@@ -179,6 +220,52 @@ impl Region {
         };
         Region {
             rings: shapes.into_iter().flatten().collect(),
+        }
+    }
+    /// 多角形をまとめた形。回る向きはそろえるので、どちら回りでもよい。
+    pub fn from_polygons(list: impl IntoIterator<Item = Vec<Pt>>) -> Region {
+        let rings: Vec<Ring> = list
+            .into_iter()
+            .filter(|p| p.len() > 2)
+            .map(|mut p| {
+                let n = p.len();
+                if (0..n).map(|i| p[i].cross(p[(i + 1) % n])).sum::<f64>() < 0.0 {
+                    p.reverse();
+                }
+                p.iter().map(|q| [q.x, q.y]).collect()
+            })
+            .collect();
+        Region::union(&[Region { rings }])
+    }
+    /// この形から `o` を引いた残り。細かいくずは捨てる。
+    pub fn subtract(&self, o: &Region) -> Region {
+        let shapes =
+            self.rings
+                .overlay_as::<i64>(&o.rings, OverlayRule::Difference, FillRule::NonZero);
+        let mut rings: Vec<Ring> = shapes.into_iter().flatten().collect();
+        rings.retain(|r| {
+            let r = Region {
+                rings: vec![r.clone()],
+            };
+            r.area().abs() > 0.05
+        });
+        Region { rings }
+    }
+    /// 画面で塗るための多角形。穴も 1 つの多角形なので、偶奇の規則で塗る。
+    pub fn polygons(&self) -> Vec<Vec<Pt>> {
+        self.rings
+            .iter()
+            .map(|r| r.iter().map(|q| pt(q[0], q[1])).collect())
+            .collect()
+    }
+    /// 原点を基準に、縦横の倍率を掛けた形。
+    pub fn scaled(&self, x: f64, y: f64) -> Region {
+        Region {
+            rings: self
+                .rings
+                .iter()
+                .map(|r| r.iter().map(|q| [q[0] * x, q[1] * y]).collect())
+                .collect(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -227,7 +314,7 @@ impl Region {
         }
     }
     /// 縦 (axis 0: x = c) か横 (axis 1: y = c) の線が、材料の上を通る区間。
-    fn spans(&self, axis: usize, c: f64) -> Vec<(f64, f64)> {
+    pub(crate) fn spans(&self, axis: usize, c: f64) -> Vec<(f64, f64)> {
         let mut at: Vec<f64> = Vec::new();
         for r in &self.rings {
             for i in 0..r.len() {
@@ -292,8 +379,166 @@ pub struct Pieces {
     pub checks: Vec<(String, f64)>,
 }
 
+/// 切れ目で区切った、片ごとの範囲 (始まりと終わり)。
+fn cells(list: &[Joint], min: f64, max: f64) -> Vec<(f64, f64)> {
+    let mut from = min - 1.0;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for j in list {
+        out.push((from, min + j.at + j.overlap / 2.0));
+        from = min + j.at - j.overlap / 2.0;
+    }
+    out.push((from, max + 1.0));
+    out
+}
+
+/// 紙に合わせた、いちばんよい分け方。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Best {
+    /// 使う紙 (向きを決めた幅、高さ)
+    pub paper: (f64, f64),
+    pub x: Vec<Joint>,
+    pub y: Vec<Joint>,
+    /// できる片の数
+    pub count: usize,
+    /// 穴や、くびれた所を横切る量。0 なら横切らない
+    pub crossing: usize,
+}
+
+/// 片の数の上限
+const MAX_PIECES: usize = 200;
+/// 手で決める分け方の、区画の数の上限 (枚数を決めて等分する欄の 50×50 まで)
+const MAX_CELLS: usize = 2500;
+const TOO_MANY: &str = "分ける数が多すぎます。大きい紙にしてください。";
+
+/// 1 方向の切れ目の位置と、合わせ印を付ける前の片が `limit` に収まること。
+fn joints(
+    region: &Region,
+    axis: usize,
+    (origin, len): (f64, f64),
+    limit: f64,
+    overlap: f64,
+) -> Result<Vec<Joint>, String> {
+    let list = suggest_axis(region, axis, origin, len, limit, overlap)?;
+    let fits = cells(&list, 0.0, len).iter().all(|c| {
+        let (from, to) = (c.0.max(0.0), c.1.min(len));
+        to - from <= limit + 1e-6
+    });
+    if fits {
+        Ok(list)
+    } else {
+        // 位置を 0.1 mm に丸めた分だけ、はみ出すことがある
+        suggest_axis(region, axis, origin, len, limit - 0.1, overlap)
+    }
+}
+
+/// `papers` の紙を縦と横の両方で試し、片がいちばん少ない分け方を選ぶ。
+/// 同じ数なら、紙の面積の合計が小さいもの、穴や細い所を横切らないものの順。
+/// `scale` は実測の補正の倍率。`range` より大きい紙は切り詰める。
+pub fn best(
+    region: &Region,
+    papers: &[(f64, f64)],
+    range: (f64, f64),
+    scale: (f64, f64),
+    overlap: f64,
+) -> Result<Best, String> {
+    let b = region.bounds().ok_or("分ける形がありません。")?;
+    let spans = [(b.min.x, b.w()), (b.min.y, b.h())];
+    // 同じ向きと大きさの計算は、1 回で済ませる
+    let mut known: Vec<(usize, u64, Result<Vec<Joint>, String>)> = Vec::new();
+    let mut side = |axis: usize, limit: f64| {
+        let key = limit.to_bits();
+        if let Some(k) = known.iter().find(|k| k.0 == axis && k.1 == key) {
+            return k.2.clone();
+        }
+        let r = joints(region, axis, spans[axis], limit, overlap);
+        known.push((axis, key, r.clone()));
+        r
+    };
+    let mut best: Option<((usize, f64, usize), Best)> = None;
+    let mut reason = None;
+    let turned = papers.iter().flat_map(|p| [*p, (p.1, p.0)]);
+    for paper in turned {
+        let x = side(0, paper.0.min(range.0) / scale.0);
+        let y = side(1, paper.1.min(range.1) / scale.1);
+        let (x, y) = match (x, y) {
+            (Ok(x), Ok(y)) => (x, y),
+            (Err(e), _) | (_, Err(e)) => {
+                reason.get_or_insert(e);
+                continue;
+            }
+        };
+        if (x.len() + 1) * (y.len() + 1) > MAX_PIECES * 4 {
+            reason.get_or_insert(TOO_MANY.into());
+            continue;
+        }
+        let count = count_pieces(
+            region,
+            &cells(&x, b.min.x, b.max.x),
+            &cells(&y, b.min.y, b.max.y),
+        );
+        if count > MAX_PIECES {
+            reason.get_or_insert(TOO_MANY.into());
+            continue;
+        }
+        let crossing =
+            crossing(region, 0, b.min.x, &x, overlap) + crossing(region, 1, b.min.y, &y, overlap);
+        let key = (count, count as f64 * paper.0 * paper.1, crossing);
+        let better = best.as_ref().is_none_or(|(k, _)| {
+            key.0 < k.0
+                || (key.0 == k.0 && (key.1 < k.1 - 1e-6 || (key.1 < k.1 + 1e-6 && key.2 < k.2)))
+        });
+        if better {
+            let found = Best {
+                paper,
+                x,
+                y,
+                count,
+                crossing,
+            };
+            best = Some((key, found));
+        }
+    }
+    best.map(|b| b.1)
+        .ok_or_else(|| reason.unwrap_or_else(|| "使う紙を 1 つ以上選んでください。".into()))
+}
+
+fn count_pieces(region: &Region, cols: &[(f64, f64)], rows: &[(f64, f64)]) -> usize {
+    let mut count = 0;
+    for r in rows {
+        for c in cols {
+            let clip: Vec<Ring> = vec![vec![[c.0, r.0], [c.1, r.0], [c.1, r.1], [c.0, r.1]]];
+            let shapes =
+                region
+                    .rings
+                    .overlay_as::<i64>(&clip, OverlayRule::Intersect, FillRule::NonZero);
+            count += shapes
+                .into_iter()
+                .filter(|s| Region { rings: s.clone() }.area() >= 1.0)
+                .count();
+        }
+    }
+    count
+}
+
+/// 切れ目が、穴をまたぐ回数と、細い所を通る回数。
+fn crossing(region: &Region, axis: usize, origin: f64, list: &[Joint], overlap: f64) -> usize {
+    list.iter()
+        .map(|j| {
+            let s = region.spans(axis, origin + j.at);
+            let narrow = s
+                .iter()
+                .filter(|w| w.1 - w.0 < overlap.max(20.0) * 1.5)
+                .count();
+            s.len().saturating_sub(1) * 2 + narrow
+        })
+        .sum()
+}
+
 /// 入力の間違いを、直し方と一緒に返す。`size` は型紙の幅と高さ。
 pub fn validate(s: &Split, size: (f64, f64)) -> Result<(), String> {
+    if (s.x.len() + 1).saturating_mul(s.y.len() + 1) > MAX_CELLS {
+        return Err(TOO_MANY.into());
+    }
     for (list, len, name, from) in [
         (&s.x, size.0, "左右に分ける", "左端"),
         (&s.y, size.1, "上下に分ける", "下端"),
@@ -361,16 +606,6 @@ pub fn split(
         .bounds()
         .ok_or("分ける形がありません。外形を閉じた線にしてください。")?;
     validate(s, (b.w(), b.h()))?;
-    let cells = |list: &[Joint], min: f64, max: f64| -> Vec<(f64, f64)> {
-        let mut from = min - 1.0;
-        let mut out: Vec<(f64, f64)> = Vec::new();
-        for j in list {
-            out.push((from, min + j.at + j.overlap / 2.0));
-            from = min + j.at - j.overlap / 2.0;
-        }
-        out.push((from, max + 1.0));
-        out
-    };
     let (cols, rows) = (cells(&s.x, b.min.x, b.max.x), cells(&s.y, b.min.y, b.max.y));
     let mut out = Pieces::default();
     // 左上から右へ番号を付ける
@@ -617,6 +852,10 @@ fn suggest_axis(
         return Err(format!(
             "使える大きさ {max:.1} mm に対して、重ね幅 {overlap:.1} mm が大きすぎます。"
         ));
+    }
+    // 位置の表は切れ目の数に比例して大きくなる。作る前に断る
+    if max > 0.0 && len / max > 60.0 {
+        return Err(TOO_MANY.into());
     }
     let count = 2
         + ((len - (max * 2.0 - overlap)) / (max - overlap) - 1e-9)
@@ -1090,5 +1329,193 @@ mod tests {
         let joined = Region::union(&r.list.iter().map(body).collect::<Vec<_>>());
         assert!((joined.area() - 100_000.0).abs() < 1.0);
         assert!(r.list.iter().map(|p| p.no).eq(1..=r.list.len()));
+    }
+
+    fn region(paths: &[(Path, bool)]) -> Region {
+        Region::new(paths.iter().map(|p| (&p.0, p.1)))
+    }
+
+    fn box_of(w: f64, h: f64) -> (Path, bool) {
+        (Path::rect(Rect::new(pt(0.0, 0.0), pt(w, h))), false)
+    }
+
+    const A4: (f64, f64) = (210.0, 297.0);
+    const A3: (f64, f64) = (297.0, 420.0);
+    const RANGE: (f64, f64) = (1500.0, 1200.0);
+
+    fn choose(r: &Region, papers: &[(f64, f64)], scale: f64) -> Best {
+        best(r, papers, RANGE, (scale, scale), 10.0).unwrap()
+    }
+
+    #[test]
+    fn 細長い形は_a3_を選び_片が最少になる() {
+        let r = region(&[box_of(200.0, 500.0)]);
+        let b = choose(&r, &[A4, A3], 1.0);
+        assert_eq!((b.count, b.paper.0.min(b.paper.1)), (2, 210.0), "{b:?}");
+        let only = choose(&r, &[A3], 1.0);
+        assert_eq!(only.count, 2);
+    }
+
+    #[test]
+    fn 縦と横で枚数が変わる形は_少ないほうを選ぶ() {
+        // 横に置いた A4 なら 2 枚、縦だと 3 枚
+        let r = region(&[box_of(580.0, 200.0)]);
+        let b = choose(&r, &[A4], 1.0);
+        assert_eq!((b.count, b.paper), (2, (297.0, 210.0)), "{b:?}");
+    }
+
+    #[test]
+    fn 枚数が同じなら_穴を避ける() {
+        let hole = (Path::circle(pt(200.0, 100.0), 30.0), true);
+        let r = region(&[box_of(400.0, 200.0), hole]);
+        let b = choose(&r, &[A4], 1.0);
+        assert_eq!((b.count, b.crossing), (2, 0), "{b:?}");
+        assert!((b.x[0].at - 200.0).abs() > 30.0, "{b:?}");
+    }
+
+    #[test]
+    fn 補正の倍率を掛けても_片は紙に収まる() {
+        let r = region(&[box_of(880.0, 610.0)]);
+        for scale in [1.0, 1.005] {
+            let b = choose(&r, &[A4, A3], scale);
+            let split = Split {
+                x: b.x.clone(),
+                y: b.y.clone(),
+                paper: b.paper,
+                mark_len: 5.0,
+                mark_count: 2,
+                mark_inset: 20.0,
+            };
+            let pieces = split_of(&r, &split, scale);
+            assert_eq!(pieces.list.len(), b.count);
+            for p in &pieces.list {
+                assert!(p.bounds.w() * scale <= b.paper.0 + 1e-6, "{b:?}");
+                assert!(p.bounds.h() * scale <= b.paper.1 + 1e-6, "{b:?}");
+            }
+            for j in b.x.iter().chain(&b.y) {
+                assert_eq!(j.overlap, 10.0);
+            }
+        }
+    }
+
+    fn split_of(r: &Region, s: &Split, scale: f64) -> Pieces {
+        split(r, s, RANGE, (scale, scale)).unwrap()
+    }
+
+    #[test]
+    fn 一枚に収まる形と_紙が小さすぎる理由() {
+        let r = region(&[box_of(100.0, 250.0)]);
+        let b = choose(&r, &[A4, A3], 1.0);
+        assert!(b.count == 1 && b.x.is_empty() && b.y.is_empty());
+        assert_eq!(b.paper, A4);
+        let e = best(&r, &[(20.0, 20.0)], RANGE, (1.0, 1.0), 10.0).unwrap_err();
+        assert!(e.contains("重ね幅"), "{e}");
+        assert!(best(&r, &[], RANGE, (1.0, 1.0), 10.0).is_err());
+    }
+
+    /// 時間を測る。release で --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn 最適な並びの時間() {
+        let outline: Vec<Pt> = (0..2000)
+            .map(|i| {
+                let a = i as f64 / 2000.0 * std::f64::consts::TAU;
+                let k = 1.0 + 0.1 * (a * 9.0).sin();
+                pt(700.0 * k * a.cos(), 500.0 * k * a.sin())
+            })
+            .collect();
+        let r = region(&[
+            (Path::poly(outline, true), false),
+            (Path::circle(pt(0.0, 0.0), 120.0), true),
+        ]);
+        let papers: Vec<(f64, f64)> = (0..10)
+            .map(|i| (210.0 + 30.0 * i as f64, 297.0 + 40.0 * i as f64))
+            .collect();
+        let start = std::time::Instant::now();
+        let b = choose(&r, &papers, 1.005);
+        println!("{:?} {} 枚 {:?}", start.elapsed(), b.count, b.paper);
+    }
+
+    #[test]
+    fn 穴の中の外形は_分けた片にも残る() {
+        let r = |a: f64, b: f64| Path::rect(Rect::new(pt(a, a), pt(b, b)));
+        // 枠の穴の中に島があり、島の中にも穴と島がある
+        let paths = [
+            (r(0.0, 500.0), false),
+            (r(100.0, 400.0), true),
+            (r(150.0, 350.0), false),
+            (r(200.0, 300.0), true),
+            (r(230.0, 270.0), false),
+        ];
+        let region = Region::new(paths.iter().map(|p| (&p.0, p.1)));
+        let want = 250000.0 - 90000.0 + 40000.0 - 10000.0 + 1600.0;
+        assert!((region.area() - want).abs() < 1.0, "{}", region.area());
+    }
+
+    #[test]
+    fn 回転と反転と補正_1_005_と重ね幅_0_の最適な分け方は_紙に収まり欠けない() {
+        let outer = Path::rect(Rect::new(pt(0.0, 0.0), pt(297.0, 200.0)));
+        let hole = Path::circle(pt(90.0, 80.0), 30.0);
+        let range = (1500.0, 1200.0);
+        let scale = (1.005, 1.005);
+        for (rot, flip) in [(0.0f64, false), (20.0, true), (90.0, false)] {
+            let m = Affine::scale(if flip { -1.0 } else { 1.0 }, 1.0)
+                .then(&Affine::scale(1.0, 0.7))
+                .then(&Affine::rotate(rot.to_radians()));
+            let lines = [outer.transform(&m, 0.01), hole.transform(&m, 0.01)];
+            let region = Region::new([(&lines[0], false), (&lines[1], true)]);
+            let best = best(&region, &[(297.0, 210.0)], range, scale, 0.0).unwrap();
+            let s = Split {
+                x: best.x,
+                y: best.y,
+                paper: best.paper,
+                mark_len: 5.0,
+                mark_count: 2,
+                mark_inset: 10.0,
+            };
+            let pieces = split(&region, &s, range, scale).unwrap();
+            assert_eq!(pieces.list.len(), best.count);
+            let mut area = 0.0;
+            for p in &pieces.list {
+                assert!(
+                    p.bounds.w() * scale.0 <= s.paper.0 + 1e-6,
+                    "{rot} {:?}",
+                    p.bounds
+                );
+                assert!(
+                    p.bounds.h() * scale.1 <= s.paper.1 + 1e-6,
+                    "{rot} {:?}",
+                    p.bounds
+                );
+                area += Region::new(
+                    p.lines
+                        .iter()
+                        .filter(|l| l.0 != Layer::Mark)
+                        .enumerate()
+                        .map(|(i, l)| (&l.1, i > 0 && region_hole(&p.lines[0].1, &l.1))),
+                )
+                .area();
+            }
+            assert!(
+                (area - region.area()).abs() < 1.0,
+                "{rot}: {area} {}",
+                region.area()
+            );
+        }
+    }
+    /// 片の外形の内側にある線は穴
+    fn region_hole(outer: &Path, line: &Path) -> bool {
+        line.area().abs() < outer.area().abs() && outer.contains(line.v[0].p.lerp(line.v[1].p, 0.5))
+    }
+
+    #[test]
+    fn 多すぎる分け方は_計算する前に断る() {
+        let r = region(&[box_of(100_000.0, 100_000.0)]);
+        // 提案は、位置の表を作る前に断る
+        assert!(suggest(&r, (20.0, 20.0), 5.0).is_err());
+        let small = region(&[box_of(400.0, 400.0)]);
+        let many = conf(equal(400.0, 200, 0.0), equal(400.0, 200, 0.0));
+        assert!(validate(&many, (400.0, 400.0)).is_err());
+        assert!(split(&small, &many, (600.0, 400.0), (1.0, 1.0)).is_err());
     }
 }

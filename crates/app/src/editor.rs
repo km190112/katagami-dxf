@@ -1,8 +1,17 @@
 //! 編集の中身。画面の部品には触れないので、テストから直接動かせる。
 
-use crate::{Cmd, Dialog, Field, Step, Tool};
+use crate::{Cmd, Dialog, Field, Out, Step, Tool};
+
+mod config;
+mod paper;
+mod pattern;
+mod recognize;
+pub use recognize::{BUSY, Recog, recog_allows};
+mod sizes;
 use katagami_core::cut::{self, Joint, Split};
-use katagami_core::doc::{Clip, CutLine, Doc, Finish, Id, Image, Label, LineKind, Part, ScaleBy};
+use katagami_core::doc::{
+    Clip, CutLine, Doc, Finish, Id, Image, Label, Line, LineKind, Part, ScaleBy,
+};
 use katagami_core::geom::{Affine, Path, Pt, Rect, pt};
 use katagami_core::output::{self, Job, Options};
 use katagami_core::photo::{Lens, Tilt, order_corners};
@@ -10,10 +19,71 @@ use katagami_core::raster::{Binarize, Field as Bits, Picture, Stroke};
 use katagami_core::store::{self, Settings};
 use katagami_core::view::View;
 use katagami_core::{dxf, fit, input, pdf, photo};
+pub use paper::{PrintView, paper_name};
+pub use pattern::Pending;
 use std::collections::HashMap;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// 出力の画面で、部品や線を変えようとしたときの知らせ
+const FIXED: &str =
+    "出力の画面では部品は変わりません。「切り抜き・配置」か「外形・寸法」で直してください。";
+
+/// 画像・部品・線を変える命令。出力の画面では受け付けない。
+fn changes_shapes(cmd: Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Delete
+            | Cmd::PlaceSource
+            | Cmd::DeleteSource
+            | Cmd::Auto
+            | Cmd::Invert
+            | Cmd::Flatten
+            | Cmd::ClearStrokes
+            | Cmd::Silhouette
+            | Cmd::TiltApply
+            | Cmd::TiltClear
+            | Cmd::Duplicate
+            | Cmd::FlipX
+            | Cmd::FlipY
+            | Cmd::FlipCopy
+            | Cmd::TurnLeft
+            | Cmd::TurnRight
+            | Cmd::Arrange
+            | Cmd::AlignLeft
+            | Cmd::AlignCenter
+            | Cmd::AlignRight
+            | Cmd::AlignTop
+            | Cmd::AlignMiddle
+            | Cmd::AlignBottom
+            | Cmd::FrameToLine
+            | Cmd::Trace
+            | Cmd::TraceAll
+            | Cmd::Holes
+            | Cmd::Round
+            | Cmd::FollowGlobal
+            | Cmd::MeasureAll
+            | Cmd::MeasureSource
+            | Cmd::MeasurePart
+            | Cmd::LineOn
+            | Cmd::LineOff
+            | Cmd::LineKind
+            | Cmd::Straighten
+            | Cmd::PatternAdd
+            | Cmd::PatternOverwrite
+            | Cmd::PatternPlace
+            | Cmd::PatternRemove
+            | Cmd::PatternRemoveYes
+            | Cmd::Smooth
+            | Cmd::Tidy
+            | Cmd::PutRect
+            | Cmd::PutCircle
+            | Cmd::Label
+            | Cmd::LabelDirection
+            | Cmd::LabelOutput
+    )
+}
 
 /// つかめる距離 (画面の画素)
 const REACH: f64 = 9.0;
@@ -45,6 +115,8 @@ pub struct Mods {
 enum Drag {
     None,
     Pan,
+    /// 出力の画面で何もない場所を押した。動かせば画面の移動、動かさなければ選択を外す
+    Blank,
     /// 部品の移動。始めの場所を覚えておく
     Move {
         from: Pt,
@@ -57,6 +129,7 @@ enum Drag {
     },
     /// 点の移動。つかんだ場所とのずれを保つ
     Vertex {
+        i: usize,
         off: Pt,
         on: bool,
     },
@@ -74,6 +147,13 @@ enum Drag {
     Joint {
         x: bool,
         i: usize,
+        on: bool,
+    },
+    /// 紙の移動。始めの場所を覚えておく
+    Sheet {
+        i: usize,
+        from: Pt,
+        start: Pt,
         on: bool,
     },
 }
@@ -94,13 +174,72 @@ pub enum Then {
     Quit,
 }
 
-type MaskKey = (Id, usize, Binarize);
+/// シルエットにした画像。(画像の番号、元の画像、設定、白黒の絵、使ったしきい値)
+type Look = (Id, Arc<Picture>, Binarize, Arc<Picture>, u8);
 type CutKey = (usize, Finish, (f64, f64), Pt);
+/// 鍵の番地が使い回されないように、もとの線の写しも持つ (paper::Contents と同じ理由)
+type CutCache = (CutKey, Arc<Vec<Line>>, Arc<Vec<CutLine>>);
 
 /// 部品ごとの、分割した結果
 pub type Splits = Vec<(Id, Result<cut::Pieces, String>)>;
 
+pub type Trash = std::rc::Rc<dyn Fn(&FilePath) -> Result<(), String>>;
+
+fn default_trash() -> Trash {
+    // テストでは、差し替え忘れても本物のごみ箱に触らない
+    #[cfg(test)]
+    return std::rc::Rc::new(|_: &FilePath| Err("テストでは、ごみ箱に移しません。".into()));
+    #[cfg(not(test))]
+    std::rc::Rc::new(|f: &FilePath| crate::trash::move_to_trash(f))
+}
+
+/// 測る線の向き
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dir {
+    #[default]
+    Free,
+    Flat,
+    Upright,
+    Slant,
+}
+
+/// `o` から測るときの 2 点目。`dir` の向きの線の上で、`q` にいちばん近い所。
+/// `dir` が自由で `shift` を押していれば、水平・垂直・45 度のいちばん近い向きにする。
+fn aimed(o: Pt, q: Pt, dir: Dir, shift: bool) -> Pt {
+    let d = q - o;
+    let dir = match dir {
+        Dir::Free if shift => {
+            let angle = d.y.abs().atan2(d.x.abs()).to_degrees();
+            match angle {
+                a if a < 22.5 => Dir::Flat,
+                a if a > 67.5 => Dir::Upright,
+                _ => Dir::Slant,
+            }
+        }
+        dir => dir,
+    };
+    match dir {
+        Dir::Free => q,
+        Dir::Flat => pt(q.x, o.y),
+        Dir::Upright => pt(o.x, q.y),
+        Dir::Slant => {
+            let t = (d.x.abs() + d.y.abs()) / 2.0;
+            o + pt(t.copysign(d.x), t.copysign(d.y))
+        }
+    }
+}
+
 pub struct Editor {
+    /// 設定画面で開いている項目と、選んでいる登録
+    pub set_tab: usize,
+    pub entry_pick: Option<usize>,
+    pub measure_dir: Dir,
+    /// 2 点目の (向きをそろえた後、指した所)。向きを選び直すときは、指した所からそろえる
+    measure_raw: Option<(Pt, Pt)>,
+    /// 認識し直すと手直しが消えるので、確かめている部品
+    trace_ask: Vec<Id>,
+    /// ソフトと同じ場所の、パターンのフォルダ
+    pub pattern_home: PathBuf,
     pub doc: Doc,
     pub set: Settings,
     /// 設定を変えたので、保存が要る
@@ -114,9 +253,13 @@ pub struct Editor {
     pub path: Option<PathBuf>,
 
     pub step: Step,
+    /// 「点検・出力」で出すもの
+    pub out: Out,
     pub tool: Tool,
     pub dialog: Dialog,
     pub then: Option<Then>,
+    /// 確かめの後で開く作業と一緒に選んだ、ほかのファイルの数
+    pub others: usize,
     pub left_over: Vec<PathBuf>,
     pub pdf: Option<PdfOpen>,
     pub waiting_dxf: Option<(String, Vec<u8>)>,
@@ -125,12 +268,23 @@ pub struct Editor {
     pub source: Option<Id>,
     pub parts: Vec<Id>,
     pub lines: Vec<Id>,
-    pub point: Option<usize>,
+    pub points: Vec<usize>,
+    /// パターンを置くフォルダ。空なら使えない
+    pub pattern_dir: PathBuf,
+    pub patterns: katagami_core::pattern::List,
+    /// 一覧と同じ順の、見本の絵 (SVG の書き方。100×100 の枠)
+    pub pattern_thumbs: Vec<String>,
+    pattern_sel: Option<PathBuf>,
+    patterns_listed: bool,
+    /// 保存先がなくなっていた。画面を描くたびにフォルダを見に行くと、外れた共有フォルダで固まる
+    pub pattern_gone: bool,
+    pub pending: Option<pattern::Pending>,
+    /// ファイルをごみ箱へ移す。テストでは差し替える
+    pub trash: Trash,
     pub draft: Vec<Pt>,
     pub measure: Vec<Pt>,
     pub corners: Vec<Pt>,
     pub hover: Pt,
-    pub mask_on: bool,
     pub only_selected: bool,
     pub square: usize,
     pub square_adjust: bool,
@@ -151,10 +305,17 @@ pub struct Editor {
 
     pub message: String,
     pub alert: bool,
-    masks: Option<(MaskKey, Arc<Picture>, u8)>,
-    cuts: HashMap<Id, (CutKey, Arc<Vec<CutLine>>)>,
+    looks: Vec<Look>,
+    /// 外形の認識の画面の下書き
+    pub recog: Option<Box<Recog>>,
+    cuts: HashMap<Id, CutCache>,
     job: Option<Arc<Job>>,
     split: Option<Arc<Splits>>,
+    /// 選んでいる紙 (PDF の画面)
+    pub sheet: Option<usize>,
+    contents: Option<paper::Contents>,
+    arranged: Option<paper::Arranged>,
+    print_view: Option<Arc<PrintView>>,
 }
 
 fn stem(name: &str) -> String {
@@ -164,9 +325,25 @@ fn stem(name: &str) -> String {
 }
 
 impl Editor {
-    pub fn new(set: Settings) -> Editor {
+    /// 新しい作業。決めてある初期値から始める。
+    pub fn new(mut set: Settings) -> Editor {
+        set.start_new();
+        Editor::keep(set)
+    }
+    /// 今の設定のまま作る。作業を開くときに使う。
+    fn keep(set: Settings) -> Editor {
+        let mut doc = Doc::new(set.sheet);
+        doc.print = set.pdf_default.clone().unwrap_or_default();
+        let only_selected = set.dxf_default.as_ref().is_some_and(|d| d.only_selected);
+        let pattern_dir = set.pattern_dir.clone();
         Editor {
-            doc: Doc::new(set.sheet),
+            set_tab: 0,
+            entry_pick: None,
+            measure_dir: Dir::Free,
+            measure_raw: None,
+            trace_ask: Vec::new(),
+            pattern_home: PathBuf::new(),
+            doc,
             set,
             set_dirty: false,
             undo: vec![],
@@ -176,9 +353,11 @@ impl Editor {
             saved: 0,
             path: None,
             step: Step::Import,
+            out: Out::Dxf,
             tool: Tool::Select,
             dialog: Dialog::None,
             then: None,
+            others: 0,
             left_over: vec![],
             pdf: None,
             waiting_dxf: None,
@@ -186,13 +365,20 @@ impl Editor {
             source: None,
             parts: vec![],
             lines: vec![],
-            point: None,
+            points: Vec::new(),
+            pattern_dir,
+            patterns: Default::default(),
+            pattern_thumbs: Vec::new(),
+            pattern_sel: None,
+            patterns_listed: false,
+            pattern_gone: false,
+            pending: None,
+            trash: default_trash(),
             draft: vec![],
             measure: vec![],
             corners: vec![],
             hover: pt(0.0, 0.0),
-            mask_on: true,
-            only_selected: false,
+            only_selected,
             square: 0,
             square_adjust: false,
             form: [
@@ -224,10 +410,15 @@ impl Editor {
             last_down: None,
             message: String::new(),
             alert: false,
-            masks: None,
+            looks: vec![],
+            recog: None,
             cuts: HashMap::new(),
             job: None,
             split: None,
+            sheet: None,
+            contents: None,
+            arranged: None,
+            print_view: None,
         }
     }
 
@@ -265,7 +456,9 @@ impl Editor {
     fn edit<T>(&mut self, f: impl FnOnce(&mut Doc) -> Result<T, String>) -> Option<T> {
         let before = self.doc.clone();
         self.merge = None;
-        match f(&mut self.doc) {
+        self.let_go();
+        // 保存できない作業になる操作は、その場で断る。後で保存のときに困らないようにする
+        match f(&mut self.doc).and_then(|v| self.doc.check().map(|_| v)) {
             Ok(v) => {
                 self.remember(before);
                 Some(v)
@@ -277,6 +470,15 @@ impl Editor {
             }
         }
     }
+    /// つかんでいる点・紙・つなぎ目を放す。引いている間にキーで番号がずれると、別の物が動く。
+    fn let_go(&mut self) {
+        if matches!(
+            self.drag,
+            Drag::Vertex { .. } | Drag::Sheet { .. } | Drag::Joint { .. }
+        ) {
+            self.drag = Drag::None;
+        }
+    }
     /// スライダーのように続けて変わる物は、元に戻すときに 1 回にまとめる。
     fn edit_run(&mut self, key: Field, f: impl FnOnce(&mut Doc)) {
         let now = Instant::now();
@@ -284,7 +486,12 @@ impl Editor {
             .merge
             .is_some_and(|(k, t)| k == key && now - t < Duration::from_secs(2));
         if same {
+            let before = self.doc.clone();
             f(&mut self.doc);
+            if let Err(e) = self.doc.check() {
+                self.doc = before;
+                self.warn(e);
+            }
             self.touched();
         } else {
             self.edit(|d| {
@@ -297,6 +504,7 @@ impl Editor {
     fn swap_history(&mut self, back: bool) {
         let from = if back { &mut self.undo } else { &mut self.redo };
         let Some(d) = from.pop() else { return };
+        self.points.clear();
         let now = std::mem::replace(&mut self.doc, d);
         if back {
             self.redo.push(now)
@@ -325,6 +533,7 @@ impl Editor {
         let d = &self.doc;
         self.parts.retain(|p| d.part(*p).is_some());
         self.source = self.source.filter(|s| d.source(*s).is_some());
+        self.sheet = self.sheet.filter(|i| *i < d.print.sheets.len());
         let lines: Vec<Id> = self
             .parts
             .first()
@@ -333,7 +542,7 @@ impl Editor {
             .unwrap_or_default();
         self.lines.retain(|l| lines.contains(l));
         let points = self.line().map_or(0, |l| l.v.len());
-        self.point = self.point.filter(|i| *i < points);
+        self.points.retain(|i| *i < points);
         self.cuts.retain(|k, _| d.part(*k).is_some());
     }
 
@@ -373,10 +582,11 @@ impl Editor {
         }
         self.source = self.doc.part(part).map(|p| p.source);
         self.lines.clear();
-        self.point = None;
+        self.points.clear();
         if self.only_selected {
             self.stale();
         }
+        self.sync_print();
     }
 
     // ---- 見え方 ----
@@ -386,33 +596,55 @@ impl Editor {
         self.step == Step::Correct && self.image().is_some()
     }
     pub fn view(&self) -> View {
-        if self.in_image() {
+        if let Some(r) = &self.recog {
+            r.view
+        } else if self.in_image() {
             self.image_view
         } else {
             self.sheet_view
         }
     }
     fn view_mut(&mut self) -> &mut View {
-        if self.in_image() {
-            &mut self.image_view
-        } else {
-            &mut self.sheet_view
+        let image = self.in_image();
+        match &mut self.recog {
+            Some(r) => &mut r.view,
+            None if image => &mut self.image_view,
+            None => &mut self.sheet_view,
         }
     }
     /// 「補正」で見せる画像。四隅を選ぶ間は、傾きを直す前の画像。
-    pub fn shown(&self) -> Option<&Arc<Picture>> {
-        let i = self.image()?;
+    pub fn shown(&mut self) -> Option<Arc<Picture>> {
         if self.tool == Tool::Tilt {
-            i.flat.as_ref()
+            self.image()?.flat.clone()
         } else {
-            i.pic.as_ref()
+            Some(self.look(self.image_id()?)?.0)
         }
     }
     fn whole(&self) -> Rect {
+        if let Some(r) = self.recog_area() {
+            return r.grow((r.w() + r.h()) * 0.02);
+        }
         if self.in_image()
-            && let Some(p) = self.shown()
+            && let Some(i) = self.image()
+            && let Some(p) = if self.tool == Tool::Tilt {
+                i.flat.as_ref()
+            } else {
+                i.pic.as_ref()
+            }
         {
             return p.bounds();
+        }
+        // PDF の画面では、紙と部品が入る範囲
+        if self.printing() {
+            let papers = self.doc.print.sheets.iter();
+            let parts = self.doc.parts.iter().filter(|p| !p.origin);
+            if let Some(r) = papers
+                .map(|s| self.paper_rect(s.rect()))
+                .chain(parts.filter_map(|p| self.doc.bounds(p)))
+                .reduce(Rect::union)
+            {
+                return r;
+            }
         }
         let sheet = Rect::new(pt(0.0, 0.0), pt(self.doc.sheet.0, self.doc.sheet.1));
         self.doc
@@ -457,18 +689,35 @@ impl Editor {
         self.auto_fit = false;
     }
     pub fn go(&mut self, step: Step) {
+        if self.recog.is_some() {
+            return self.warn(BUSY);
+        }
         let was = self.in_image();
         self.step = step;
         self.pick(Tool::Select);
         if was != self.in_image() {
             self.fit();
         }
+        self.sync_print();
+        self.sync_patterns();
     }
     pub fn pick(&mut self, tool: Tool) {
+        if let Some(r) = &mut self.recog {
+            if matches!(tool, Tool::Paint | Tool::Erase | Tool::Select) {
+                // 塗った結果が分かるように、白黒で見せる
+                r.mask |= tool != Tool::Select;
+                self.tool = tool;
+                self.draft.clear();
+                self.drag = Drag::None;
+            } else {
+                self.warn(BUSY);
+            }
+            return;
+        }
         let tilt = self.tool == Tool::Tilt || tool == Tool::Tilt;
         self.tool = tool;
         self.draft.clear();
-        self.point = None;
+        self.points.clear();
         self.drag = Drag::None;
         if tool != Tool::Measure {
             self.measure.clear();
@@ -485,9 +734,6 @@ impl Editor {
         }
         if tilt && self.in_image() {
             self.fit();
-        }
-        if matches!(tool, Tool::Paint | Tool::Erase) {
-            self.mask_on = true;
         }
     }
     /// 前に 2 点で縮尺を決めた画像なら、その 2 点を出して動かせるようにする。
@@ -576,7 +822,7 @@ impl Editor {
                 &stem(name),
                 Image::new(bytes, pic, shot, self.set.bin.clone()),
                 None,
-            );
+            )?;
             let more = if known && !self.set.lenses.is_empty() {
                 "レンズ補正を使うときは「補正」で設定を選んでください。"
             } else {
@@ -634,17 +880,20 @@ impl Editor {
         }
     }
 
-    fn add_picture(&mut self, name: &str, image: Image, mm: Option<f64>) {
+    fn add_picture(&mut self, name: &str, image: Image, mm: Option<f64>) -> Result<(), String> {
         let added = self.edit(|d| {
             let new = d.add_image(name, image, mm);
             d.fits()?;
             Ok(new)
         });
-        if let Some((source, part)) = added {
-            self.select(part, false);
-            self.source = Some(source);
-        }
+        // 足せなかった理由は edit が message に入れる。呼び出し側の「取り込みました」で消さない
+        let Some((source, part)) = added else {
+            return Err(std::mem::take(&mut self.message));
+        };
+        self.select(part, false);
+        self.source = Some(source);
         self.after_import();
+        Ok(())
     }
     fn after_import(&mut self) {
         if self.auto_fit {
@@ -671,8 +920,16 @@ impl Editor {
     pub fn has_clip(&self) -> bool {
         self.clip.is_some()
     }
+    /// 出力の画面では、理由を返して部品を変えさせない。
+    pub fn fixed(&self) -> Result<(), String> {
+        if self.step == Step::Output {
+            return Err(FIXED.into());
+        }
+        Ok(())
+    }
     /// 写し取った部品を、画像・カット線・寸法ごと置く。
     pub fn paste_parts(&mut self) -> Result<(), String> {
+        self.fixed()?;
         let clip = self.clip.clone().ok_or("先に部品をコピーしてください。")?;
         if matches!(self.step, Step::Import | Step::Correct) {
             self.go(Step::Arrange);
@@ -692,6 +949,7 @@ impl Editor {
     }
 
     pub fn paste(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+        self.fixed()?;
         let pic =
             Picture::from_bytes(w, h, rgba).ok_or("貼り付けた画像の大きさが正しくありません。")?;
         let file = store::to_png(w, h, rgba)?;
@@ -706,7 +964,7 @@ impl Editor {
             &format!("貼り付け {n}"),
             Image::new(file, pic, Default::default(), self.set.bin.clone()),
             None,
-        );
+        )?;
         self.say("貼り付けた画像を取り込みました。");
         Ok(())
     }
@@ -784,8 +1042,7 @@ impl Editor {
             name,
             Image::new(file, pic, Default::default(), self.set.bin.clone()),
             mm,
-        );
-        Ok(())
+        )
     }
 
     // ---- 作業ファイル ----
@@ -803,24 +1060,50 @@ impl Editor {
         ));
         Ok(())
     }
+    /// 作業ファイルを開く。一緒に選んだ `others` 個のファイルは開かないので、知らせる。
+    pub fn open_work_with(&mut self, path: &FilePath, others: usize) -> Result<(), String> {
+        self.open_work(path, false)?;
+        if others > 0 {
+            let opened = std::mem::take(&mut self.message);
+            self.warn(format!(
+                "{opened}一緒に選んだ {others} 個のファイルは開いていません。作業を開いた後で、もう一度追加してください。"
+            ));
+        }
+        Ok(())
+    }
     /// 作業ファイルを開く。失敗したら、今の作業は変わらない。
     pub fn open_work(&mut self, path: &FilePath, restored: bool) -> Result<(), String> {
         let bytes = std::fs::read(path)
             .map_err(|_| "作業ファイルを読めませんでした。場所と名前を確かめてください。")?;
         let doc = store::unpack(&bytes)?;
         let (set, size) = (self.set.clone(), self.size);
+        let (pattern_dir, trash) = (self.pattern_dir.clone(), self.trash.clone());
+        // コピーした部品は、開いた別の作業にも貼れる
+        let clip = self.clip.take().map(Clip::detached);
+        // 変更の番号は戻さない。戻すと、前の作業と同じ番号の変更が自動保存されない
+        let rev = self.rev + 1;
+        let (home, measure_dir) = (self.pattern_home.clone(), self.measure_dir);
         *self = Editor {
+            pattern_home: home,
+            measure_dir,
+            rev,
+            saved: rev,
             doc,
             size,
-            ..Editor::new(set)
+            clip,
+            pattern_dir,
+            trash,
+            ..Editor::keep(set)
         };
         self.step = if self.doc.parts.iter().any(|p| !p.lines.is_empty()) {
             Step::Shape
         } else {
             Step::Arrange
         };
+        self.sync_patterns();
         if restored {
-            self.rev = 1;
+            // まだどのファイルにも保存していない扱いにする
+            self.rev += 1;
             self.say("前に終わったときの作業を戻しました。名前を付けて保存してください。");
         } else {
             self.path = Some(path.into());
@@ -859,13 +1142,13 @@ impl Editor {
             self.doc.scale_of(p),
             p.pivot,
         );
-        if let Some((k, v)) = self.cuts.get(&id)
+        if let Some((k, _, v)) = self.cuts.get(&id)
             && *k == key
         {
             return v.clone();
         }
         let v = Arc::new(self.doc.finished(p));
-        self.cuts.insert(id, (key, v.clone()));
+        self.cuts.insert(id, (key, p.lines.clone(), v.clone()));
         v
     }
     /// 広げた後の外形の幅と高さ (mm)。広げていなければ None。
@@ -936,18 +1219,29 @@ impl Editor {
         self.split = Some(s.clone());
         s
     }
-    /// 白黒にした画像と、使ったしきい値。
-    pub fn mask(&mut self) -> Option<(Arc<Picture>, u8)> {
-        let id = self.image_id()?;
+    /// 画像の見た目と、シルエットのしきい値。同じ設定なら作り直さない。
+    pub fn look(&mut self, id: Id) -> Option<(Arc<Picture>, Option<u8>)> {
         let i = self.doc.source(id)?.image.as_ref()?;
-        let pic = i.pic.as_ref()?;
-        let key = (id, Arc::as_ptr(pic) as usize, i.bin.clone());
-        if self.masks.as_ref().is_none_or(|m| m.0 != key) {
-            let f = Bits::new(pic, &i.bin, None)?;
+        let pic = i.pic.clone()?;
+        let Some(set) = i.silhouette.clone() else {
+            self.looks.retain(|l| l.0 != id);
+            return Some((pic, None));
+        };
+        let same = |l: &Look| l.0 == id && Arc::ptr_eq(&l.1, &pic) && l.2 == set;
+        if !self.looks.iter().any(same) {
+            let f = Bits::new(&pic, &set, None)?;
             let shown = Arc::new(Picture::new(pic.w(), pic.h(), f.mask())?);
-            self.masks = Some((key, shown, f.threshold));
+            self.looks.retain(|l| l.0 != id);
+            self.looks
+                .push((id, pic.clone(), set.clone(), shown, f.threshold));
         }
-        self.masks.as_ref().map(|m| (m.1.clone(), m.2))
+        let l = self.looks.iter().find(|l| same(l))?;
+        Some((l.3.clone(), Some(l.4)))
+    }
+    /// 「補正」で見ている画像の、シルエットの絵としきい値。
+    pub fn look_of_image(&mut self) -> Option<(Arc<Picture>, u8)> {
+        let (pic, t) = self.look(self.image_id()?)?;
+        Some((pic, t?))
     }
 
     // ---- マウス ----
@@ -969,7 +1263,17 @@ impl Editor {
         self.hover = q;
         let near = REACH / self.view().zoom;
         self.drag = Drag::None;
+        if self.recog.is_some() {
+            if matches!(self.tool, Tool::Paint | Tool::Erase) {
+                self.draft = vec![q];
+                self.drag = Drag::Brush;
+            } else {
+                self.drag = Drag::Pan;
+            }
+            return;
+        }
         match self.tool {
+            Tool::Select if self.printing() => self.down_paper(q),
             Tool::Select if self.in_image() => self.drag = Drag::Pan,
             Tool::Select => self.down_select(q, near, mods),
             Tool::Lines => match self.line_at(q, near) {
@@ -984,7 +1288,8 @@ impl Editor {
                     };
                 }
             },
-            Tool::Points => self.down_points(q, near, double),
+            Tool::Points => self.down_points(q, near, double, mods.ctrl || mods.shift),
+            Tool::AddPoint => self.down_add_point(q, near),
             Tool::CropRect | Tool::CropFree | Tool::Rect | Tool::Circle => {
                 self.draft = vec![q];
                 self.drag = Drag::Draw { from: q };
@@ -1006,6 +1311,14 @@ impl Editor {
                     if self.measure.len() >= 2 {
                         self.measure.clear();
                     }
+                    let q = match self.measure.first() {
+                        Some(o) => {
+                            let got = aimed(*o, q, self.measure_dir, mods.shift);
+                            self.measure_raw = Some((got, q));
+                            got
+                        }
+                        None => q,
+                    };
                     self.measure.push(q);
                     self.drag = Drag::Measure(self.measure.len() - 1);
                 }
@@ -1026,7 +1339,10 @@ impl Editor {
     }
 
     fn down_select(&mut self, q: Pt, near: f64, mods: Mods) {
-        if self.step == Step::Output
+        // 出力の画面で動かせるのは、DXF の分ける線だけ
+        let fixed = self.step == Step::Output;
+        if fixed
+            && self.out == Out::Dxf
             && let Some((x, i)) = self.joint_at(q, near)
         {
             self.drag = Drag::Joint { x, i, on: false };
@@ -1061,6 +1377,10 @@ impl Editor {
                 if mods.ctrl || mods.shift || !self.parts.contains(&id) {
                     self.select(id, mods.ctrl || mods.shift);
                 }
+                if fixed {
+                    self.drag = Drag::Pan;
+                    return;
+                }
                 let start = self
                     .parts
                     .iter()
@@ -1072,6 +1392,13 @@ impl Editor {
                     on: false,
                 };
             }
+            None if fixed => {
+                self.drag = if mods.ctrl || mods.shift {
+                    Drag::Pan
+                } else {
+                    Drag::Blank
+                };
+            }
             None => {
                 self.drag = Drag::Band {
                     from: q,
@@ -1081,38 +1408,130 @@ impl Editor {
         }
     }
 
-    fn down_points(&mut self, q: Pt, near: f64, double: bool) {
-        let hit = self.vertex_at(q, near);
-        if let Some(i) = hit {
-            self.point = Some(i);
-            let v = self.line().and_then(|l| l.v.get(i)).map(|v| v.p);
-            if let (Some(m), Some(v)) = (self.part().map(|p| self.doc.to_sheet(p)), v) {
-                self.drag = Drag::Vertex {
-                    off: m.apply(v) - q,
-                    on: false,
-                };
+    fn down_points(&mut self, q: Pt, near: f64, double: bool, add: bool) {
+        if let Some(i) = self.vertex_at(q, near) {
+            if add {
+                // Ctrl か Shift は、足す・外す
+                match self.points.iter().position(|p| *p == i) {
+                    Some(k) => drop(self.points.remove(k)),
+                    None => self.points.push(i),
+                }
+                return;
             }
+            if !self.points.contains(&i) {
+                self.points = vec![i];
+            }
+            self.grab(i, q, false);
             return;
         }
         let Some((part, line)) = self.line_at(q, near) else {
-            self.point = None;
+            if !add {
+                self.points.clear();
+            }
+            if !self.lines.is_empty() {
+                self.drag = Drag::Band { from: q, add };
+            }
             return;
         };
         if self.lines != [line] || self.parts.first() != Some(&part) {
             self.pick_line(part, line, false);
-        } else if double && let Some(at) = self.back(part, q) {
-            let i = self.edit(|d| {
-                let mut new = None;
-                d.change_line(part, line, |p| {
-                    let mut p = p.clone();
-                    new = p.insert_near(at);
-                    p
-                });
-                new.ok_or("点を足せませんでした。".into())
-            });
-            self.point = i;
+        } else if double && let Some(i) = self.insert_point(part, line, q) {
+            self.points = vec![i];
             self.say("点を足しました。そのまま動かせます。");
         }
+    }
+
+    /// 「角を足す」。線の上を押すと点が増え、そのまま引くと動く。
+    fn down_add_point(&mut self, q: Pt, near: f64) {
+        if let Some(i) = self.vertex_at(q, near) {
+            self.points = vec![i];
+            self.grab(i, q, false);
+            return;
+        }
+        let Some((part, line)) = self.line_at(q, near) else {
+            self.warn("線の上をクリックしてください。");
+            return;
+        };
+        if self.lines != [line] || self.parts.first() != Some(&part) {
+            self.pick_line(part, line, false);
+        }
+        if let Some(i) = self.insert_point(part, line, q) {
+            self.points = vec![i];
+            // 足すのと動かすのは、1 回で元に戻せる
+            self.grab(i, q, true);
+            self.say("点を足しました。そのままドラッグで動かせます。");
+        }
+    }
+
+    fn grab(&mut self, i: usize, q: Pt, on: bool) {
+        let v = self.line().and_then(|l| l.v.get(i)).map(|v| v.p);
+        if let (Some(m), Some(v)) = (self.part().map(|p| self.doc.to_sheet(p)), v) {
+            let off = m.apply(v) - q;
+            self.drag = Drag::Vertex { i, off, on };
+        }
+    }
+
+    fn insert_point(&mut self, part: Id, line: Id, q: Pt) -> Option<usize> {
+        let at = self.back(part, q)?;
+        self.edit(|d| {
+            let mut new = None;
+            d.change_line(part, line, |p| {
+                let mut p = p.clone();
+                new = p.insert_near(at);
+                p
+            });
+            new.ok_or("点を足せませんでした。".into())
+        })
+    }
+
+    /// 選んでいる線の点のうち、囲みの中の物を選ぶ
+    fn band_points(&mut self, r: Rect) {
+        let Some(p) = self.part() else { return };
+        let m = self.doc.to_sheet(p);
+        let Some(l) = self.line() else { return };
+        let hits: Vec<usize> =
+            l.v.iter()
+                .enumerate()
+                .filter(|(i, v)| r.contains(m.apply(v.p)) && !self.points.contains(i))
+                .map(|(i, _)| i)
+                .collect();
+        self.points.extend(hits);
+    }
+
+    fn straighten(&mut self) {
+        let (Some(part), Some(line), Some(path)) = (
+            self.parts.first().copied(),
+            self.lines.first().copied(),
+            self.line(),
+        ) else {
+            self.warn("直す線をクリックしてから、点を囲んで選んでください。");
+            return;
+        };
+        if self.points.is_empty() {
+            self.warn("直線にする点を、囲んで選んでください。");
+            return;
+        }
+        let Some(new) = path.straighten(&self.points) else {
+            let ends = !path.closed
+                && self
+                    .points
+                    .iter()
+                    .all(|i| *i == 0 || *i + 1 == path.v.len());
+            self.warn(if path.closed && path.v.len() == 2 {
+                "円は直線にできません。"
+            } else if ends {
+                "開いた線の両端は残します。間の点を選んでください。"
+            } else {
+                "これ以上点を消すと、形がなくなります。閉じた線は 3 点、開いた線は 2 点が必要です。"
+            });
+            return;
+        };
+        self.edit(|d| {
+            d.change_line(part, line, |_| new);
+            Ok(())
+        });
+        self.points.clear();
+        self.say("角を消して直線にしました。");
     }
 
     pub fn moved(&mut self, at: Pt, shift: bool) {
@@ -1127,11 +1546,23 @@ impl Editor {
             | Drag::Vertex { on: false, .. }
             | Drag::Rotate { on: false, .. }
             | Drag::Joint { on: false, .. }
+            | Drag::Sheet { on: false, .. }
+            | Drag::Blank
                 if still => {}
             Drag::None => {}
-            Drag::Pan => {
+            Drag::Pan | Drag::Blank => {
+                self.drag = Drag::Pan;
                 self.view_mut().pan(step);
                 self.auto_fit = false;
+            }
+            Drag::Sheet { i, from, start, on } => {
+                self.drag = Drag::Sheet {
+                    i,
+                    from,
+                    start,
+                    on: true,
+                };
+                self.drag_paper(i, from, start, q, shift, on);
             }
             Drag::Move { from, start, on } => {
                 let mut d = q - from;
@@ -1154,12 +1585,10 @@ impl Editor {
                     on: true,
                 };
             }
-            Drag::Vertex { off, on } => {
-                let (Some(part), Some(line), Some(i)) = (
-                    self.parts.first().copied(),
-                    self.lines.first().copied(),
-                    self.point,
-                ) else {
+            Drag::Vertex { i, off, on } => {
+                let (Some(part), Some(line)) =
+                    (self.parts.first().copied(), self.lines.first().copied())
+                else {
                     return;
                 };
                 let Some(u) = self.back(part, q + off) else {
@@ -1168,10 +1597,12 @@ impl Editor {
                 self.begin(on);
                 self.doc.change_line(part, line, |p| {
                     let mut p = p.clone();
-                    p.v[i].p = u;
+                    if let Some(v) = p.v.get_mut(i) {
+                        v.p = u;
+                    }
                     p
                 });
-                self.drag = Drag::Vertex { off, on: true };
+                self.drag = Drag::Vertex { i, off, on: true };
             }
             Drag::Rotate { from, rot, on } => {
                 let Some(id) = self.parts.first().copied() else {
@@ -1207,13 +1638,20 @@ impl Editor {
             }
             Drag::Measure(i) => {
                 let other = self.measure.get(1 - i.min(1)).copied();
-                self.measure[i] = match other {
-                    Some(o) if shift && (q.x - o.x).abs() > (q.y - o.y).abs() => pt(q.x, o.y),
-                    Some(o) if shift => pt(o.x, q.y),
-                    _ => q,
-                };
+                let dir = self.measure_dir;
+                // 引いている間にキーで消えることがある
+                if let Some(m) = self.measure.get_mut(i) {
+                    *m = other.map_or(q, |o| aimed(o, q, dir, shift));
+                    if i == 1 {
+                        self.measure_raw = Some((*m, q));
+                    }
+                }
             }
-            Drag::Corner(i) => self.corners[i] = q,
+            Drag::Corner(i) => {
+                if let Some(c) = self.corners.get_mut(i) {
+                    *c = q;
+                }
+            }
             Drag::Brush => self.draft.push(q),
             Drag::Joint { x, i, on } => {
                 let Some(id) = self.parts.first().copied() else {
@@ -1270,6 +1708,12 @@ impl Editor {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Band { from, add } => self.band(Rect::new(from, q), add),
             Drag::Draw { .. } => self.finish_draft(),
+            Drag::Blank if self.printing() => self.sheet = None,
+            Drag::Blank => {
+                self.parts.clear();
+                self.lines.clear();
+                self.stale();
+            }
             Drag::Brush => {
                 let r = input::number(&self.form(Field::Brush))
                     .unwrap_or(20.0)
@@ -1280,16 +1724,7 @@ impl Editor {
                     radius: r,
                     paint: self.tool == Tool::Paint,
                 };
-                if let Some(id) = self.image_id() {
-                    self.edit(|d| {
-                        let i = d
-                            .source_mut(id)
-                            .and_then(|s| s.image.as_mut())
-                            .ok_or("画像がありません。")?;
-                        i.bin.strokes.push(stroke);
-                        Ok(())
-                    });
-                }
+                self.recog_stroke(stroke);
             }
             _ => {}
         }
@@ -1303,6 +1738,12 @@ impl Editor {
     }
     fn band(&mut self, r: Rect, add: bool) {
         let click = r.w().max(r.h()) * self.sheet_view.zoom < 4.0;
+        if self.tool == Tool::Points {
+            if !click {
+                self.band_points(r);
+            }
+            return;
+        }
         if self.tool == Tool::Lines {
             // 囲みの中に全体が入った線を選ぶ
             let inside = |d: &Doc, p: &Part| -> Vec<Id> {
@@ -1395,7 +1836,7 @@ impl Editor {
         if self.parts != [part] {
             self.select(part, false);
         }
-        self.point = None;
+        self.points.clear();
         if !add {
             self.lines = vec![line];
         } else if self.lines.contains(&line) {
@@ -1616,29 +2057,37 @@ impl Editor {
             Ok(())
         });
     }
-    fn bin(&mut self, f: impl FnOnce(&mut Binarize)) {
+    /// シルエットの設定を変える。画像の見た目だけが変わる。
+    fn silhouette_edit(&mut self, f: impl FnOnce(&mut Binarize)) {
         let Some(id) = self.image_id() else {
             return self.warn("先に画像を選んでください。");
         };
         self.edit(|d| {
-            f(&mut d
-                .source_mut(id)
-                .and_then(|s| s.image.as_mut())
-                .ok_or("画像がありません。")?
-                .bin);
+            let i = d.source_mut(id).and_then(|s| s.image.as_mut());
+            if let Some(b) = i.ok_or("画像がありません。")?.silhouette.as_mut() {
+                f(b);
+            }
             Ok(())
         });
-        self.keep_bin();
     }
-    /// しきい値などを、次に開く画像でも使う。
-    fn keep_bin(&mut self) {
-        if let Some(b) = self.image().map(|i| Binarize {
-            strokes: vec![],
-            ..i.bin.clone()
-        }) {
-            self.set.bin = b;
-            self.set_dirty = true;
-        }
+    fn silhouette_toggle(&mut self) {
+        let Some(id) = self.image_id() else {
+            return self.warn("先に画像を選んでください。");
+        };
+        self.edit(|d| {
+            let i = d.source_mut(id).and_then(|s| s.image.as_mut());
+            let i = i.ok_or("画像がありません。")?;
+            i.silhouette = match i.silhouette {
+                Some(_) => None,
+                None => Some(Binarize {
+                    strokes: vec![],
+                    ..i.bin.clone()
+                }),
+            };
+            // シルエットの絵も、画素の上限に数える
+            d.fits()?;
+            Ok(())
+        });
     }
     fn settings(&mut self, f: impl FnOnce(&mut Settings)) {
         f(&mut self.set);
@@ -1705,12 +2154,54 @@ impl Editor {
             self.warn(e);
         }
         self.clean();
+        self.sync_print();
+        self.sync_patterns();
     }
 
     fn try_run(&mut self, cmd: Cmd, n: i32) -> Result<(), String> {
         let index = n.max(0) as usize;
         let id = n.max(0) as Id;
+        if self.recog.is_some() || cmd == Cmd::Recognize {
+            return self.recog_command(cmd, index);
+        }
+        // PDF の画面の Delete と Esc は、紙に効く
+        if self.printing() && self.dialog == Dialog::None {
+            if cmd == Cmd::Delete {
+                return self.delete_sheet();
+            }
+            if cmd == Cmd::Cancel {
+                self.sheet = None;
+                return Ok(());
+            }
+        }
+        // Tab キーで後ろのボタンへ移ると、小窓が開いていても押せる。形を変える操作は効かせない
+        if self.dialog != Dialog::None
+            && (matches!(cmd, Cmd::Undo | Cmd::Redo)
+                || changes_shapes(cmd)
+                    && !matches!(cmd, Cmd::PatternOverwrite | Cmd::PatternRemoveYes))
+        {
+            return Ok(());
+        }
+        if changes_shapes(cmd) {
+            self.fixed()?;
+        }
         match cmd {
+            Cmd::OutDxf | Cmd::OutPdf => {
+                self.out = if cmd == Cmd::OutPdf {
+                    Out::Pdf
+                } else {
+                    Out::Dxf
+                };
+                // 切り替える前の知らせは、切り替えた先には当てはまらない
+                self.say("");
+                if cmd == Cmd::OutPdf {
+                    self.sync_print();
+                    if self.step == Step::Output {
+                        self.fit();
+                    }
+                }
+            }
+
             Cmd::Undo => self.swap_history(true),
             Cmd::Redo => self.swap_history(false),
             Cmd::Fit => self.fit(),
@@ -1722,8 +2213,24 @@ impl Editor {
                 self.auto_fit = false;
             }
             Cmd::Delete => self.delete(),
+            Cmd::Straighten => self.straighten(),
+            Cmd::PaperChoice
+            | Cmd::SizeAuto
+            | Cmd::SizeAdd
+            | Cmd::SizeOverwrite
+            | Cmd::SizeRemove
+            | Cmd::SplitBest => self.size_command(cmd, index)?,
+            Cmd::PatternAdd
+            | Cmd::PatternOverwrite
+            | Cmd::PatternPick
+            | Cmd::PatternPlace
+            | Cmd::PatternRemove
+            | Cmd::PatternRemoveYes
+            | Cmd::PatternReload => self.pattern_command(cmd, n)?,
             Cmd::SelectAll => {
-                if matches!(self.tool, Tool::Lines | Tool::Points) {
+                self.let_go();
+                if matches!(self.tool, Tool::Lines | Tool::Points | Tool::AddPoint) {
+                    self.points.clear();
                     self.lines = self
                         .part()
                         .map(|p| p.lines.iter().map(|l| l.id).collect())
@@ -1819,18 +2326,17 @@ impl Editor {
 
             Cmd::Auto => {
                 // 自動をやめるときは、自動で決めた値から始める
-                let now = self.mask().map(|m| m.1);
-                self.bin(|b| {
+                let now = self.look_of_image().map(|l| l.1);
+                self.silhouette_edit(|b| {
                     b.auto = !b.auto;
                     if let (false, Some(t)) = (b.auto, now) {
                         b.threshold = t;
                     }
                 });
             }
-            Cmd::Invert => self.bin(|b| b.invert = !b.invert),
-            Cmd::Flatten => self.bin(|b| b.flatten = !b.flatten),
-            Cmd::Mask => self.mask_on = !self.mask_on,
-            Cmd::ClearStrokes => self.bin(|b| b.strokes.clear()),
+            Cmd::Invert => self.silhouette_edit(|b| b.invert = !b.invert),
+            Cmd::Flatten => self.silhouette_edit(|b| b.flatten = !b.flatten),
+            Cmd::Silhouette => self.silhouette_toggle(),
             Cmd::TiltPaper => {
                 if let Some((_, w, h)) = PAPERS.get(index) {
                     self.put(Field::TiltW, input::show(*w));
@@ -1941,6 +2447,13 @@ impl Editor {
             }
 
             Cmd::Trace | Cmd::TraceAll => self.trace(cmd == Cmd::TraceAll)?,
+            Cmd::RecogReplace | Cmd::RecogKeep => {
+                if self.dialog == Dialog::TraceReplace {
+                    self.dialog = Dialog::None;
+                    let ids = std::mem::take(&mut self.trace_ask);
+                    self.trace_parts(&ids, cmd == Cmd::RecogKeep);
+                }
+            }
             Cmd::Holes => {
                 self.each(|d, id| {
                     let p = d.part_mut(id).ok_or("部品がありません。")?;
@@ -1974,6 +2487,7 @@ impl Editor {
                         .iter_mut()
                         .filter(|l| lines.contains(&l.id))
                     {
+                        let was = (l.on, l.kind);
                         match cmd {
                             Cmd::LineOn => l.on = true,
                             Cmd::LineOff => l.on = false,
@@ -1985,6 +2499,8 @@ impl Editor {
                                 }
                             }
                         }
+                        // 認識した線の使い方を変えたのも、手直しに数える
+                        l.edited |= l.traced && was != (l.on, l.kind);
                     }
                     Ok(())
                 });
@@ -2035,7 +2551,10 @@ impl Editor {
                     .checked_sub(1)
                     .and_then(|i| PAPERS.get(i))
                     .map_or(range, |p| (p.1, p.2));
-                self.settings(|s| s.paper = paper);
+                self.settings(|s| {
+                    s.paper = paper;
+                    s.paper_choice.clear();
+                });
                 if self.part().is_some_and(|p| p.split.is_some()) {
                     self.split_edit(|s| {
                         s.paper = paper;
@@ -2074,8 +2593,31 @@ impl Editor {
                 }
                 Ok(())
             }),
+            Cmd::PrintKind
+            | Cmd::PrintArrange
+            | Cmd::PrintTarget
+            | Cmd::PrintPicture
+            | Cmd::PrintOutline
+            | Cmd::PrintCut
+            | Cmd::PrintLabel
+            | Cmd::PrintNumber
+            | Cmd::PrintFrame
+            | Cmd::PrintCross
+            | Cmd::PrintRuler
+            | Cmd::PrintMaterial
+            | Cmd::SheetTurn
+            | Cmd::SheetA4
+            | Cmd::SheetA3
+            | Cmd::SheetDelete
+            | Cmd::SheetAdd
+            | Cmd::SheetRenumber => self.print_command(cmd, index)?,
             Cmd::GoIssue => {
-                if let Some(at) = self.job().issues.get(index).and_then(|i| i.at) {
+                let found = if self.out == Out::Pdf {
+                    self.print_view().issues.get(index).and_then(|i| i.at)
+                } else {
+                    self.job().issues.get(index).and_then(|i| i.at)
+                };
+                if let Some(at) = found {
                     let r = Rect::new(at, at).grow(40.0);
                     self.sheet_view = View::fit(self.size, r);
                     self.auto_fit = false;
@@ -2124,21 +2666,58 @@ impl Editor {
                 s.materials.retain(|m| m.name != s.material);
                 s.material.clear();
             }),
-            Cmd::MachineDialog => self.dialog = Dialog::Machine,
+            Cmd::MachineDialog
+            | Cmd::SettingsOpen
+            | Cmd::SettingsTab
+            | Cmd::EntryPick
+            | Cmd::EntryAdd
+            | Cmd::EntrySave
+            | Cmd::EntryRemove
+            | Cmd::EntryDefault
+            | Cmd::EntryUse
+            | Cmd::EntryOverwrite
+            | Cmd::SheetChoose
+            | Cmd::KeepDxf
+            | Cmd::KeepPdf
+            | Cmd::PdirDefault
+            | Cmd::ResetAsk => self.config_command(cmd, index)?,
+            Cmd::MeasureDir => {
+                self.measure_dir = [Dir::Free, Dir::Flat, Dir::Upright, Dir::Slant][index.min(3)];
+                if let [a, b] = self.measure[..] {
+                    let raw = match self.measure_raw {
+                        Some((got, raw)) if got == b => raw,
+                        _ => b,
+                    };
+                    let got = aimed(a, raw, self.measure_dir, false);
+                    self.measure_raw = Some((got, raw));
+                    self.measure[1] = got;
+                }
+            }
             Cmd::ResetSettings => {
                 // 測って作った補正は、初期値に戻しても消さない
-                let sheet = Settings::default().sheet;
                 self.settings(|s| {
                     *s = Settings {
                         materials: std::mem::take(&mut s.materials),
                         material: std::mem::take(&mut s.material),
                         lenses: std::mem::take(&mut s.lenses),
+                        sizes: std::mem::take(&mut s.sizes),
                         folder: std::mem::take(&mut s.folder),
+                        ranges: std::mem::take(&mut s.ranges),
+                        range_default: std::mem::take(&mut s.range_default),
+                        sheets: std::mem::take(&mut s.sheets),
+                        sheet_default: std::mem::take(&mut s.sheet_default),
+                        pattern_dir: std::mem::take(&mut s.pattern_dir),
                         ..Settings::default()
-                    }
+                    };
+                    // 大きさは、登録の初期値へ戻す
+                    s.start_new();
                 });
+                let sheet = self.set.sheet;
+                if self.dialog == Dialog::SettingsReset {
+                    self.dialog = Dialog::Settings;
+                }
                 self.sheet(sheet);
-                self.say("設定を初期値に戻しました。材料の補正とレンズの設定は残しています。");
+                self.say("設定を初期値に戻しました。材料の補正・レンズ・登録した大きさ・パターンの保存先は残しています。");
             }
             // ファイルやクリップボードを使う命令は、main.rs で扱う
             Cmd::OpenFiles
@@ -2149,20 +2728,38 @@ impl Editor {
             | Cmd::LensPhotos
             | Cmd::LensSheet
             | Cmd::Export
+            | Cmd::PrintSave
             | Cmd::SquareSave
             | Cmd::ChecksSave
             | Cmd::AnswerSave
             | Cmd::AnswerDiscard
             | Cmd::Copy
             | Cmd::RestoreOpen
-            | Cmd::RestoreDrop => {}
+            | Cmd::RestoreDrop
+            | Cmd::PatternFolder
+            | Cmd::PdirChange
+            | Cmd::SettingsFolder
+            // 外形の認識の画面の命令は、先に recognize.rs で扱っている
+            | Cmd::Mask
+            | Cmd::ClearStrokes
+            | Cmd::Recognize
+            | Cmd::RecogPrev
+            | Cmd::RecogNext
+            | Cmd::RecogApply
+            | Cmd::RecogQuit
+            | Cmd::RecogDiscard => {}
         }
         Ok(())
     }
 
     pub fn close_dialog(&mut self) {
-        self.dialog = Dialog::None;
+        // 設定画面の上に出した確かめは、設定画面へ戻る
+        self.dialog = match self.dialog {
+            Dialog::SettingsEntry | Dialog::SettingsReset => Dialog::Settings,
+            _ => Dialog::None,
+        };
         self.then = None;
+        self.pending = None;
         self.pdf = None;
         self.waiting_dxf = None;
     }
@@ -2171,24 +2768,24 @@ impl Editor {
         if self.in_image() {
             return;
         }
-        if self.tool == Tool::Points
-            && let (Some(part), Some(line), Some(i)) = (
-                self.parts.first().copied(),
-                self.lines.first().copied(),
-                self.point,
-            )
+        if matches!(self.tool, Tool::Points | Tool::AddPoint)
+            && !self.points.is_empty()
+            && let (Some(part), Some(line)) =
+                (self.parts.first().copied(), self.lines.first().copied())
         {
+            let picked = std::mem::take(&mut self.points);
             self.edit(|d| {
                 let mut ok = false;
                 d.change_line(part, line, |p| {
-                    let mut p = p.clone();
-                    ok = p.remove(i);
-                    p
+                    let new = p.remove_all(&picked);
+                    ok = new.is_some();
+                    new.unwrap_or_else(|| p.clone())
                 });
                 ok.then_some(()).ok_or("これ以上点を消すと、形がなくなります。線ごと消すときは「線を選ぶ」を使ってください。".into())
             });
-            self.point = None;
-        } else if matches!(self.tool, Tool::Lines | Tool::Points) && !self.lines.is_empty() {
+        } else if matches!(self.tool, Tool::Lines | Tool::Points | Tool::AddPoint)
+            && !self.lines.is_empty()
+        {
             let (Some(part), lines) = (self.parts.first().copied(), self.lines.clone()) else {
                 return;
             };
@@ -2284,23 +2881,33 @@ impl Editor {
             }
             .into());
         }
-        let counts = self.edit(|d| {
-            ids.iter()
-                .map(|id| d.trace(*id))
-                .collect::<Result<Vec<_>, _>>()
-        });
-        let Some(counts) = counts else { return Ok(()) };
+        let edited = ids.iter().filter_map(|id| self.doc.part(*id));
+        if edited
+            .flat_map(|p| p.lines.iter())
+            .any(|l| l.traced && l.edited)
+        {
+            self.trace_ask = ids;
+            self.dialog = Dialog::TraceReplace;
+            return Ok(());
+        }
+        self.trace_parts(&ids, false);
+        Ok(())
+    }
+
+    /// `keep` なら、手で直した認識線を残す。
+    fn trace_parts(&mut self, ids: &[Id], keep: bool) {
+        let counts = self.edit(|d| d.trace_all(ids, keep));
+        let Some(counts) = counts else { return };
         self.lines.clear();
         let none = ids.iter().zip(&counts).filter(|c| *c.1 == 0).count();
         let sum: usize = counts.iter().sum();
         if none > 0 {
-            self.warn(format!("{none} 個の部品で、外形が見つかりませんでした。「補正」でしきい値か白黒反転を変えてください。"));
+            self.warn(format!("{none} 個の部品で、外形が見つかりませんでした。「外形を認識…」で、しきい値か白黒の入れ替えを変えてください。"));
         } else if sum > ids.len() * 20 {
-            self.warn(format!("外形が {sum} 個見つかりました。ごみが多いときは「補正」でごみ取りを強くしてください。"));
+            self.warn(format!("外形が {sum} 個見つかりました。ごみが多いときは「外形を認識…」で、ごみ取りを強くしてください。"));
         } else {
             self.say(format!("外形を {sum} 個見つけました。"));
         }
-        Ok(())
     }
 
     fn scale(&mut self, cmd: Cmd) -> Result<(), String> {
@@ -2406,7 +3013,7 @@ impl Editor {
                 }
             ));
         }
-        self.point = None;
+        self.points.clear();
         Ok(())
     }
 
@@ -2479,6 +3086,8 @@ impl Editor {
             self.warn(e);
         }
         self.clean();
+        self.sync_print();
+        self.sync_patterns();
     }
 
     fn try_set(&mut self, f: Field, n: usize, text: &str) -> Result<(), String> {
@@ -2490,23 +3099,54 @@ impl Editor {
             }
         };
         match f {
+            Field::PrintOverlap
+            | Field::PrintMargin
+            | Field::CustomW
+            | Field::CustomH
+            | Field::PaperX
+            | Field::PaperY => self.print_field(f, text)?,
+            Field::Threshold if self.recog.is_some() => {
+                let v = input::number(text)?.round().clamp(1.0, 255.0) as u8;
+                self.recog_edit(Some(f), |i| {
+                    i.bin.threshold = v;
+                    i.bin.auto = false;
+                });
+            }
+            Field::Spot | Field::Fill if self.recog.is_some() => {
+                let v = input::number(text)?.round();
+                if !(0.0..=1e7).contains(&v) {
+                    return Err("0 以上の画素数にしてください。".into());
+                }
+                self.recog_edit(None, |i| {
+                    if f == Field::Spot {
+                        i.bin.min_spot = v as u32
+                    } else {
+                        i.bin.min_hole = v as u32
+                    }
+                });
+            }
+            Field::Brush if self.recog.is_some() => {
+                positive(input::number(text)?)?;
+                self.put(f, text);
+            }
+            _ if self.recog.is_some() => return Err(BUSY.into()),
             Field::Threshold => {
                 let v = input::number(text)?.round().clamp(1.0, 255.0) as u8;
                 let id = self.image_id().ok_or("先に画像を選んでください。")?;
                 self.edit_run(f, |d| {
-                    if let Some(i) = d.source_mut(id).and_then(|s| s.image.as_mut()) {
-                        i.bin.threshold = v;
-                        i.bin.auto = false;
+                    let image = d.source_mut(id).and_then(|s| s.image.as_mut());
+                    if let Some(b) = image.and_then(|i| i.silhouette.as_mut()) {
+                        b.threshold = v;
+                        b.auto = false;
                     }
                 });
-                self.keep_bin();
             }
             Field::Spot | Field::Fill => {
                 let v = input::number(text)?.round();
                 if !(0.0..=1e7).contains(&v) {
                     return Err("0 以上の画素数にしてください。".into());
                 }
-                self.bin(|b| {
+                self.silhouette_edit(|b| {
                     if f == Field::Spot {
                         b.min_spot = v as u32
                     } else {
@@ -2631,8 +3271,15 @@ impl Editor {
                     _ => {}
                 }
                 self.settings(|s| match f {
-                    Field::PaperW => s.paper.0 = v,
-                    Field::PaperH => s.paper.1 = v,
+                    Field::PaperW | Field::PaperH => {
+                        if f == Field::PaperW {
+                            s.paper.0 = v;
+                        } else {
+                            s.paper.1 = v;
+                        }
+                        // 数を入れたら、名前の付いた紙ではなくなる
+                        s.paper_choice = sizes::FREE.into();
+                    }
                     Field::MarkLen => s.mark_len = v,
                     Field::MarkCount => s.mark_count = v as usize,
                     _ => s.mark_inset = v,
@@ -2752,6 +3399,17 @@ impl Editor {
 
     /// 矢印キーで動かす。
     pub fn nudge(&mut self, by: Pt) {
+        if self.recog.is_some() {
+            return self.warn(BUSY);
+        }
+        if self.printing() {
+            self.nudge_sheet(by);
+            return;
+        }
+        if let Err(e) = self.fixed() {
+            self.warn(e);
+            return;
+        }
         if !self.parts.is_empty() && !self.in_image() && self.tool == Tool::Select {
             let ids = self.parts.clone();
             self.edit_run(Field::PosX, |d| {

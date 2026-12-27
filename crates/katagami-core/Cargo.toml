@@ -7,6 +7,7 @@ publish.workspace = true
 description = "型紙 DXF の計算の本体 (画像・図形・分割・DXF)。画面には依存しない"
 
 [dependencies]
+flate2 = "1"
 hayro = "0.10.0"
 hayro-interpret = "0.10.0"
 hayro-syntax = "0.10.0"

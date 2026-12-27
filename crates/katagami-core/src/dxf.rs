@@ -377,6 +377,8 @@ pub enum DxfError {
 pub struct Imported {
     /// mm。上が y の正の向き
     pub paths: Vec<Path>,
+    /// `paths` と同じ順の、レイヤー名。端どうしをつないで 1 本にした線は空
+    pub layers: Vec<String>,
     /// 読めなかった図形の種類と数
     pub skipped: Vec<(String, usize)>,
 }
@@ -388,6 +390,8 @@ struct Raw {
     g: Groups,
     /// POLYLINE の頂点
     vertices: Vec<Groups>,
+    /// 読む手間。頂点の中身も含めた項目の数
+    size: usize,
 }
 
 impl Raw {
@@ -472,6 +476,7 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
             kind: groups[i].1.clone(),
             g: groups[i + 1..end].to_vec(),
             vertices: vec![],
+            size: end - i,
         };
         i = end;
         match (raw.kind.as_str(), section.as_str()) {
@@ -491,6 +496,7 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
                 match raw.kind.as_str() {
                     "VERTEX" => {
                         if let Some(p) = list.last_mut().filter(|p| p.kind == "POLYLINE") {
+                            p.size += raw.size;
                             p.vertices.push(raw.g);
                         }
                     }
@@ -505,6 +511,8 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
         blocks: &blocks,
         tol: 0.004,
         out: Vec::new(),
+        layer: String::new(),
+        layers: Vec::new(),
         skipped: BTreeMap::new(),
         visits: 0,
         points: 0,
@@ -515,8 +523,38 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
             "図形が多すぎて読めません。必要な部分だけを別の DXF に保存してください。",
         ));
     }
+    let all_layers = std::mem::take(&mut r.layers);
+    // join は、初めから閉じた線を順番どおりに先へ置き、つないだ線を後ろに足す
+    let mut layers: Vec<String> = r
+        .out
+        .iter()
+        .zip(&all_layers)
+        .filter(|(p, _)| p.closed)
+        .map(|(_, l)| l.clone())
+        .collect();
+    // つないだ線のレイヤーは、始点が同じ元の線から引き継ぐ (つないでも点は動かない)
+    let at = |p: Pt| (p.x.to_bits(), p.y.to_bits());
+    let ends: std::collections::HashMap<(u64, u64), String> = r
+        .out
+        .iter()
+        .zip(&all_layers)
+        .filter(|(p, _)| !p.closed)
+        .flat_map(|(p, l)| {
+            [p.v.first(), p.v.last()]
+                .into_iter()
+                .flatten()
+                .map(move |v| (at(v.p), l.clone()))
+        })
+        .collect();
+    let paths = join(r.out, 0.02);
+    let joined = paths.iter().skip(layers.len());
+    let more: Vec<String> = joined
+        .map(|p| ends.get(&at(p.v[0].p)).cloned().unwrap_or_default())
+        .collect();
+    layers.extend(more);
     Ok(Imported {
-        paths: join(r.out, 0.02),
+        paths,
+        layers,
         skipped: r
             .skipped
             .into_iter()
@@ -556,6 +594,9 @@ struct Reader<'a> {
     /// 曲線を細かく分けるときのずれ (mm)
     tol: f64,
     out: Vec<Path>,
+    /// いま読んでいる図形のレイヤー名と、`out` と同じ順のレイヤー名
+    layer: String,
+    layers: Vec<String>,
     skipped: BTreeMap<String, usize>,
     visits: usize,
     points: usize,
@@ -574,7 +615,7 @@ impl Reader<'_> {
         for e in list {
             self.visits += 1;
             // 読み取る手間の分を、読む前に数える。後で読めないと分かる図形も、読むのに時間はかかる
-            self.points += (e.g.len() + e.vertices.len() * 4) / 4;
+            self.points += e.size / 4;
             if self.full() {
                 return;
             }
@@ -587,6 +628,7 @@ impl Reader<'_> {
     }
 
     fn one(&mut self, e: &Raw, m: &Affine, depth: usize) {
+        self.layer = e.text(8).unwrap_or_default().to_string();
         let mirrored = e.f(230) < -0.5;
         // 裏返した面に描かれた図形は、左右を戻す
         let ocs = if mirrored {
@@ -603,6 +645,7 @@ impl Reader<'_> {
             s.points = s.points.saturating_add(p.transform_cost(m, s.tol * 2.0));
             if !s.full() {
                 s.out.push(p.transform(m, s.tol * 2.0));
+                s.layers.push(s.layer.clone());
             }
         };
         match e.kind.as_str() {
@@ -707,18 +750,20 @@ impl Reader<'_> {
                     or(70, 1.0).clamp(1.0, 500.0) as usize,
                     or(71, 1.0).clamp(1.0, 500.0) as usize,
                 );
+                // 並べる数だけ読み直さないように、先に 1 回だけ読む
+                let (dx, dy) = (or(44, 0.0), or(45, 0.0));
+                let before =
+                    Affine::translate(*base * -1.0).then(&Affine::scale(or(41, 1.0), or(42, 1.0)));
+                let after = Affine::rotate(e.f(50).to_radians())
+                    .then(&Affine::translate(e.p(10)))
+                    .then(&ocs);
                 for k in 0..nx * ny {
                     self.visits += 1;
                     if self.full() {
                         return;
                     }
-                    let step = pt((k % nx) as f64 * or(44, 0.0), (k / nx) as f64 * or(45, 0.0));
-                    let place = Affine::translate(*base * -1.0)
-                        .then(&Affine::scale(or(41, 1.0), or(42, 1.0)))
-                        .then(&Affine::translate(step))
-                        .then(&Affine::rotate(e.f(50).to_radians()))
-                        .then(&Affine::translate(e.p(10)))
-                        .then(&ocs);
+                    let step = pt((k % nx) as f64 * dx, (k / nx) as f64 * dy);
+                    let place = before.then(&Affine::translate(step)).then(&after);
                     // 倍率に数でない値や、とほうもない値が入っている
                     let p = &place;
                     if ![p.a, p.b, p.c, p.d, p.e, p.f]
@@ -751,6 +796,7 @@ impl Reader<'_> {
             let path = fit(&p, closed, self.tol * 0.8);
             if path.v.len() > 1 {
                 self.out.push(path);
+                self.layers.push(self.layer.clone());
             }
         }
     }

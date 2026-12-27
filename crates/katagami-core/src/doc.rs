@@ -5,9 +5,11 @@ use crate::cut::{Joint, Split, offset_cached};
 use crate::fit::Tidied;
 use crate::geom::{Affine, Path, Pt, Rect, in_polygon, pt};
 use crate::photo::{Lens, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, Shot, TOO_MANY, Tilt, correct_tilt};
+use crate::print::Print;
 use crate::raster::{Binarize, Field, Picture};
 use crate::view::Canvas;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub type Id = u32;
@@ -52,6 +54,9 @@ pub struct Image {
     pub lens: Option<Lens>,
     pub tilt: Option<Tilt>,
     pub bin: Binarize,
+    /// 写真を白黒の絵として見せる設定。外形の認識には使わない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silhouette: Option<Binarize>,
 }
 
 impl Image {
@@ -63,6 +68,8 @@ impl Image {
                 seen.push(p);
             }
         }
+        // シルエットの絵は、元の画像と同じ大きさのメモリを使う
+        seen.extend(self.silhouette.as_ref().and(self.pic.as_ref()));
         seen.iter().map(|p| p.w() as u64 * p.h() as u64).sum()
     }
 
@@ -77,6 +84,7 @@ impl Image {
             lens: None,
             tilt: None,
             bin,
+            silhouette: None,
         }
     }
     /// レンズ、傾きの順に補正をやり直す。傾きを直したときは 1 画素の大きさ (mm) を返す。
@@ -114,6 +122,49 @@ pub struct Line {
     pub on: bool,
     /// 画像から認識した線。認識し直すと入れ替わる
     pub traced: bool,
+    /// 認識した後で、形や使い方を手で直したか
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+}
+
+/// 認識で見つけた線。穴をカット線にするかは、部品の設定で決まる。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Traced {
+    pub path: Path,
+    pub hole: bool,
+    /// ほかの線の内側にある
+    pub inner: bool,
+}
+
+impl Traced {
+    /// 認識する線の一覧。画面の下書きと、決めた結果の両方がこれを使う。
+    pub fn of(field: &Field) -> Vec<Traced> {
+        let found = field.outlines().into_iter().take(2000);
+        let lines: Vec<Line> = found
+            .map(|o| Line {
+                id: 0,
+                path: o.path,
+                kind: if o.hole {
+                    LineKind::Hole
+                } else {
+                    LineKind::Outer
+                },
+                on: true,
+                traced: true,
+                edited: false,
+            })
+            .collect();
+        let inside = nested(&lines);
+        lines
+            .into_iter()
+            .zip(inside)
+            .map(|(l, inner)| Traced {
+                hole: l.kind == LineKind::Hole,
+                path: l.path,
+                inner,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,6 +227,9 @@ pub struct Part {
     pub finish: Finish,
     pub label: Option<Label>,
     pub split: Option<Split>,
+    /// この部品だけの認識の設定。なければ画像の設定を使う
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<Arc<Binarize>>,
 }
 
 impl Part {
@@ -216,6 +270,9 @@ pub struct Doc {
     pub global_mm: f64,
     /// 決める前を 1 とした、全体の倍率
     pub global_ratio: f64,
+    /// 紙に印刷するときの設定と、紙の並び
+    #[serde(default)]
+    pub print: Print,
 }
 
 impl Default for Doc {
@@ -228,18 +285,68 @@ impl Default for Doc {
             global_set: false,
             global_mm: 0.1,
             global_ratio: 1.0,
+            print: Print::default(),
         }
     }
 }
 
+/// 塗った跡の、調べる画素の数の合計の上限。1200 万画素の写真の全体を 800 回塗る量
+const MAX_BRUSH_WORK: u64 = 10_000_000_000;
+/// 切り抜きの枠の点の数の上限
+const MAX_CROP: usize = 200_000;
+/// 一度の認識で調べる量の上限 (跡を塗る画素の数に、分ける画素の数の 4 倍を足した物)
+const MAX_TRACE_WORK: u64 = 20_000_000_000;
+const TOO_MUCH: &str =
+    "一度に認識する量が多すぎます。「外形を認識…」で、部品を少しずつ選んで認識してください。";
+const TOO_FINE: &str = "切り抜きの枠の点が多すぎます。短くなぞるか、分けて切り抜いてください。";
+
 /// 部品を並べるときの間隔 (mm)
 const GAP: f64 = 20.0;
 
+/// 部品 1 個を認識する量 (跡を塗る画素の数に、分ける画素の数の 4 倍を足した物)
+fn trace_work(p: &Part, pic: &Picture, bin: &Binarize) -> u64 {
+    let all = pic.bounds();
+    let area = Rect::of(p.crop.iter().copied()).unwrap_or(all);
+    let off = pt(
+        area.min.x.clamp(0.0, all.max.x),
+        area.min.y.clamp(0.0, all.max.y),
+    );
+    let (w, h) = (
+        (area.max.x.clamp(0.0, all.max.x) - off.x).ceil() as u32,
+        (area.max.y.clamp(0.0, all.max.y) - off.y).ceil() as u32,
+    );
+    // 画素を分ける計算は、跡を塗るよりおよそ 4 倍かかる。
+    // 明るさのむらは、枠が小さくても画像の全体から調べる
+    let whole = if bin.flatten {
+        pic.w() as u64 * pic.h() as u64
+    } else {
+        0
+    };
+    bin.strokes
+        .iter()
+        .fold(w as u64 * h as u64 * 4 + whole, |sum, s| {
+            sum.saturating_add(s.work_at(off, w, h))
+        })
+}
+
+/// 2 つの範囲の重なりが、合わせた範囲に占める割合。
+fn overlap(a: Rect, b: Rect) -> f64 {
+    let w = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
+    let h = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
+    let both = w.max(0.0) * h.max(0.0);
+    both / (a.w() * a.h() + b.w() * b.h() - both)
+}
+
 /// 写し取った部品と、その画像、画像の縮尺が決まっていたか。
 #[derive(Clone, Debug)]
-pub struct Clip(Vec<(Part, Option<Source>, bool)>);
+pub struct Clip(Vec<(Part, Option<Source>, bool)>, bool);
 
 impl Clip {
+    /// 別の作業を開いた後は、番号と名前が同じでも、別の元として扱う。同じと見なすと寸法が変わる
+    pub fn detached(mut self) -> Clip {
+        self.1 = true;
+        self
+    }
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -452,6 +559,7 @@ impl Doc {
             finish: Finish::default(),
             label: None,
             split: None,
+            bin: None,
         }
     }
 
@@ -480,6 +588,56 @@ impl Doc {
         (id, self.place_whole(id))
     }
 
+    /// 塗った跡が、計算できる量に収まっているか。塗った後、貼り付けた後、作業を開くときに
+    /// 同じ数え方で確かめる。
+    pub fn brush_fits(&self) -> Result<(), String> {
+        let mut work = 0u64;
+        for s in &self.sources {
+            let Some((i, pic)) = s.image.as_ref().and_then(|i| Some((i, i.pic.as_ref()?))) else {
+                continue;
+            };
+            // 複製した部品は同じ跡を持つ。同じ中身の跡は 1 回だけ数える。
+            // 1 つの一覧の中で重ねて塗った分は、重ねた数だけ数える
+            let parts = self.parts.iter().filter(|p| p.source == s.id);
+            let own = parts.filter_map(|p| p.bin.as_deref());
+            let mut most: HashMap<(u64, bool, Vec<u64>), (u64, u64)> = HashMap::new();
+            let mut seen: Vec<&Binarize> = Vec::new();
+            for b in std::iter::once(&i.bin).chain(own) {
+                if seen.iter().any(|x| x.strokes == b.strokes) {
+                    continue;
+                }
+                seen.push(b);
+                let mut here: HashMap<(u64, bool, Vec<u64>), (u64, u64)> = HashMap::new();
+                for k in &b.strokes {
+                    let points = k.points.iter();
+                    let key = (
+                        k.radius.to_bits(),
+                        k.paint,
+                        points
+                            .flat_map(|p| [p.x.to_bits(), p.y.to_bits()])
+                            .collect(),
+                    );
+                    here.entry(key).or_insert((0, k.work(pic.w(), pic.h()))).0 += 1;
+                }
+                for (key, (n, w)) in here {
+                    let e = most.entry(key).or_insert((0, w));
+                    e.0 = e.0.max(n);
+                }
+            }
+            for (n, w) in most.into_values() {
+                work = work.saturating_add(n.saturating_mul(w));
+            }
+            // シルエットの跡は、認識とは別に計算する
+            for k in i.silhouette.iter().flat_map(|b| &b.strokes) {
+                work = work.saturating_add(k.work(pic.w(), pic.h()));
+            }
+        }
+        if work > MAX_BRUSH_WORK {
+            return Err("これ以上は塗れません。塗った跡が多すぎます。".into());
+        }
+        Ok(())
+    }
+
     /// 画像の合計が、扱える大きさに収まっているか。画像を足した後、補正した後、作業を開くときに
     /// 同じ数え方で確かめるので、作れた作業は必ず開き直せる。
     pub fn fits(&self) -> Result<(), String> {
@@ -491,7 +649,7 @@ impl Doc {
         if px > MAX_TOTAL_PIXELS || bytes > MAX_TOTAL_BYTES {
             return Err(TOO_MANY.into());
         }
-        Ok(())
+        self.brush_fits()
     }
 
     /// 計算が壊れるような値がないかを調べる。保存の前と、開いた後の両方で使う。
@@ -505,7 +663,10 @@ impl Doc {
                 ScaleBy::TwoPoints { a, b, mm } => at(*a) && at(*b) && plus(*mm),
                 _ => true,
             };
-            let mut strokes = s.image.iter().flat_map(|i| &i.bin.strokes);
+            let mut strokes = s.image.iter().flat_map(|i| {
+                let look = i.silhouette.iter().flat_map(|b| &b.strokes);
+                i.bin.strokes.iter().chain(look)
+            });
             let image = s.image.iter().all(|i| {
                 let tilt =
                     |t: &Tilt| t.corners.iter().all(|c| at(*c)) && plus(t.w_mm) && plus(t.h_mm);
@@ -545,7 +706,15 @@ impl Doc {
                 && ok(p.finish.hole)
                 && p.label.as_ref().is_none_or(|l| plus(l.height) && at(l.at))
                 && p.split.as_ref().is_none_or(split)
+                && p.bin
+                    .iter()
+                    .flat_map(|b| &b.strokes)
+                    .all(|k| ok(k.radius) && k.points.iter().all(|q| at(*q)))
         };
+        self.print.check()?;
+        if self.parts.iter().any(|p| p.crop.len() > MAX_CROP) {
+            return Err(TOO_FINE.into());
+        }
         let fine = plus(self.sheet.0)
             && plus(self.sheet.1)
             && plus(self.global_mm)
@@ -643,6 +812,7 @@ impl Doc {
                 kind: LineKind::Outer,
                 on,
                 traced: false,
+                edited: false,
             })
             .collect();
         classify(&mut lines);
@@ -682,6 +852,9 @@ impl Doc {
             &region.iter().map(|q| back.apply(*q)).collect::<Vec<_>>(),
             &whole,
         );
+        if crop.len() > MAX_CROP {
+            return Err(TOO_FINE.into());
+        }
         let b = Rect::of(crop.iter().copied()).filter(|b| b.w() >= 4.0 && b.h() >= 4.0);
         let b = b.ok_or("切り抜く範囲が画像に重なっていないか、小さすぎます。")?;
         let n = self
@@ -712,41 +885,160 @@ impl Doc {
         let img = self.source(p.source)?.image.as_ref()?;
         Field::new(
             img.pic.as_ref()?,
-            &img.bin,
+            self.binarize(p)?,
             (!p.crop.is_empty()).then_some(&p.crop[..]),
         )
     }
 
+    /// 部品の認識の設定。部品の物がなければ、画像の物。
+    pub fn binarize<'a>(&'a self, p: &'a Part) -> Option<&'a Binarize> {
+        let img = self.source(p.source)?.image.as_ref()?;
+        Some(p.bin.as_deref().unwrap_or(&img.bin))
+    }
+
+    /// 画像の見た目。シルエットにしていれば、その白黒の絵。
+    pub fn look(&self, source: Id) -> Option<Arc<Picture>> {
+        let img = self.source(source)?.image.as_ref()?;
+        let pic = img.pic.as_ref()?;
+        match &img.silhouette {
+            None => Some(pic.clone()),
+            Some(b) => {
+                let f = Field::new(pic, b, None)?;
+                Picture::new(pic.w(), pic.h(), f.mask()).map(Arc::new)
+            }
+        }
+    }
+
     /// 外形認識。手で書いた線は残す。見つかった外形の数を返す。
     pub fn trace(&mut self, part: Id) -> Result<usize, String> {
+        Ok(self.trace_all(&[part], false)?[0])
+    }
+
+    /// 複数の部品をまとめて外形認識する。部品ごとの、見つかった外形の数を返す。
+    pub fn trace_all(&mut self, parts: &[Id], keep: bool) -> Result<Vec<usize>, String> {
+        const NOT_PICTURE: &str =
+            "外形を認識できるのは画像だけです。図面の線は、そのまま使えます。";
+        let jobs = parts
+            .iter()
+            .map(|id| {
+                let p = self.part(*id)?;
+                Some((*id, self.binarize(p)?))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(NOT_PICTURE)?;
+        let found = self.traced(&jobs, &vec![None; jobs.len()])?;
+        parts
+            .iter()
+            .zip(found)
+            .map(|(id, f)| self.put_traced(*id, &f.ok_or(NOT_PICTURE)?, keep))
+            .collect()
+    }
+
+    /// これらの部品の画像を 2 値化し直す量が、終わらないほど多くないか。
+    pub fn trace_fits<'a>(&self, parts: impl Iterator<Item = &'a Part>) -> Result<(), String> {
+        let work = parts
+            .filter_map(|p| Some(trace_work(p, self.picture(p)?, self.binarize(p)?)))
+            .fold(0u64, u64::saturating_add);
+        if work > MAX_TRACE_WORK {
+            return Err(TOO_MUCH.into());
+        }
+        Ok(())
+    }
+
+    /// `jobs` (部品と認識の設定) の順に、認識した線を返す。`known` にある物は計算し直さない。
+    /// 認識できる大きさがない部品は None。同じ画像・枠・設定の部品は、1 回だけ計算する。
+    /// 計算が終わらない量なら、始める前に断る。
+    pub fn traced(
+        &self,
+        jobs: &[(Id, &Binarize)],
+        known: &[Option<Arc<Vec<Traced>>>],
+    ) -> Result<Vec<Option<Arc<Vec<Traced>>>>, String> {
+        // (部品、設定) のうち、実際に計算する物
+        let mut own: Vec<(&Part, &Binarize)> = Vec::new();
+        let mut seen: HashMap<(Id, Vec<u64>), Vec<usize>> = HashMap::new();
+        let mut from: Vec<Option<usize>> = Vec::new();
+        let mut work = 0u64;
+        for ((id, bin), known) in jobs.iter().zip(known) {
+            let p = self.part(*id).ok_or("部品がありません。")?;
+            let pic = self.picture(p);
+            let (None, Some(pic)) = (known, pic) else {
+                from.push(None);
+                continue;
+            };
+            let bits = p.crop.iter().flat_map(|q| [q.x.to_bits(), q.y.to_bits()]);
+            let same = seen.entry((p.source, bits.collect())).or_default();
+            if let Some(&k) = same.iter().find(|&&k| own[k].1 == *bin) {
+                from.push(Some(k));
+                continue;
+            }
+            work = work.saturating_add(trace_work(p, pic, bin));
+            if work > MAX_TRACE_WORK {
+                return Err(TOO_MUCH.into());
+            }
+            same.push(own.len());
+            from.push(Some(own.len()));
+            own.push((p, bin));
+        }
+        let done: Vec<Option<Arc<Vec<Traced>>>> = own
+            .iter()
+            .map(|(p, bin)| {
+                let crop = (!p.crop.is_empty()).then_some(&p.crop[..]);
+                let field = Field::new(self.picture(p)?, bin, crop)?;
+                Some(Arc::new(Traced::of(&field)))
+            })
+            .collect();
+        Ok(from
+            .iter()
+            .zip(known)
+            .map(|(f, known)| known.clone().or_else(|| done[(*f)?].clone()))
+            .collect())
+    }
+
+    /// 認識した線を部品に入れる。手で書いた線は残す。`keep` なら、手で直した線も残し、
+    /// それと重なる線は入れない (二重に切らないため)。見つかった外形の数を返す。
+    pub fn put_traced(&mut self, part: Id, found: &[Traced], keep: bool) -> Result<usize, String> {
         let p = self.part(part).ok_or("部品がありません。")?;
-        let field = self
-            .field(p)
-            .ok_or("外形を認識できるのは画像だけです。図面の線は、そのまま使えます。")?;
-        let found = field.outlines();
+        let holes = p.finish.holes;
+        let old = p.lines.clone();
+        let held = |l: &Line| !l.traced || (keep && l.edited);
+        let fixed: Vec<(LineKind, Rect)> = old
+            .iter()
+            .filter(|l| l.traced && held(l))
+            .filter_map(|l| Some((l.kind, l.path.bounds()?)))
+            .collect();
+        // 残す線 1 本につき、いちばん重なる 1 本だけを入れない。細い枠の内側の島まで消さない
+        let boxes: Vec<Option<Rect>> = found.iter().map(|t| t.path.bounds()).collect();
+        let mut taken = vec![false; found.len()];
+        for (kind, b) in &fixed {
+            let best = (0..found.len())
+                .filter(|&i| !taken[i] && found[i].hole == (*kind == LineKind::Hole))
+                .filter_map(|i| Some((i, overlap(boxes[i]?, *b))))
+                .filter(|(_, share)| *share > 0.5)
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, _)) = best {
+                taken[i] = true;
+            }
+        }
+        let count = found.iter().filter(|t| !t.hole).count();
         let mut lines: Vec<Line> = found
-            .into_iter()
-            .take(2000)
-            .map(|o| Line {
+            .iter()
+            .zip(taken)
+            .filter(|(_, taken)| !taken)
+            .map(|(t, _)| Line {
                 id: self.new_id(),
-                path: o.path,
-                kind: if o.hole {
+                path: t.path.clone(),
+                kind: if t.hole {
                     LineKind::Hole
                 } else {
                     LineKind::Outer
                 },
-                on: true,
+                on: !t.inner || holes,
                 traced: true,
+                edited: false,
             })
             .collect();
-        let inside = nested(&lines);
-        let p = self.part_mut(part).expect("ある");
-        for (l, inner) in lines.iter_mut().zip(inside) {
-            l.on = !inner || p.finish.holes;
-        }
-        let count = lines.iter().filter(|l| l.kind == LineKind::Outer).count();
-        lines.extend(p.lines.iter().filter(|l| !l.traced).cloned());
-        p.lines = Arc::new(lines);
+        lines.extend(old.iter().filter(|l| held(l)).cloned());
+        self.part_mut(part).expect("ある").lines = Arc::new(lines);
         Ok(count)
     }
 
@@ -912,7 +1204,7 @@ impl Doc {
             let decided = self.source_decided(p.source);
             Some((p, s, decided))
         };
-        Clip(parts.iter().filter_map(one).collect())
+        Clip(parts.iter().filter_map(one).collect(), false)
     }
 
     /// 写し取った部品を置く。元の画像がこの作業にあれば使い、なければ画像も足す。
@@ -925,7 +1217,7 @@ impl Doc {
             p.source = match source {
                 None if here.is_none() => p.source,
                 None => 0,
-                Some(s) if here.is_some_and(|h| h.same_picture(s)) => s.id,
+                Some(s) if !clip.1 && here.is_some_and(|h| h.same_picture(s)) => s.id,
                 Some(s) => match added.iter().find(|a| a.0 == s.id) {
                     Some(a) => a.1,
                     None => {
@@ -950,6 +1242,8 @@ impl Doc {
             };
             out.push(self.put_copy(p));
         }
+        // 同じ画像へ貼っても、部品の持つ跡は増えることがある
+        self.brush_fits()?;
         Ok(out)
     }
 
@@ -958,7 +1252,7 @@ impl Doc {
     /// 外形があれば外形で切り、カット線にした穴は抜く。なければ、切り抜いた枠で切る。
     pub fn cutout(&self, id: Id) -> Option<(u32, u32, Vec<u8>)> {
         let p = self.part(id)?;
-        let pic = self.picture(p)?;
+        let pic = &self.look(p.source)?;
         let lines = |kind| {
             let on = p.lines.iter().filter(move |l| l.on && l.path.closed);
             on.filter(move |l| l.kind == kind)
@@ -1040,6 +1334,7 @@ impl Doc {
             kind: LineKind::Outer,
             on: true,
             traced: false,
+            edited: false,
         });
         p.lines = Arc::new(lines);
         Ok(id)
@@ -1057,6 +1352,7 @@ impl Doc {
             kind: LineKind::Outer,
             on: true,
             traced: false,
+            edited: false,
         });
         // 種類を決め直すのは足した線だけ。ほかの線の選び方は変えない
         let depth = depths(&lines).pop()?;
@@ -1114,7 +1410,9 @@ impl Doc {
                 .iter_mut()
                 .find(|l| l.id == line)
         {
-            l.path = f(&l.path);
+            let new = f(&l.path);
+            l.edited |= l.traced && new != l.path;
+            l.path = new;
         }
     }
 
@@ -1136,7 +1434,9 @@ impl Doc {
         for l in new.iter_mut().filter(|l| lines.contains(&l.id)) {
             let t = f(&l.path.transform(&m, 1e-3));
             most = most.max(t.moved);
-            l.path = t.path.transform(&back, 1e-3);
+            let new = t.path.transform(&back, 1e-3);
+            l.edited |= l.traced && t.moved > 1e-6;
+            l.path = new;
         }
         self.part_mut(part).expect("ある").lines = Arc::new(new);
         Ok(most)
@@ -1202,16 +1502,43 @@ fn depths(lines: &[Line]) -> Vec<usize> {
             )
         })
         .collect();
+    // 全部の組を比べると、線が何万本もある図面で固まる。囲めるのは同じ場所にある線だけなので、
+    // 升目に分けて探す。広い線は、どこからも見る
+    const CELLS: usize = 256;
+    let closed = |k: &usize| shapes[*k].1.is_some() && shapes[*k].2 > 0.0;
+    let all = shapes.iter().filter_map(|s| s.0).reduce(Rect::union);
+    let cell = |p: Pt| {
+        let a = all.unwrap_or(Rect::new(p, p));
+        let at = |v: f64, from: f64, len: f64| {
+            ((v - from) / len.max(1e-9) * CELLS as f64).clamp(0.0, CELLS as f64 - 1.0) as usize
+        };
+        (at(p.x, a.min.x, a.w()), at(p.y, a.min.y, a.h()))
+    };
+    let mut grid: std::collections::HashMap<(usize, usize), Vec<usize>> = Default::default();
+    let mut wide = Vec::new();
+    for k in (0..lines.len()).filter(closed) {
+        let Some(b) = shapes[k].0 else { continue };
+        let (from, to) = (cell(b.min), cell(b.max));
+        if (to.0 - from.0 + 1) * (to.1 - from.1 + 1) > 16 {
+            wide.push(k);
+            continue;
+        }
+        for x in from.0..=to.0 {
+            for y in from.1..=to.1 {
+                grid.entry((x, y)).or_default().push(k);
+            }
+        }
+    }
     (0..lines.len())
         .map(|i| {
             let (Some(b), Some(at)) = (shapes[i].0, lines[i].path.v.first()) else {
                 return 0;
             };
-            shapes
-                .iter()
-                .enumerate()
-                .filter(|(k, (o, poly, area))| {
-                    *k != i
+            let near = grid.get(&cell(at.p)).into_iter().flatten();
+            near.chain(&wide)
+                .filter(|k| {
+                    let (o, poly, area) = &shapes[**k];
+                    **k != i
                         && *area > shapes[i].2
                         && o.is_some_and(|o| o.contains_rect(&b))
                         && poly.as_ref().is_some_and(|poly| in_polygon(poly, at.p))
@@ -1235,6 +1562,7 @@ pub fn classify(lines: &mut [Line]) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::raster::Stroke;
     use crate::raster::tests::paint;
 
     /// 直径 `d` 画素の黒い円を 1 つ写した画像。
@@ -1246,6 +1574,22 @@ pub mod tests {
 
     fn width(d: &Doc, id: Id) -> f64 {
         d.size(d.part(id).unwrap()).unwrap().0
+    }
+
+    #[test]
+    fn 別の作業へ貼った図面は_同じ番号と名前の図面があっても_寸法が変わらない() {
+        let ring = || vec![(Path::rect(Rect::new(pt(0.0, 0.0), pt(100.0, 60.0))), true)];
+        let mut a = Doc::new((1800.0, 1200.0));
+        let p = a.add_lines("図面", ring(), true).unwrap();
+        let clip = a.copy(&[p]).detached();
+        let mut b = Doc::new((1800.0, 1200.0));
+        let q = b.add_lines("図面", ring(), true).unwrap();
+        assert_eq!(a.part(p).unwrap().source, b.part(q).unwrap().source);
+        let s = b.part(q).unwrap().source;
+        b.source_mut(s).unwrap().mm *= 2.0;
+        let new = b.paste(&clip).unwrap()[0];
+        assert!((width(&b, new) - 100.0).abs() < 1e-9, "{}", width(&b, new));
+        assert!((width(&b, q) - 200.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1303,6 +1647,30 @@ pub mod tests {
         assert!(d.fits().is_ok());
         d.sources.push(d.sources[0].clone());
         assert!(d.fits().is_err());
+    }
+
+    #[test]
+    fn 線が非常に多い図面でも_外形と穴を数秒で見分ける() {
+        let sq = |x: f64, y: f64, r: f64| {
+            (
+                Path::rect(Rect::new(pt(x - r, y - r), pt(x + r, y + r))),
+                true,
+            )
+        };
+        let mut all = vec![sq(500.0, 500.0, 600.0)];
+        // 大きな枠の中に、穴のあいた小さな四角が 3 万個
+        for i in 0..30_000 {
+            let (x, y) = ((i % 200) as f64 * 5.0, (i / 200) as f64 * 5.0);
+            all.extend([sq(x, y, 2.0), sq(x, y, 1.0)]);
+        }
+        let t = std::time::Instant::now();
+        let mut d = Doc::new((1800.0, 1200.0));
+        let id = d.add_lines("図面", all, true).unwrap();
+        let mut lines = (*d.part(id).unwrap().lines).clone();
+        classify(&mut lines);
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        let holes = lines.iter().filter(|l| l.kind == LineKind::Hole).count();
+        assert_eq!((lines.len(), holes), (60_001, 30_000));
     }
 
     #[test]
@@ -1624,5 +1992,276 @@ pub mod tests {
             .unwrap();
         assert!(go(&mut d).unwrap() <= 0.3);
         assert!(d.part(p).unwrap().lines[0].path.as_circle(1e-6).is_some());
+    }
+
+    #[test]
+    fn 塗った跡と切り抜きの枠は_多すぎると断る() {
+        // 1200 万画素の写真に、太さ 100 の跡 (2000 画素ずつ) を 500 回塗っても届かない
+        let usual = crate::raster::Stroke {
+            points: (0..=400).map(|k| pt(k as f64 * 5.0, 1500.0)).collect(),
+            radius: 50.0,
+            paint: true,
+        };
+        assert!(usual.work(4000, 3000) * 500 < MAX_BRUSH_WORK);
+        // 太さ 2000 で、画像を何度も横切る
+        let huge = crate::raster::Stroke {
+            points: (0..2000)
+                .map(|k| pt((k % 2) as f64 * 4000.0, 1500.0))
+                .collect(),
+            radius: 1000.0,
+            paint: true,
+        };
+        assert!(huge.work(4000, 3000) > MAX_BRUSH_WORK);
+
+        let mut d = Doc::default();
+        d.add_lines(
+            "線",
+            vec![(Path::rect(Rect::new(pt(0.0, 0.0), pt(10.0, 10.0))), true)],
+            false,
+        );
+        d.parts[0].crop = vec![pt(0.0, 0.0); MAX_CROP];
+        assert!(d.check().is_ok());
+        d.parts[0].crop.push(pt(0.0, 0.0));
+        assert_eq!(d.check(), Err(TOO_FINE.into()));
+    }
+
+    /// 塗った跡のある画像と、そこから切り抜いていない 1 個の部品
+    fn painted() -> (Doc, Id) {
+        let mut d = Doc::default();
+        let mut image = photo(200.0);
+        image.bin.strokes.push(Stroke {
+            points: vec![pt(40.0, 40.0), pt(120.0, 40.0)],
+            radius: 20.0,
+            paint: true,
+        });
+        let (_, p) = d.add_image("写真", image, Some(1.0));
+        (d, p)
+    }
+
+    #[test]
+    fn 部品の設定がなければ_画像の設定で認識し_書き出さない() {
+        let (mut d, p) = painted();
+        assert_eq!(d.trace(p).unwrap(), 2);
+        let json = serde_json::to_string(&d).unwrap();
+        for key in ["\"bin\":null", "silhouette", "edited"] {
+            assert!(!json.contains(key), "{key}");
+        }
+        // 部品の設定は、その部品だけに効く
+        let copy = d.duplicate(p).unwrap();
+        d.part_mut(copy).unwrap().bin = Some(Arc::new(Binarize::default()));
+        assert_eq!((d.trace(p).unwrap(), d.trace(copy).unwrap()), (2, 1));
+    }
+
+    #[test]
+    fn 複製と貼り付けは設定を引き継ぎ_同じ跡は_1_回だけ数える() {
+        let (mut d, p) = painted();
+        let own = Arc::new(
+            d.source(d.part(p).unwrap().source)
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .bin
+                .clone(),
+        );
+        d.part_mut(p).unwrap().bin = Some(own.clone());
+        let copy = d.duplicate(p).unwrap();
+        assert_eq!(d.part(copy).unwrap().bin.as_ref(), Some(&own));
+        let clip = d.copy(&[p]);
+        let mut other = Doc::default();
+        let added = other.paste(&clip).unwrap();
+        assert_eq!(other.part(added[0]).unwrap().bin.as_ref(), Some(&own));
+        let corners = d.bounds(d.part(p).unwrap()).unwrap().corners();
+        let cut = d.crop(p, &corners).unwrap();
+        assert_eq!(d.part(cut).unwrap().bin.as_ref(), Some(&own));
+        // 上限の手前まで塗った作業は、複製をいくら作っても開ける
+        let pic = d.picture(d.part(p).unwrap()).unwrap().clone();
+        let stroke = Stroke {
+            points: vec![pt(0.0, 0.0), pt(600.0, 500.0)],
+            radius: 1000.0,
+            paint: true,
+        };
+        let n = (MAX_BRUSH_WORK / 2 / stroke.work(pic.w(), pic.h())) as usize;
+        let mut many = (*own).clone();
+        many.strokes = vec![stroke.clone(); n];
+        let many = Arc::new(many);
+        d.part_mut(p).unwrap().bin = Some(many.clone());
+        d.part_mut(copy).unwrap().bin = Some(many.clone());
+        for _ in 0..3 {
+            d.duplicate(p).unwrap();
+        }
+        d.brush_fits().unwrap();
+        // 中身の違う跡が足されれば、数える
+        let mut more = (*many).clone();
+        more.strokes = vec![
+            Stroke {
+                radius: 999.0,
+                ..stroke
+            };
+            n * 2
+        ];
+        d.part_mut(copy).unwrap().bin = Some(Arc::new(more));
+        assert!(d.brush_fits().is_err());
+    }
+
+    #[test]
+    fn 部品の設定の使えない値は断る() {
+        let (mut d, p) = painted();
+        let mut bin = Binarize::default();
+        bin.strokes.push(Stroke {
+            points: vec![pt(f64::NAN, 0.0)],
+            radius: 1.0,
+            paint: true,
+        });
+        d.part_mut(p).unwrap().bin = Some(Arc::new(bin));
+        assert!(d.check().is_err());
+    }
+
+    #[test]
+    fn シルエットは見た目だけを変え_認識は変わらない() {
+        let (mut d, p) = painted();
+        d.trace(p).unwrap();
+        let before: Vec<Path> = d
+            .part(p)
+            .unwrap()
+            .lines
+            .iter()
+            .map(|l| l.path.clone())
+            .collect();
+        let source = d.part(p).unwrap().source;
+        let img = d.source_mut(source).unwrap().image.as_mut().unwrap();
+        img.silhouette = Some(Binarize {
+            invert: true,
+            ..Binarize::default()
+        });
+        assert_ne!(
+            d.look(source).unwrap().px(),
+            d.picture(d.part(p).unwrap()).unwrap().px()
+        );
+        d.trace(p).unwrap();
+        let after: Vec<Path> = d
+            .part(p)
+            .unwrap()
+            .lines
+            .iter()
+            .map(|l| l.path.clone())
+            .collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn 手で直した線は印が付き_残すを選べば二重にならない() {
+        let (mut d, p) = painted();
+        d.trace(p).unwrap();
+        let line = d.part(p).unwrap().lines[0].clone();
+        d.change_line(p, line.id, |path| path.clone());
+        assert!(!d.part(p).unwrap().lines[0].edited, "形を変えていない");
+        d.change_line(p, line.id, |path| {
+            path.transform(&Affine::translate(pt(3.0, 0.0)), 0.01)
+        });
+        let moved = d.part(p).unwrap().lines[0].clone();
+        assert!(moved.edited);
+        let found = Traced::of(&d.field(d.part(p).unwrap()).unwrap());
+        d.put_traced(p, &found, true).unwrap();
+        let lines = &d.part(p).unwrap().lines;
+        assert_eq!(lines.len(), 2);
+        assert!(lines.contains(&moved));
+        d.put_traced(p, &found, false).unwrap();
+        let lines = &d.part(p).unwrap().lines;
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| !l.edited));
+    }
+
+    #[test]
+    fn 残す線は_対応する線_1_本だけを置き換える() {
+        let (mut d, p) = painted();
+        let square = |a: f64, hole, inner| Traced {
+            path: Path::rect(Rect::new(pt(a, a), pt(100.0 - a, 100.0 - a))),
+            hole,
+            inner,
+        };
+        // 細い枠の形: 外形、その内側の穴、穴の中の島
+        let found = vec![
+            square(0.0, false, false),
+            square(5.0, true, true),
+            square(10.0, false, true),
+        ];
+        d.put_traced(p, &found, false).unwrap();
+        let outer = d.part(p).unwrap().lines[0].id;
+        d.change_line(p, outer, |path| {
+            path.transform(&Affine::translate(pt(0.5, 0.0)), 0.01)
+        });
+        d.put_traced(p, &found, true).unwrap();
+        assert_eq!(d.part(p).unwrap().lines.len(), 3, "島が消えた");
+    }
+
+    /// 画像の全体を `n` 回塗る量の跡
+    fn heavy(d: &Doc, part: Id, work: u64) -> Binarize {
+        let pic = d.picture(d.part(part).unwrap()).unwrap();
+        let n = work / (pic.w() as u64 * pic.h() as u64 + 64);
+        let mut bin = Binarize::default();
+        bin.strokes.push(Stroke {
+            points: (0..=n).map(|k| pt((k % 2) as f64 * 100.0, 50.0)).collect(),
+            radius: 1e6,
+            paint: true,
+        });
+        bin
+    }
+
+    #[test]
+    fn 貼り付けで塗りの量が上限を超えるときは_断る() {
+        let (mut d, p) = painted();
+        let mut a = heavy(&d, p, MAX_BRUSH_WORK * 6 / 10);
+        d.part_mut(p).unwrap().bin = Some(Arc::new(a.clone()));
+        let clip = d.copy(&[p]);
+        a.strokes[0].radius = 2e6;
+        d.part_mut(p).unwrap().bin = Some(Arc::new(a));
+        assert!(d.brush_fits().is_ok());
+        let pasted = d.paste(&clip);
+        assert!(
+            pasted.is_err() || d.brush_fits().is_ok(),
+            "開けない作業ができる"
+        );
+    }
+
+    #[test]
+    fn シルエットの絵も_画素の数と塗りの量に数える() {
+        let (mut d, p) = painted();
+        let source = d.part(p).unwrap().source;
+        let look = heavy(&d, p, MAX_BRUSH_WORK * 2);
+        let before = d.source(source).unwrap().image.as_ref().unwrap().pixels();
+        let img = d.source_mut(source).unwrap().image.as_mut().unwrap();
+        img.silhouette = Some(look);
+        let one = img
+            .pic
+            .as_ref()
+            .map(|p| p.w() as u64 * p.h() as u64)
+            .unwrap();
+        assert_eq!(img.pixels(), before + one);
+        assert!(d.brush_fits().is_err());
+    }
+
+    #[test]
+    fn まとめての認識は_終わらない量なら始める前に断り_同じ部品は同じ結果になる() {
+        let (mut d, p) = painted();
+        let copy = d.duplicate(p).unwrap();
+        let found = d.trace_all(&[p, copy], false).unwrap();
+        assert_eq!(found[0], found[1]);
+        // 枠が少しずつ違う部品は、それぞれに跡を塗り直す
+        let heavy = Arc::new(heavy(&d, p, MAX_BRUSH_WORK * 6 / 10));
+        let mut parts = vec![p, copy];
+        for _ in 0..3 {
+            parts.push(d.duplicate(p).unwrap());
+        }
+        for (i, id) in parts.iter().enumerate() {
+            let pic = d.picture(d.part(*id).unwrap()).unwrap().bounds();
+            let part = d.part_mut(*id).unwrap();
+            part.crop = pic.corners().to_vec();
+            part.crop[0].x += i as f64 * 0.001;
+            part.bin = Some(heavy.clone());
+        }
+        let before = d.part(p).unwrap().lines.clone();
+        assert_eq!(d.trace_all(&parts, false), Err(TOO_MUCH.into()));
+        assert_eq!(d.part(p).unwrap().lines, before);
     }
 }

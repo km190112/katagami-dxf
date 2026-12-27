@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>型紙DXF 取扱説明書</title>
+<style>
+:root{--bg:#f7f8f8;--panel:#fff;--ink:#1d2628;--sub:#566367;--line:#d3dadc;--key:#1b5fd0;--fill:#e9eff0;--mark:#fbeae6;--cut:#c2331f;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#141a1c;--panel:#1c2427;--ink:#e6ecee;--sub:#a3b0b4;--line:#38454a;--key:#8db8ff;--fill:#263135;--mark:#3a2521;--cut:#ff8a73;color-scheme:dark}}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.8 "BIZ UDPGothic","Yu Gothic UI","Hiragino Sans","Noto Sans JP",sans-serif}
+.page{display:grid;grid-template-columns:250px minmax(0,1fr);max-width:1420px;margin:0 auto}
+nav{position:sticky;top:0;align-self:start;max-height:100vh;overflow-y:auto;padding:36px 18px 36px 20px;font-size:14.5px;line-height:1.5}
+nav b{display:block;margin-bottom:10px}
+nav ol{list-style:none;margin:0;padding:0}
+nav a{display:block;padding:5px 0;color:var(--ink);text-decoration:none}
+nav a:hover{text-decoration:underline;text-underline-offset:3px}
+main{padding:36px 24px 90px;border-left:1px solid var(--line)}
+h1{font-size:30px;line-height:1.35;margin:0 0 6px}
+h2{font-size:23px;line-height:1.4;margin:60px 0 14px;padding-top:16px;border-top:2px solid var(--ink)}
+h3{font-size:18px;line-height:1.5;margin:36px 0 8px}
+p,ul,ol{max-width:44em;margin:0 0 14px}
+ul,ol{padding-left:1.5em}
+li{margin:5px 0}
+a{color:var(--key);text-underline-offset:3px}
+.sub{color:var(--sub);font-size:14px}
+.btn{font-weight:700;white-space:nowrap}
+kbd{font:inherit;font-size:14px;padding:1px 7px;border:1px solid var(--line);background:var(--panel);white-space:nowrap}
+.warn,.tip{max-width:46em;padding:12px 18px;margin:0 0 18px;background:var(--fill)}
+.warn{background:var(--mark)}
+.warn b:first-child{color:var(--cut)}
+.warn p:last-child,.tip p:last-child{margin-bottom:0}
+.scroll{overflow-x:auto;margin:0 0 18px;border:1px solid var(--line);background:var(--panel)}
+table{border-collapse:collapse;width:100%;font-size:15px;line-height:1.65}
+th,td{text-align:left;vertical-align:top;padding:9px 13px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{background:var(--fill);white-space:nowrap}
+figure{margin:8px 0 24px}
+.shot{position:relative;border:1px solid var(--line);background:var(--panel)}
+.shot img{display:block;width:100%;height:auto}
+figcaption{margin-top:6px;color:var(--sub);font-size:14px}
+.spot{position:absolute;transform:translate(-50%,-50%);width:28px;height:28px;border-radius:50%;background:#c2331f;color:#fff;font-size:15px;line-height:28px;text-align:center;box-shadow:0 0 0 2px #fff}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,340px));gap:0 28px}
+@media (max-width:860px){.page{display:block}nav{position:static;max-height:none;padding:24px 20px 0}main{border-left:0;padding:20px 20px 70px}nav ol{columns:2}h1{font-size:25px}.spot{width:22px;height:22px;line-height:22px;font-size:13px}}
+@media (max-width:480px){nav ol{columns:1}}
+@media print{:root{--bg:#fff;--panel:#fff;--ink:#000;--sub:#444;--line:#bbb;--fill:#f0f0f0;--mark:#f6e6e2}nav{display:none}.page{display:block}main{border:0;padding:0}h2{break-before:page}figure,.warn,.tip,tr{break-inside:avoid}body{font-size:11pt}}
+</style>
+</head>
+<body>
+<div class="page">
+<nav aria-label="目次">
+<b>目次</b>
+<ol>
+<li><a href="#about">このソフトでできること</a></li>
+<li><a href="#before">使う前に</a></li>
+<li><a href="#screen">画面の見方</a></li>
+<li><a href="#quick">はじめての型紙</a></li>
+<li><a href="#s1">1 取り込み</a></li>
+<li><a href="#s2">2 補正</a></li>
+<li><a href="#s3">3 切り抜き・配置</a></li>
+<li><a href="#recog">外形の認識</a></li>
+<li><a href="#s4">4 外形・寸法</a></li>
+<li><a href="#s5">5 点検・出力（DXF）</a></li>
+<li><a href="#split">分けて切り、つなぐ</a></li>
+<li><a href="#print">紙に印刷する（PDF）</a></li>
+<li><a href="#pattern">パターンを使い回す</a></li>
+<li><a href="#fit">機械に合わせる</a></li>
+<li><a href="#config">設定</a></li>
+<li><a href="#save">保存と復旧</a></li>
+<li><a href="#trouble">困ったとき</a></li>
+<li><a href="#keys">キーとマウス</a></li>
+<li><a href="#dxf">DXF の中身</a></li>
+<li><a href="#legal">注意と免責</a></li>
+</ol>
+</nav>
+<main>
+<h1>型紙DXF 取扱説明書</h1>
+<p class="sub">版 {{版}}　対象: Windows 11（64 ビット）</p>
+
+<h2 id="about">このソフトでできること</h2>
+<p>写真・PDF・図面から、カッティングプロッタの制御ソフトへ渡せる<b>実寸の型紙</b>を作ります。プロッタがなくても、ふつうのプリンタで実寸の型紙を印刷できます。</p>
+<div class="scroll"><table>
+<tr><th>元になる物</th><th>作れる物</th></tr>
+<tr><td>写真、スキャン、画面キャプチャ、PDF、DXF、数値で書いた四角や円</td><td>DXF（実寸・mm）、PDF（実寸で印刷する型紙）</td></tr>
+</table></div>
+<p>インターネットには接続しません。写真や図面が外へ送られることはありません。</p>
+
+<h2 id="before">使う前に</h2>
+<h3>用意する</h3>
+<ol>
+<li><code>katagami-dxf.exe</code> を、「ドキュメント」などの自分が書き込めるフォルダに置きます。</li>
+<li>ダブルクリックで始めます。インストールは要りません。</li>
+</ol>
+<p>始めるときに「Windows によって PC が保護されました」と出ることがあります。発行元の署名を付けていないためです。入手元が正しいことを確かめてから、「詳細情報」→「実行」を選びます。</p>
+<div class="tip"><p><b>「Program Files」には置かないでください。</b>ソフトと同じ場所にパターンのフォルダを作るので、書き込めない場所では登録ができません。</p></div>
+<h3>やめるとき（取り除き方）</h3>
+<p><code>katagami-dxf.exe</code> と、設定の入ったフォルダ <code>%LOCALAPPDATA%\katagami-dxf</code> を消します。登録したパターンを残したいときは、先に「パターン」フォルダを別の場所へ移します。</p>
+
+<h2 id="screen">画面の見方</h2>
+{{図 11_外形_決定|手順 4 の画面||548:26 150:470 560:300 1270:85 640:800 1012:823}}
+<ol>
+<li><b>手順</b>　1〜5 を左から順に進みます。前の手順には、いつでも戻れます。</li>
+<li><b>一覧</b>　取り込んだ画像と、切り抜いた部品が並びます。クリックで選びます。</li>
+<li><b>作業シート</b>　部品を並べる台です。大きさは実寸です。緑の点線は機械のカット範囲、<b>赤い線が実際に切る線</b>です。</li>
+<li><b>操作の欄</b>　選んだ手順の操作が出ます。下に続くときは、マウスホイールで送ります。</li>
+<li><b>縮尺と、次にすること</b>　縮尺が決まるまで「未決定」と赤で出ます。迷ったら、ここの「次にすること」を見てください。</li>
+<li><b>拡大・縮小</b>　見え方だけが変わり、型紙の寸法は変わりません。</li>
+</ol>
+
+<h2 id="quick">はじめての型紙</h2>
+<p>写真 1 枚から DXF を作るまでの流れです。細かい説明は、それぞれの手順の章にあります。</p>
+<ol>
+<li>切りたい物の横に、定規か A4 の紙を置いて、真上から撮ります。</li>
+<li>写真を画面へドラッグします。</li>
+<li>「4 外形・寸法」を開き、<span class="btn">外形を認識…</span> を押します。</li>
+<li>赤い線が形に合っていれば <span class="btn">この外形で決める</span> を押します。ずれていれば、しきい値を動かします。</li>
+<li><span class="btn">2 点を測る</span> を押し、長さの分かる 2 点をクリックします。実際の長さを mm で入れ、<span class="btn">全体をこの実寸に合わせる</span> を押します。</li>
+<li>「5 点検・出力」を開き、点検の結果を見て <span class="btn">DXF を保存…</span> を押します。</li>
+<li>制御ソフトで、<b>単位を mm にして</b>読み込みます。</li>
+</ol>
+<div class="warn"><p><b>本番の材料を切る前に、必ず試し切りをしてください。</b><a href="#fit">機械に合わせる</a>の章のとおりに、確かめ用の四角を切って測ります。</p></div>
+
+<h2 id="s1">1 取り込み</h2>
+<p>ファイルを画面へドラッグするか、<span class="btn">写真・PDF・DXF を開く</span> を押します。何枚でもまとめて選べます。画面キャプチャは <kbd>Ctrl</kbd>+<kbd>V</kbd> で貼り付けます。</p>
+<div class="scroll"><table>
+<tr><th>種類</th><th>取り込み方</th></tr>
+<tr><td>写真・画像</td><td>JPEG・PNG・BMP・TIFF。iPhone の HEIC は開けません。撮る前に、カメラの設定で「互換性優先」を選んでください</td></tr>
+<tr><td>PDF</td><td>ページと取り込み方を選びます（下の図）</td></tr>
+<tr><td>DXF</td><td>線をそのまま取り込みます。単位が書かれていないときは、mm・cm・m・インチから選びます</td></tr>
+</table></div>
+<h3>写真の撮り方</h3>
+<p>寸法の正確さは、ほとんど撮り方で決まります。</p>
+<ul>
+<li>真上から、できるだけ離れて撮り、写真の中央に収める</li>
+<li>型紙と<b>同じ高さ</b>に、定規か A4 の紙を置く。高さが違うと、その分だけ寸法がずれる</li>
+<li>白い紙の上に暗い型紙など、色の差がはっきりする組み合わせにする</li>
+<li>影と、反りや浮きをなくす</li>
+</ul>
+<p>1 m を超える型紙は、写真では正確に作れません。図面の PDF や DXF から作ってください。</p>
+<h3>PDF を取り込む</h3>
+{{図 20_小窓_PDF|PDF から取り込む画面|265,95,1055,735}}
+<div class="scroll"><table>
+<tr><th>ボタン</th><th>使うとき</th></tr>
+<tr><td>線を取り込む</td><td>図面の PDF。<b>いちばん正確</b>なので、押せるときはこれを選ぶ</td></tr>
+<tr><td>中の画像を取り出す</td><td>スキャンした PDF など、中身が画像のとき</td></tr>
+<tr><td>ページ全体を画像にする</td><td>上の 2 つでうまくいかないとき</td></tr>
+</table></div>
+<p>図面に「1:2」などの縮尺が書かれていたら、「図面の縮尺」に入れます。実寸に直して取り込みます。</p>
+
+<h2 id="s2">2 補正</h2>
+<p>写真の傾きや歪みを直します。真上からきれいに撮れた写真、画面キャプチャ、図面では、飛ばして構いません。</p>
+<div class="tip"><p>補正をすると、その画像の切り抜きと外形はやり直しになります。<b>切り抜く前に</b>済ませてください。</p></div>
+<h3>傾きを直す</h3>
+{{図 05_補正_傾き|紙の四隅を選んだところ}}
+<ol>
+<li><span class="btn">四隅を選ぶ</span> を押し、写真に写った四角（A4 の紙など）の四隅をクリックします。点はドラッグで動かせます。拡大すると正確に合わせられます。</li>
+<li>四角の幅と高さを入れます。A4 と A3 はボタンで入ります。</li>
+<li><span class="btn">傾きを直す</span> を押します。<b>縮尺も同時に決まります。</b></li>
+</ol>
+<h3>レンズの歪みを直す</h3>
+<p>写真の端で直線が曲がって写るときに使います。カメラとズームの組ごとに、1 度だけ設定を作ります。</p>
+<ol>
+<li><span class="btn">レンズの設定を作る…</span> から格子の PDF を保存し、倍率 100% で印刷して平らな板に貼ります。</li>
+<li>型紙を撮るときと同じズームで、角度を変えて 10 枚ほど撮ります。格子を写真の端まで入れます。</li>
+<li>設定に名前を付け、写真をまとめて選びます。残った歪みの平均が 0.5 画素以下なら、うまくいっています。</li>
+</ol>
+<p>次からは、写真を取り込んだ後に設定を選ぶだけです。</p>
+<h3>写真をシルエットにする</h3>
+<p>写真を白黒の絵に変えます。見た目と、PDF に刷る画像が変わります。外形の認識には影響しません。チェックを外すと元に戻ります。</p>
+
+<h2 id="s3">3 切り抜き・配置</h2>
+<p>1 枚の写真に 1 つしか写っていなければ、飛ばして構いません。</p>
+{{図 07_配置_切り抜き|写真の上を囲んで切り抜くところ}}
+<h3>切り抜く</h3>
+<p><span class="btn">四角</span>・<span class="btn">多角形</span>・<span class="btn">なぞる</span> のどれかを選び、写真の上を囲みます。囲んだ中が新しい部品になります。続けて何個でも切り抜けます。多角形は角を順にクリックし、最後にダブルクリックします。</p>
+<p>囲んだ枠そのものを切る線にしたいときは、<span class="btn">切り抜いた枠をカット線にする</span> を押します。</p>
+<h3>並べる</h3>
+<ul>
+<li>部品はドラッグで動かします。上に出る丸いつまみを引くと回ります。位置と角度は数値でも入れられます。</li>
+<li>左右の対になる部品は、<span class="btn">反転して複製</span> で作れます。</li>
+<li>緑の点線（カット範囲）の中に収めます。はみ出すと、点検で知らせます。</li>
+<li><kbd>Ctrl</kbd>+<kbd>C</kbd> と <kbd>Ctrl</kbd>+<kbd>V</kbd> で、部品をコピーして貼り付けられます。画像・線・寸法が一緒に付きます。</li>
+</ul>
+
+<h2 id="recog">外形の認識</h2>
+<p>手順 3 か 4 の <span class="btn">外形を認識…</span> を押すと、選んだ部品だけを大きく出す専用の画面に変わります。部品を選んでいなければ、全部の画像が対象になります。</p>
+{{図 50_認識_写真の上の外形|外形の認識の画面。赤い線が切る線になる}}
+<ol>
+<li>写真の上の赤い線を見ます。形に合っていれば、そのまま <span class="btn">この外形で決める</span> を押します。</li>
+<li>ずれていれば、しきい値のスライダーを動かします。赤い線がすぐに変わります。</li>
+<li>部品が複数あるときは、<span class="btn">この外形で決めて次へ</span> で順に進みます。</li>
+</ol>
+<p>決めるまで、作業は変わりません。<span class="btn">やめる</span> で元の画面に戻ります。設定は部品ごとに覚えるので、後から開いて直せます。</p>
+<h3>うまく取れないとき</h3>
+<div class="scroll"><table>
+<tr><th>様子</th><th>すること</th></tr>
+<tr><td>明るい型紙を暗い台で撮った</td><td>「白と黒を入れ替える」にチェックを付ける</td></tr>
+<tr><td>片側だけ欠ける、影が形に混ざる</td><td>「明るさのむらに合わせる」にチェックを付ける</td></tr>
+<tr><td>小さな点がたくさん出る</td><td>「これより小さいごみを取る」の数を大きくする</td></tr>
+<tr><td>一部だけつながる、切れる</td><td><span class="btn">塗る</span> か <span class="btn">消す</span> を選び、画像の上をなぞって直す</td></tr>
+<tr><td>穴も切りたい</td><td>「内側の穴もカット線にする」にチェックを付ける。付けないと、穴は点線で出るだけで切られない</td></tr>
+</table></div>
+{{図 52_認識_ブラシの後|「消す」で左から切れ込みを入れたところ（白黒で見る）}}
+<p>前に取った外形を手で直してあるときは、置き換えるか、直した線を残すかを選べます。</p>
+<p>手順 4 の <span class="btn">全部まとめて</span> は、この画面を開かずに、全部の部品の外形を一度に取ります。</p>
+
+<h2 id="s4">4 外形・寸法</h2>
+<h3>寸法を決める（必ず行う）</h3>
+<p>写真には実際の大きさが入っていません。長さの分かる所を 2 点選んで、実寸を教えます。</p>
+{{図 10_外形_2点|長さの分かる 2 点を選び、実寸を入れたところ}}
+<ol>
+<li><span class="btn">2 点を測る</span> を押し、2 点をクリックします。<b>できるだけ離れた 2 点</b>を選ぶほど正確です。点は後からドラッグで動かせます。</li>
+<li>「この 2 点の実寸」に、実際の長さを入れます。<code>3cm</code> のように入れても構いません。</li>
+<li>下の表から、合わせる範囲のボタンを押します。</li>
+</ol>
+<div class="scroll"><table>
+<tr><th>ボタン</th><th>変わる物</th></tr>
+<tr><td>全体をこの実寸に合わせる</td><td>全部。写真が 1 枚ならこれを使う</td></tr>
+<tr><td>この画像だけ合わせる</td><td>その画像と、そこから切り抜いた部品。距離を変えて撮った写真が混ざるときに使う</td></tr>
+<tr><td>選んだ部品だけ合わせる</td><td>選んだ部品だけ</td></tr>
+</table></div>
+<p>幅か高さが分かっていれば、「幅」「高さ」に直接入れても決まります。縦と横を別々に変えるときは、「縦横比を固定する」を外します。</p>
+<h3>水平・垂直・45 度に測る</h3>
+<p><span class="btn">2 点を測る</span> の下で向きを選ぶと、線がその向きにそろいます。「自由」のままでも、<kbd>Shift</kbd> を押している間は、いちばん近い向きにそろいます。</p>
+{{図 45_寸法_45度で測る|45 度にそろえて測ったところ}}
+<h3>外側へ広げる・内側へ縮める</h3>
+<p>「外形を外側へ」に 5 と入れると、外形より 5 mm 大きく切ります。縮めるときは −1 のように入れます。元の外形は残るので、後から何度でも変えられます。</p>
+<h3>線を直す</h3>
+{{図 28_点を囲んで選ぶ|余分な出っぱりの点を囲んで選んだところ}}
+<div class="scroll"><table>
+<tr><th>したいこと</th><th>操作</th></tr>
+<tr><td>余分な出っぱりや丸みを消して、まっすぐにする</td><td><span class="btn">点を動かす</span> で点を囲んで選び、<span class="btn">角を消して直線にする</span> を押す</td></tr>
+<tr><td>角を増やす</td><td><span class="btn">角を足す</span> を選び、線の上をクリックする。そのままドラッグで動かせる</td></tr>
+<tr><td>がたがたした曲線をなめらかにする</td><td><span class="btn">線を滑らかにする</span></td></tr>
+<tr><td>ほぼまっすぐ・直角・丸い所を、きちんとそろえる</td><td><span class="btn">形を整える（直線・直角・円）</span></td></tr>
+<tr><td>図面の要らない線を外す</td><td><span class="btn">線を選ぶ</span> で選び、<span class="btn">使わない</span> か <span class="btn">線を消す</span> を押す</td></tr>
+</table></div>
+<p>「滑らかにする」と「形を整える」は、線が動いてよい幅を mm で決めます。寸法を決めた後に使えます。</p>
+<h3>枠を書く</h3>
+<p>四角・円・多角形・折れ線を、マウスで書けます。大きさが決まっていれば、数値を入れて <span class="btn">四角を置く</span> か <span class="btn">円を置く</span> を押すほうが正確です。部品の上に書くと、その部品の線になります。内側に書けば穴になります。</p>
+<h3>名札を付ける</h3>
+<p>型紙の名前と、表・上の向きを付けられます。初めは DXF に出ません。ペンのない機械では、<b>文字の形に切れてしまう</b>ためです。</p>
+
+<h2 id="s5">5 点検・出力（DXF）</h2>
+<p>この画面では、部品も線も動きません。形を直すときは、手順 4 に戻ります。</p>
+{{図 14_出力_問題あり|点検で、カット範囲からのはみ出しを知らせているところ}}
+<ol>
+<li>上に <span class="btn">DXF</span> が選ばれているのを確かめます。</li>
+<li>「点検」の結果を見ます。項目をクリックすると、その場所が出ます。
+<ul><li><b>赤</b>: 直さないと保存できません。縮尺が未決定のときなどです。</li><li><b>黄</b>: 保存はできますが、確かめてください。</li></ul></li>
+<li>材料の実測補正を作ってあれば選びます（<a href="#fit">機械に合わせる</a>）。</li>
+<li><span class="btn">DXF を保存…</span> を押します。</li>
+</ol>
+<p>「選んだ部品だけ出す」にチェックを付けると、選んだ部品だけを保存します。</p>
+
+<h2 id="split">分けて切り、つなぐ</h2>
+<p>紙やカット範囲に収まらない型紙を、何枚かに分けて切ります。小さい紙しかないときにも使えます。</p>
+{{図 15b_出力_分割_自動|2 枚に分けたところ。青い点線が分ける位置}}
+<ol>
+<li>左の一覧で、分ける部品を 1 つ選びます。</li>
+<li>「紙の大きさ」を選びます。「自動」なら、チェックを付けた紙から、枚数の少なくなる物を選びます。</li>
+<li>重ね幅を入れます。0 にすると、端どうしを合わせる突き合わせになります。</li>
+<li><span class="btn">最適な並びにする</span> を押します。穴や細い所をできるだけ避けて分けます。</li>
+<li>位置を変えるときは、青い点線をドラッグします。数値でも入れられます。</li>
+<li><span class="btn">DXF を保存…</span> を押すと、<code>型紙_1of2.dxf</code> のように 1 枚ずつ保存されます。</li>
+</ol>
+<p>つなぐときは、両方の片に付いた合わせ印をそろえて重ねます。貼った後に、「つないだ後に測る場所」の寸法と比べてください。</p>
+<p>よく使う紙は、大きさを入れて <span class="btn">この大きさを登録</span> を押すと、次から選べます。<span class="btn">分割をやめて 1 枚に戻す</span> で、いつでも元に戻せます。</p>
+
+<h2 id="print">紙に印刷する（PDF）</h2>
+<p>ふつうのプリンタで、実寸の型紙を印刷します。大きい型紙は、A4 や A3 に自動で分かれます。</p>
+{{図 16b_出力_PDF|A3 の紙 2 枚に分けたところ。数字は紙の番号}}
+<ol>
+<li>「5 点検・出力」で <span class="btn">PDF（紙に印刷）</span> を押します。枚数が最も少ない並びで、紙が置かれます。</li>
+<li>A3 が使えないときは、「紙」で A4 を選びます。</li>
+<li>並びを変えるときは、紙をドラッグします。赤く塗られた所は、どの紙にも入っていない所です。<span class="btn">最適な並びにする</span> で、初めの並びに戻ります。</li>
+<li>刷る物を選びます。画像（なし・元の画像・2 値化後）、元の外形、カット線、名札を選べます。</li>
+<li><span class="btn">PDF を保存…</span> を押します。</li>
+</ol>
+<div class="warn"><p><b>印刷の画面では、倍率を 100%（実際のサイズ）にしてください。</b>「用紙に合わせる」「余白に収める」を選ぶと、実寸になりません。</p><p>印刷したら、1 枚目の目盛りが 100 mm になっているかを定規で確かめます。</p></div>
+<p>貼り合わせるときは、番号の順に、十字の印どうしを重ねます。番号・印刷枠・十字・目盛りは、チェックを外すと紙に出なくなります。</p>
+
+<h2 id="pattern">パターンを使い回す</h2>
+<p>よく使う外形に名前を付けて登録し、別の作業で使えます。</p>
+{{図 30_パターンの一覧_下2|パターンの一覧|1014,208,1320,700}}
+<ul>
+<li><b>登録する</b>　手順 4 で部品を選び、名前を入れて <span class="btn">選んだ部品の外形を登録</span> を押します。寸法が決まっている部品だけを登録できます。広げる幅は入りません。</li>
+<li><b>使う</b>　一覧で選び、<span class="btn">シートに置く</span> を押します。実寸のまま置かれます。開けないファイルには、赤い × と理由が出ます。</li>
+<li><b>人に渡す</b>　<span class="btn">フォルダを開く</span> で開いた場所の DXF ファイルを渡します。もらった人は、自分の「パターン」フォルダに入れて <span class="btn">一覧を読み直す</span> を押します。</li>
+<li><b>消す</b>　Windows のごみ箱へ移ります。間違えたときは、ごみ箱から戻せます。</li>
+</ul>
+
+<h2 id="fit">機械に合わせる</h2>
+<p>機械と材料には、それぞれわずかな伸び縮みがあります。材料ごとに一度測っておくと、その分を直して出力できます。</p>
+<ol>
+<li>「5 点検・出力」の下のほうにある「寸法を確かめる四角」で、大きさを選びます。大きいほど、ずれが分かりやすくなります。</li>
+<li><span class="btn">四角の DXF を保存…</span> を押し、使う材料で切ります。</li>
+<li>切った四角の横と縦を測ります。</li>
+<li><span class="btn">実測値から作る…</span> を押し、材料の名前と、正しい寸法、測った寸法を入れて保存します。</li>
+<li>次から、その材料を切るときに「材料の実測補正」で選びます。</li>
+</ol>
+{{図 23_小窓_補正|実測値を入れる画面|418,248,904,594}}
+<p>補正を選んだまま、もう一度四角を切って確かめると確実です。そのときは「選んでいる補正を掛ける」にチェックを付けて保存します。</p>
+
+<h2 id="config">設定</h2>
+<p>画面の上の <span class="btn">設定</span> で開きます。初めに、カット範囲を自分の機械に合わせてください。</p>
+{{図 40_設定_カット範囲|設定の画面。カット範囲を 2 つ登録したところ|278,115,1042,725}}
+<div class="scroll"><table>
+<tr><th>項目</th><th>決めること</th></tr>
+<tr><td>カット範囲</td><td>機械が切れる幅と高さ。機械ごとに名前を付けて登録できる</td></tr>
+<tr><td>作業シート</td><td>部品を並べる台の大きさ</td></tr>
+<tr><td>出力の初期値</td><td>DXF と PDF を出すときの、紙・重ね幅・刷る物など。出力の画面で値を決めてから、ボタンで覚える</td></tr>
+<tr><td>パターンの保存先</td><td>初めは、ソフトと同じ場所の「パターン」フォルダ</td></tr>
+</table></div>
+<p><span class="btn">初期値にする</span> を押した大きさは、<b>次に始める新しい作業</b>から使われます。今の作業にすぐ使うときは、<span class="btn">今の作業で使う</span> を押します。</p>
+
+<h2 id="save">保存と復旧</h2>
+<ul>
+<li><kbd>Ctrl</kbd>+<kbd>S</kbd> で、作業を <code>.katagami</code> ファイルに保存します。写真も中に入るので、このファイルだけで続きから始められます。</li>
+<li>DXF と PDF は出力した結果です。後で直すかもしれないときは、作業も保存してください。</li>
+<li>30 秒ごとに自動で控えを取ります。急に終わってしまったときは、次に始めると「残っている作業を開く」と出ます。</li>
+<li>間違えた操作は、<kbd>Ctrl</kbd>+<kbd>Z</kbd> で元に戻せます。</li>
+</ul>
+
+<h2 id="trouble">困ったとき</h2>
+<div class="scroll"><table>
+<tr><th>様子</th><th>すること</th></tr>
+<tr><td>DXF を保存できない</td><td>左下の縮尺が「未決定」なら、<a href="#s4">寸法を決める</a>。決まっていれば、点検の赤い項目を直す</td></tr>
+<tr><td>制御ソフトで大きさが違う</td><td>読み込みの単位を mm にする。DXF は 1 単位が 1 mm</td></tr>
+<tr><td>切った物の寸法が少し違う</td><td><a href="#fit">材料の実測補正</a>を作って選ぶ</td></tr>
+<tr><td>印刷した型紙の寸法が違う</td><td>印刷の倍率を 100% にする。1 枚目の目盛りで確かめる</td></tr>
+<tr><td>写真から作った型紙がゆがむ</td><td>真上から、離れて撮り直す。撮り直せないときは<a href="#s2">傾きを直す</a></td></tr>
+<tr><td>厚みのある物の寸法が合わない</td><td>取りたい面と同じ高さに、定規か紙を置いて撮り直す。補正では直らない</td></tr>
+<tr><td>部品が動かない</td><td>「5 点検・出力」では動かない。手順 3 か 4 に戻る</td></tr>
+<tr><td>パターンを登録できない</td><td>書き込めるフォルダにソフトを移すか、<a href="#config">設定</a>でパターンの保存先を変える</td></tr>
+<tr><td>パターンの保存先が見つからない</td><td>外した USB メモリや共有フォルダをつなぎ直すか、設定で保存先を選び直す</td></tr>
+<tr><td>設定が初めの状態に戻った</td><td>設定ファイルが壊れていた可能性がある。壊れたファイルは <code>settings.json.bak</code> として残っている</td></tr>
+</table></div>
+
+<h2 id="keys">キーとマウス</h2>
+<div class="scroll"><table>
+<tr><th>操作</th><th>働き</th></tr>
+<tr><td>ホイール</td><td>拡大・縮小（カーソルの位置が中心）</td></tr>
+<tr><td>右ボタンか中ボタンでドラッグ</td><td>画面を動かす。何もない所を左ボタンで引いても動く</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>0</kbd></td><td>全体を表示</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd>、<kbd>Ctrl</kbd>+<kbd>S</kbd>、<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td><td>開く、保存、別名で保存</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd>、<kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>元に戻す、やり直す</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd>、<kbd>Ctrl</kbd>+<kbd>V</kbd></td><td>部品をコピー、貼り付け。画面キャプチャも貼り付けられる</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd>、<kbd>Ctrl</kbd>+<kbd>D</kbd>、<kbd>Delete</kbd></td><td>すべて選ぶ、複製、消す</td></tr>
+<tr><td>矢印、<kbd>Shift</kbd>+矢印</td><td>1 mm、10 mm ずつ動かす</td></tr>
+<tr><td><kbd>Shift</kbd> を押しながら測る</td><td>水平・垂直・45 度にそろえる</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>選んでいる操作をやめる</td></tr>
+</table></div>
+
+<h2 id="dxf">DXF の中身</h2>
+<p>形式は DXF 2000 で、1 単位が 1 mm です。直線・円弧・円・折れ線だけを使います。線の種類ごとに、レイヤーが分かれています。</p>
+<div class="scroll"><table>
+<tr><th>レイヤー</th><th>中身</th></tr>
+<tr><td><code>CUT_OUTER</code></td><td>外形</td></tr>
+<tr><td><code>CUT_HOLE</code></td><td>穴</td></tr>
+<tr><td><code>CUT_JOINT</code></td><td>分けた片の、つなぎ目を含む輪郭</td></tr>
+<tr><td><code>MARK</code></td><td>合わせ印。切るか、ペンで描くかは制御ソフトで選ぶ</td></tr>
+<tr><td><code>LABEL</code></td><td>名札。初めは出さない</td></tr>
+</table></div>
+
+<h2 id="legal">注意と免責</h2>
+<ul>
+<li>写真から作った型紙は、切る前に 2 か所以上の寸法を実物と比べてください。</li>
+<li>このソフトは、カット圧・速度・刃の補正を扱いません。機械の説明書に従ってください。</li>
+<li>他人の図面や型紙を使うときは、権利を持つ人の許しを得てください。</li>
+<li>このソフトは MIT ライセンスで、<b>無保証</b>で提供されます。使ったことによる材料の損失や寸法の違いなどの損害について、作者は責任を負いません。全文は <code>LICENSE</code> にあります。</li>
+<li>使っている部品のライセンスは、画面の上の <span class="btn">情報</span> と <code>THIRD-PARTY-NOTICES.txt</code> で確かめられます。画面には Slint を使っています。</li>
+</ul>
+</main>
+</div>
+</body>
+</html>

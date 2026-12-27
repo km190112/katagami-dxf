@@ -1,6 +1,7 @@
 // 手順ごとの右側の欄。
-import { App, Cmd, Field, Step, Tool } from "types.slint";
-import { Look, Note, Section, Entry, Num, Do, Pick, Check, Choose, Slide } from "parts.slint";
+import { ScrollView } from "std-widgets.slint";
+import { App, Cmd, Field, Out, Step, Tool } from "types.slint";
+import { Look, Note, Section, Entry, Num, Do, Pick, Check, Choose, Slide, PatternItem } from "parts.slint";
 
 export component ImportPanel inherits VerticalLayout {
     spacing: 10px;
@@ -14,6 +15,58 @@ export component ImportPanel inherits VerticalLayout {
     }
 }
 
+// しきい値などの欄。シルエットと、外形の認識の画面で使う
+component Shade inherits VerticalLayout {
+    spacing: 7px;
+    HorizontalLayout {
+        spacing: 6px;
+        Slide { value: App.s.threshold; field: Field.threshold; }
+        Entry { box: 56px; value: round(App.s.threshold); field: Field.threshold; }
+    }
+    Check { text: "しきい値を自動で決める"; on: App.s.auto; cmd: Cmd.auto; }
+    Check { text: "白と黒を入れ替える（暗い台に明るい型紙）"; on: App.s.invert; cmd: Cmd.invert; }
+    Check { text: "明るさのむらに合わせる"; on: App.s.flatten; cmd: Cmd.flatten; }
+    Num { label: "これより小さいごみを取る"; unit: "画素"; value: App.s.spot; field: Field.spot; }
+    Num { label: "これより小さい穴を埋める"; unit: "画素"; value: App.s.fill; field: Field.fill; }
+}
+
+export component RecogPanel inherits VerticalLayout {
+    spacing: 10px;
+    Text { text: App.s.recog-title; font-weight: 700; font-size: 15px; overflow: elide; }
+    if App.s.recog-at + 1 < App.s.recog-count: Do { text: "この外形で決めて次へ"; primary: true; height: 38px; cmd: Cmd.recog-next; }
+    if App.s.recog-at + 1 >= App.s.recog-count: Do { text: "この外形で決める"; primary: true; height: 38px; cmd: Cmd.recog-apply; }
+    HorizontalLayout {
+        spacing: 6px;
+        if App.s.recog-count > 1: Do { text: "前の部品へ"; cmd: Cmd.recog-prev; enabled: App.s.recog-at > 0; }
+        Do { text: "やめる"; cmd: Cmd.recog-quit; }
+    }
+    Section {
+        title: "見つけた形";
+        Text { text: App.s.recog-counts; }
+        if App.s.recog-advice != "": Text { text: App.s.recog-advice; wrap: word-wrap; color: Look.bad; font-size: 12px; }
+        HorizontalLayout {
+            spacing: 4px;
+            Do { text: "写真の上に外形"; primary: !App.s.mask; cmd: Cmd.mask; n: 0; }
+            Do { text: "白黒で見る"; primary: App.s.mask; cmd: Cmd.mask; n: 1; }
+        }
+    }
+    Section {
+        title: "形をはっきり出す（2 値化）";
+        Shade { }
+        Check { text: "内側の穴もカット線にする"; on: App.s.recog-holes; cmd: Cmd.holes; }
+    }
+    Section {
+        title: "手で直す";
+        HorizontalLayout {
+            spacing: 6px;
+            Pick { text: "塗る"; tool: Tool.paint; }
+            Pick { text: "消す"; tool: Tool.erase; }
+        }
+        Num { label: "ブラシの太さ"; unit: "画素"; value: App.s.brush; field: Field.brush; }
+        if App.s.strokes > 0: Do { text: "手直しを全部やめる（" + App.s.strokes + " 回分）"; cmd: Cmd.clear-strokes; }
+    }
+}
+
 export component CorrectPanel inherits VerticalLayout {
     spacing: 10px;
     if !App.s.has-image: Note { text: "左の一覧から、直す画像を選んでください。図面の線は直す必要がありません。"; }
@@ -22,28 +75,10 @@ export component CorrectPanel inherits VerticalLayout {
         Text { text: App.s.image-name; font-weight: 700; font-size: 15px; overflow: elide; }
         Note { text: App.s.image-info; }
         Section {
-            title: "形をはっきり出す（2 値化）";
-            Check { text: "白黒で見る"; on: App.s.mask; cmd: Cmd.mask; }
-            HorizontalLayout {
-                spacing: 6px;
-                Slide { value: App.s.threshold; field: Field.threshold; }
-                Entry { box: 56px; value: round(App.s.threshold); field: Field.threshold; }
-            }
-            Check { text: "しきい値を自動で決める"; on: App.s.auto; cmd: Cmd.auto; }
-            Check { text: "白と黒を入れ替える（暗い台に明るい型紙）"; on: App.s.invert; cmd: Cmd.invert; }
-            Check { text: "明るさのむらに合わせる"; on: App.s.flatten; cmd: Cmd.flatten; }
-            Num { label: "これより小さいごみを取る"; unit: "画素"; value: App.s.spot; field: Field.spot; }
-            Num { label: "これより小さい穴を埋める"; unit: "画素"; value: App.s.fill; field: Field.fill; }
-        }
-        Section {
-            title: "手で直す";
-            HorizontalLayout {
-                spacing: 6px;
-                Pick { text: "塗る"; tool: Tool.paint; }
-                Pick { text: "消す"; tool: Tool.erase; }
-            }
-            Num { label: "ブラシの太さ"; unit: "画素"; value: App.s.brush; field: Field.brush; }
-            if App.s.strokes > 0: Do { text: "手直しを全部やめる（" + App.s.strokes + " 回分）"; cmd: Cmd.clear-strokes; }
+            title: "写真をシルエットにする";
+            Check { text: "写真をシルエットにする"; on: App.s.silhouette; cmd: Cmd.silhouette; }
+            Note { text: "画像の見た目だけを変えます。外形の認識には使いません。"; }
+            if App.s.silhouette: Shade { }
         }
         Section {
             title: "傾きを直す";
@@ -143,6 +178,15 @@ component SizePanel inherits VerticalLayout {
     Section {
         title: "寸法を測る（幅 × 高さ）";
         Pick { text: "2 点を測る"; tool: Tool.measure; }
+        HorizontalLayout {
+            spacing: 4px;
+            for name[i] in ["自由", "水平", "垂直", "45 度"]: Do {
+                text: name;
+                primary: App.s.measure-dir == i;
+                cmd: Cmd.measure-dir;
+                n: i;
+            }
+        }
         if App.s.measure-ready: Text { text: App.s.measure-now; wrap: word-wrap; font-weight: 700; }
         if App.s.part-count == 0: Note { text: "部品を選ぶと、画像と外形の大きさが出ます。"; }
         if App.s.size-picture != "": Size { label: App.s.is-crop ? "切り抜いた画像" : "画像"; value: App.s.size-picture; mark: #5a6470; }
@@ -167,9 +211,14 @@ export component ArrangePanel inherits VerticalLayout {
     }
     if App.s.part-count == 0: Note { text: "部品を選ぶと、位置や向きを変えられます。"; }
     if App.s.part-count > 0: PlacePanel { }
+    Section {
+        title: "外形を認識";
+        Do { text: "外形を認識…"; cmd: Cmd.recognize; }
+    }
     SizePanel { }
     Section {
         title: "作業シート";
+        Choose { model: App.sheet-choices; index: App.s.sheet-choice; cmd: Cmd.sheet-choose; }
         Do { text: "重ならないように並べ直す"; cmd: Cmd.arrange; }
         Num { label: "幅"; value: App.s.sheet-w; field: Field.sheet-w; }
         Num { label: "高さ"; value: App.s.sheet-h; field: Field.sheet-h; }
@@ -182,7 +231,7 @@ export component ShapePanel inherits VerticalLayout {
         title: "外形を認識";
         HorizontalLayout {
             spacing: 6px;
-            Do { text: "選んだ部品"; primary: true; cmd: Cmd.trace; enabled: App.s.has-picture; }
+            Do { text: "外形を認識…"; primary: true; cmd: Cmd.recognize; }
             Do { text: "全部まとめて"; cmd: Cmd.trace-all; }
         }
         Check { text: "内側の穴もカット線にする"; on: App.s.holes; cmd: Cmd.holes; enabled: App.s.part-count > 0; }
@@ -221,7 +270,14 @@ export component ShapePanel inherits VerticalLayout {
             spacing: 6px;
             Pick { text: "線を選ぶ"; tool: Tool.lines; }
             Pick { text: "点を動かす"; tool: Tool.points; }
+            Pick { text: "角を足す"; tool: Tool.add-point; }
         }
+        if App.s.tool == Tool.points && App.s.line-count > 0: VerticalLayout {
+            spacing: 7px;
+            Note { text: App.s.point-count > 0 ? "点を " + App.s.point-count + " 個選んでいます。" : "何もない所からドラッグして点を囲み、下のボタンを押します。Ctrl か Shift で足せます。"; }
+            Do { text: "角を消して直線にする"; cmd: Cmd.straighten; enabled: App.s.point-count > 0; }
+        }
+        if App.s.tool == Tool.add-point: Note { text: "線の上をクリックすると点が増え、そのままドラッグで動かせます。続けて何度も足せます。"; }
         if App.s.line-count > 0: VerticalLayout {
             spacing: 7px;
             Note { text: App.s.line-info; }
@@ -271,6 +327,40 @@ export component ShapePanel inherits VerticalLayout {
             Do { text: "円を置く"; cmd: Cmd.put-circle; }
         }
     }
+    Section {
+        title: "パターン";
+        HorizontalLayout {
+            spacing: 6px;
+            Text { text: "名前"; vertical-alignment: center; }
+            Entry { number: false; value: App.s.pattern-name; field: Field.pattern-name; hint: "空なら部品の名前"; }
+        }
+        Do { text: "選んだ部品の外形を登録"; cmd: Cmd.pattern-add; enabled: App.s.part-count > 0; }
+        Note { text: "外形とカット線の穴を、今の向きと実寸で登録します。広げる幅は含めません。"; }
+        if App.patterns.length == 0: Note { text: "登録したパターンは、まだありません。"; }
+        if App.patterns.length > 0: ScrollView {
+            height: min(App.patterns.length * 56px, 226px);
+            VerticalLayout {
+                alignment: start;
+                for row[i] in App.patterns: PatternItem {
+                    row-data: row;
+                    clicked => { App.run(Cmd.pattern-pick, i); }
+                    placed => { App.run(Cmd.pattern-place, i); }
+                }
+            }
+        }
+        if App.s.pattern-note != "": Text { text: App.s.pattern-note; wrap: word-wrap; font-size: 12px; color: Look.bad; }
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: "シートに置く"; primary: true; cmd: Cmd.pattern-place; n: -1; enabled: App.s.pattern-picked; }
+            Do { text: "消す"; cmd: Cmd.pattern-remove; enabled: App.s.pattern-picked; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: "フォルダを開く"; cmd: Cmd.pattern-folder; }
+            Do { text: "一覧を読み直す"; cmd: Cmd.pattern-reload; }
+        }
+        Note { text: "このフォルダのファイルを渡すと、ほかの人も同じパターンを使えます。もらったファイルはこのフォルダに入れてください。"; }
+    }
     if App.s.part-count > 0: Section {
         title: "名札";
         Check { text: "名札を付ける"; on: App.s.label; cmd: Cmd.label; }
@@ -286,109 +376,195 @@ export component ShapePanel inherits VerticalLayout {
     }
 }
 
-export component OutputPanel inherits VerticalLayout {
-    spacing: 10px;
-    Section {
-        title: "点検";
-        Text { text: App.s.issue-title; wrap: word-wrap; color: App.s.blocked ? Look.bad : App.issues.length > 0 ? #a85b00 : Look.good; }
-        for i[n] in App.issues: Rectangle {
-            border-radius: 5px;
-            border-width: 1px;
-            border-color: i.alert ? Look.bad : #e0a040;
-            background: t.has-hover && i.selected ? Look.pale : Look.card;
-            t := TouchArea { enabled: i.selected; clicked => { App.run(Cmd.go-issue, n); } }
-            VerticalLayout {
-                padding: 7px;
-                Text { text: i.name; wrap: word-wrap; font-size: 12px; color: Look.ink; }
-                if i.selected: Text { text: "クリックで場所を表示"; font-size: 11px; color: Look.main; }
-            }
+// 点検の結果。DXF と PDF で同じ見た目にする
+component Checks inherits Section {
+    title: "点検";
+    Text { text: App.s.issue-title; wrap: word-wrap; color: App.s.blocked ? Look.bad : App.issues.length > 0 ? #a85b00 : Look.good; }
+    for i[n] in App.issues: Rectangle {
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: i.alert ? Look.bad : #e0a040;
+        background: t.has-hover && i.selected ? Look.pale : Look.card;
+        t := TouchArea { enabled: i.selected; clicked => { App.run(Cmd.go-issue, n); } }
+        VerticalLayout {
+            padding: 7px;
+            Text { text: i.name; wrap: word-wrap; font-size: 12px; color: Look.ink; }
+            if i.selected: Text { text: "クリックで場所を表示"; font-size: 11px; color: Look.main; }
         }
     }
+}
+
+component PrintPanel inherits VerticalLayout {
+    spacing: 10px;
+    Checks { }
     Section {
-        title: "DXF を保存";
-        Check { text: "選んだ部品だけ出す"; on: App.s.only-selected; cmd: Cmd.only-selected; }
-        Text { text: "材料の実測補正"; }
-        Choose { model: App.materials; index: App.s.material-index; cmd: Cmd.material-choose; }
-        if App.s.material-index > 0: Note { text: App.s.material-info; }
+        title: "紙";
+        Choose { model: App.print-kinds; index: App.s.print-kind; cmd: Cmd.print-kind; }
+        if App.s.print-kind >= 3: VerticalLayout {
+            spacing: 7px;
+            Num { label: "紙の幅"; value: App.s.custom-w; field: Field.custom-w; }
+            Num { label: "紙の高さ"; value: App.s.custom-h; field: Field.custom-h; }
+        }
+        Num { label: "となりと重ねる幅"; value: App.s.print-overlap; field: Field.print-overlap; }
+        Num { label: "刷れない端の余白"; value: App.s.print-margin; field: Field.print-margin; }
+        Do { text: "最適な並びにする"; primary: true; cmd: Cmd.print-arrange; }
+        Text { text: App.s.print-summary; wrap: word-wrap; color: Look.ink; }
+        Note { text: "紙はシートの上でドラッグして動かせます。Alt か Shift を押している間は吸い付きません。"; }
         HorizontalLayout {
             spacing: 6px;
-            Do { text: "実測値から作る…"; cmd: Cmd.material-dialog; }
-            if App.s.material-index > 0: Do { text: "消す"; cmd: Cmd.material-delete; }
+            Do { text: "紙を足す"; cmd: Cmd.sheet-add; }
+            Do { text: "番号を付け直す"; cmd: Cmd.sheet-renumber; }
         }
-        Do { text: "DXF を保存…"; primary: true; height: 38px; cmd: Cmd.export; enabled: !App.s.blocked; }
+    }
+    if App.s.sheet-title != "": Section {
+        title: App.s.sheet-title;
+        Num { label: "左端の位置"; value: App.s.paper-x; field: Field.paper-x; }
+        Num { label: "上端の位置"; value: App.s.paper-y; field: Field.paper-y; }
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: "A4"; primary: App.s.sheet-size == 1; cmd: Cmd.sheet-a4; }
+            Do { text: "A3"; primary: App.s.sheet-size == 2; cmd: Cmd.sheet-a3; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: "縦横を入れ替える"; cmd: Cmd.sheet-turn; }
+            Do { text: "消す"; cmd: Cmd.sheet-delete; }
+        }
     }
     Section {
-        title: "分けて切り、つなぐ";
-        if App.s.part-count != 1: Note { text: "分ける部品を 1 つ選んでください。"; }
-        if App.s.part-count == 1: VerticalLayout {
-            spacing: 7px;
-            Text { text: "紙の大きさ"; }
-            HorizontalLayout {
-                spacing: 4px;
-                Do { text: "範囲"; cmd: Cmd.paper; n: 0; }
-                Do { text: "A4 横"; cmd: Cmd.paper; n: 1; }
-                Do { text: "A3 横"; cmd: Cmd.paper; n: 3; }
-                Do { text: "A2 横"; cmd: Cmd.paper; n: 5; }
-            }
-            Num { label: "紙の幅"; value: App.s.paper-w; field: Field.paper-w; }
-            Num { label: "紙の高さ"; value: App.s.paper-h; field: Field.paper-h; }
-            Num { label: "重ね幅（0 で突き合わせ）"; value: App.s.overlap; field: Field.overlap; }
-            Do { text: App.s.split ? "紙に合わせて提案し直す" : "紙に合わせて分ける"; cmd: App.s.split ? Cmd.suggest : Cmd.split-on; }
-            HorizontalLayout {
-                spacing: 4px;
-                Text { text: "横"; vertical-alignment: center; }
-                Entry { box: 44px; value: App.s.cols; field: Field.cols; }
-                Text { text: "縦"; vertical-alignment: center; }
-                Entry { box: 44px; value: App.s.rows; field: Field.rows; }
-                Text { text: "枚に"; vertical-alignment: center; }
-                Do { text: "等分"; cmd: Cmd.equal; }
-            }
+        title: "刷る物";
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: "選んだ部品"; primary: !App.s.print-all; cmd: Cmd.print-target; n: 0; }
+            Do { text: "シート全部"; primary: App.s.print-all; cmd: Cmd.print-target; n: 1; }
         }
-        if App.s.part-count == 1 && App.s.split: VerticalLayout {
-            spacing: 7px;
-            Note { text: App.s.split-info; }
-            for j[n] in App.joints: Rectangle {
-                border-radius: 5px;
-                border-width: 1px;
-                border-color: Look.line;
-                background: Look.card;
-                VerticalLayout {
-                    padding: 7px;
-                    spacing: 5px;
-                    HorizontalLayout {
-                        Text { text: "つなぎ目 " + j.title; font-weight: 600; vertical-alignment: center; }
-                        Do { text: "消す"; cmd: Cmd.joint-delete; n: n; horizontal-stretch: 0; }
-                    }
-                    Num { label: "端からの位置"; value: j.at; field: Field.joint-at; no: n; }
-                    Num { label: "重ね幅"; value: j.overlap; field: Field.joint-overlap; no: n; }
-                    Text { text: "合わせ印の位置"; font-size: 12px; }
-                    Entry { number: false; value: j.marks; field: Field.joint-marks; no: n; hint: "空なら自動（例: 50、300）"; }
+        if App.s.print-none-chosen: Note { text: "部品を選んでいないので、シート全部を刷ります。左の一覧で選べます。"; }
+        Text { text: "画像"; }
+        Choose { model: ["なし", "元の画像", "2 値化後の画像"]; index: App.s.print-picture; cmd: Cmd.print-picture; }
+        Check { text: "元の外形（広げる前）"; on: App.s.print-outline; cmd: Cmd.print-outline; }
+        Check { text: "カット線"; on: App.s.print-cut; cmd: Cmd.print-cut; }
+        Check { text: "名札"; on: App.s.print-label; cmd: Cmd.print-label; }
+    }
+    Section {
+        title: "紙に刷る印";
+        Check { text: "番号"; on: App.s.print-number; cmd: Cmd.print-number; }
+        Check { text: "印刷枠"; on: App.s.print-frame; cmd: Cmd.print-frame; }
+        Check { text: "貼り合わせの十字"; on: App.s.print-cross; cmd: Cmd.print-cross; }
+        Check { text: "100 mm の目盛り"; on: App.s.print-ruler; cmd: Cmd.print-ruler; }
+        Note { text: "番号を外しても、画面の番号は消えません。"; }
+    }
+    Section {
+        title: "PDF を保存";
+        Text { text: "材料の実測補正"; }
+        Choose { model: App.materials; index: App.s.print-material; cmd: Cmd.print-material; }
+        if App.s.print-material > 0: Note { text: App.s.print-material-info; }
+        Do { text: "PDF を保存…"; primary: true; height: 38px; cmd: Cmd.print-save; enabled: !App.s.blocked; }
+        Do { text: "この PDF の設定を初期値にする"; cmd: Cmd.keep-pdf; }
+    }
+}
+
+export component OutputPanel inherits VerticalLayout {
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 6px;
+        Do { text: "DXF"; primary: App.s.out == Out.dxf; height: 38px; cmd: Cmd.out-dxf; }
+        Do { text: "PDF（紙に印刷）"; primary: App.s.out == Out.pdf; height: 38px; cmd: Cmd.out-pdf; }
+    }
+    if App.s.out == Out.pdf: PrintPanel { }
+    if App.s.out == Out.dxf: VerticalLayout {
+        spacing: 10px;
+        Checks { }
+        Section {
+            title: "DXF を保存";
+            Check { text: "選んだ部品だけ出す"; on: App.s.only-selected; cmd: Cmd.only-selected; }
+            Text { text: "材料の実測補正"; }
+            Choose { model: App.materials; index: App.s.material-index; cmd: Cmd.material-choose; }
+            if App.s.material-index > 0: Note { text: App.s.material-info; }
+            HorizontalLayout {
+                spacing: 6px;
+                Do { text: "実測値から作る…"; cmd: Cmd.material-dialog; }
+                if App.s.material-index > 0: Do { text: "消す"; cmd: Cmd.material-delete; }
+            }
+            Do { text: "DXF を保存…"; primary: true; height: 38px; cmd: Cmd.export; enabled: !App.s.blocked; }
+        }
+        Section {
+            title: "分けて切り、つなぐ";
+            if App.s.part-count != 1: Note { text: "分ける部品を 1 つ選んでください。"; }
+            if App.s.part-count == 1: VerticalLayout {
+                spacing: 7px;
+                Text { text: "紙の大きさ"; }
+                Choose { model: App.paper-choices; index: App.s.paper-choice; cmd: Cmd.paper-choice; }
+                if App.s.paper-auto: VerticalLayout {
+                    Note { text: "チェックを付けた紙から、枚数が少なくなる物を選びます。"; }
+                    for p[i] in App.auto-papers: Check { text: p.name; on: p.selected; cmd: Cmd.size-auto; n: i; }
+                }
+                Num { label: "紙の幅"; value: App.s.paper-w; field: Field.paper-w; }
+                Num { label: "紙の高さ"; value: App.s.paper-h; field: Field.paper-h; }
+                Num { label: "重ね幅（0 で突き合わせ）"; value: App.s.overlap; field: Field.overlap; }
+                HorizontalLayout {
+                    spacing: 4px;
+                    Entry { number: false; value: App.s.size-name; field: Field.size-name; hint: "登録の名前（空でもよい）"; }
+                    Do { text: "この大きさを登録"; cmd: Cmd.size-add; horizontal-stretch: 0; }
+                }
+                if App.s.size-registered: Do { text: "登録を消す"; cmd: Cmd.size-remove; }
+                Do { text: "最適な並びにする"; cmd: Cmd.split-best; }
+                HorizontalLayout {
+                    spacing: 4px;
+                    Text { text: "横"; vertical-alignment: center; }
+                    Entry { box: 44px; value: App.s.cols; field: Field.cols; }
+                    Text { text: "縦"; vertical-alignment: center; }
+                    Entry { box: 44px; value: App.s.rows; field: Field.rows; }
+                    Text { text: "枚に"; vertical-alignment: center; }
+                    Do { text: "等分"; cmd: Cmd.equal; }
                 }
             }
-            HorizontalLayout {
-                spacing: 6px;
-                Do { text: "左右の線を足す"; cmd: Cmd.joint-x; }
-                Do { text: "上下の線を足す"; cmd: Cmd.joint-y; }
+            if App.s.part-count == 1 && App.s.split: VerticalLayout {
+                spacing: 7px;
+                Note { text: App.s.split-info; }
+                for j[n] in App.joints: Rectangle {
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: Look.line;
+                    background: Look.card;
+                    VerticalLayout {
+                        padding: 7px;
+                        spacing: 5px;
+                        HorizontalLayout {
+                            Text { text: "つなぎ目 " + j.title; font-weight: 600; vertical-alignment: center; }
+                            Do { text: "消す"; cmd: Cmd.joint-delete; n: n; horizontal-stretch: 0; }
+                        }
+                        Num { label: "端からの位置"; value: j.at; field: Field.joint-at; no: n; }
+                        Num { label: "重ね幅"; value: j.overlap; field: Field.joint-overlap; no: n; }
+                        Text { text: "合わせ印の位置"; font-size: 12px; }
+                        Entry { number: false; value: j.marks; field: Field.joint-marks; no: n; hint: "空なら自動（例: 50、300）"; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Do { text: "左右の線を足す"; cmd: Cmd.joint-x; }
+                    Do { text: "上下の線を足す"; cmd: Cmd.joint-y; }
+                }
+                Num { label: "合わせ印の長さ"; value: App.s.mark-len; field: Field.mark-len; }
+                Num { label: "つなぎ目ごとの印の数"; unit: "か所"; value: App.s.mark-count; field: Field.mark-count; }
+                Num { label: "端から印まで"; value: App.s.mark-inset; field: Field.mark-inset; }
+                Do { text: "分割をやめて 1 枚に戻す"; cmd: Cmd.split-off; }
+                if App.checks.length > 0: Text { text: "つないだ後に測る場所"; font-weight: 600; }
+                for c in App.checks: HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: c.name; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                    Text { text: c.note; font-size: 12px; horizontal-alignment: right; }
+                }
+                if App.checks.length > 0: Do { text: "この一覧を保存…"; cmd: Cmd.checks-save; enabled: !App.s.blocked; }
             }
-            Num { label: "合わせ印の長さ"; value: App.s.mark-len; field: Field.mark-len; }
-            Num { label: "つなぎ目ごとの印の数"; unit: "か所"; value: App.s.mark-count; field: Field.mark-count; }
-            Num { label: "端から印まで"; value: App.s.mark-inset; field: Field.mark-inset; }
-            Do { text: "分割をやめて 1 枚に戻す"; cmd: Cmd.split-off; }
-            if App.checks.length > 0: Text { text: "つないだ後に測る場所"; font-weight: 600; }
-            for c in App.checks: HorizontalLayout {
-                spacing: 6px;
-                Text { text: c.name; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
-                Text { text: c.note; font-size: 12px; horizontal-alignment: right; }
-            }
-            if App.checks.length > 0: Do { text: "この一覧を保存…"; cmd: Cmd.checks-save; enabled: !App.s.blocked; }
         }
+        Section {
+            title: "寸法を確かめる四角";
+            Note { text: "先に四角を切って測ると、機械と材料のずれが分かります。"; }
+            Choose { model: ["100 mm", "500 mm", "1000 mm"]; index: App.s.square-index; cmd: Cmd.square-size; }
+            Check { text: "選んでいる補正を掛ける"; on: App.s.square-adjust; cmd: Cmd.square-adjust; enabled: App.s.material-index > 0; }
+            Do { text: "四角の DXF を保存…"; cmd: Cmd.square-save; }
+        }
+        Do { text: "この DXF の設定を初期値にする"; cmd: Cmd.keep-dxf; }
+        Do { text: "機械の設定…"; cmd: Cmd.machine-dialog; }
     }
-    Section {
-        title: "寸法を確かめる四角";
-        Note { text: "先に四角を切って測ると、機械と材料のずれが分かります。"; }
-        Choose { model: ["100 mm", "500 mm", "1000 mm"]; index: App.s.square-index; cmd: Cmd.square-size; }
-        Check { text: "選んでいる補正を掛ける"; on: App.s.square-adjust; cmd: Cmd.square-adjust; enabled: App.s.material-index > 0; }
-        Do { text: "四角の DXF を保存…"; cmd: Cmd.square-save; }
-    }
-    Do { text: "機械の設定…"; cmd: Cmd.machine-dialog; }
 }

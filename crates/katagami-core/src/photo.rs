@@ -1261,6 +1261,44 @@ mod tests {
     }
 
     #[test]
+    fn 寸法を偽った画像_切れた画像_壊れた撮影情報でも_すぐに終わる() {
+        let encode = |w: u32, h: u32, f: image::ImageFormat| {
+            let mut out = Vec::new();
+            image::DynamicImage::new_rgb8(w, h)
+                .write_to(&mut std::io::Cursor::new(&mut out), f)
+                .unwrap();
+            out
+        };
+        let at = std::time::Instant::now();
+        // PNG の先頭の寸法だけを大きくする (後ろの検査の値は、そのまま)
+        let mut big = encode(4, 4, image::ImageFormat::Png);
+        big[16..24].copy_from_slice(&[0, 0, 0xea, 0x60, 0, 0, 0xea, 0x60]);
+        assert!(!open(&big).unwrap_err().is_ascii());
+        let png = encode(64, 64, image::ImageFormat::Png);
+        assert!(open(&png[..png.len() / 2]).is_err());
+        // EXIF の区画に、ありえない位置と数を入れる
+        let jpg = encode(8, 8, image::ImageFormat::Jpeg);
+        for body in [
+            &b"Exif\0\0II*\0\xff\xff\xff\xff"[..],
+            b"Exif\0\0MM\0*\0\0\0\x08\xff\xff\x01\x12\0\x03\xff\xff\xff\xff\0\x09\0\0",
+            b"Exif\0\0",
+        ] {
+            let mut b = jpg[..2].to_vec();
+            b.extend([0xff, 0xe1]);
+            b.extend((body.len() as u16 + 2).to_be_bytes());
+            b.extend(body);
+            b.extend(&jpg[2..]);
+            let (p, _) = open(&b).unwrap();
+            assert_eq!((p.w(), p.h()), (8, 8));
+        }
+        for (w, h) in [(1, 1), (1, 20_000), (20_000, 1)] {
+            let (p, _) = open(&encode(w, h, image::ImageFormat::Png)).unwrap();
+            assert_eq!((p.w(), p.h()), (w, h));
+        }
+        assert!(at.elapsed().as_secs() < 8, "{:?}", at.elapsed());
+    }
+
+    #[test]
     fn 印刷用の格子は_実寸で_自分で読み取れる() {
         let (p, _) = crate::pdf::render(&grid_sheet(297.0, 210.0, 15.0), 0, 150.0).unwrap();
         let g = find_grid(&p).unwrap();

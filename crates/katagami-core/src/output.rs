@@ -202,6 +202,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
     let mut sheets = Vec::new();
     let mut checks = Vec::new();
     let mut regions: Vec<(&Part, Region, Rect)> = Vec::new();
+    let mut used = std::collections::HashSet::new();
     for p in &parts {
         let lines = final_lines(doc, p);
         let limit = if doc.picture(p).is_some() {
@@ -241,7 +242,32 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
         };
         match pieces(doc, p, o.range, scale) {
             Some(Ok(r)) => {
+                // 片は閉じた形から作るので、閉じていない線は入らない
+                let open: Vec<&Path> = lines.iter().map(|l| &l.1).filter(|l| !l.closed).collect();
+                if let Some(first) = open.first() {
+                    add(
+                        Level::Warn,
+                        format!(
+                            "「{}」の閉じていない線 {} 本は、分けた DXF には入りません。線を閉じるか、分割をやめてください。",
+                            p.name,
+                            open.len()
+                        ),
+                        Some(down(first.v[0].p)),
+                    );
+                }
                 let n = r.list.len();
+                // 分けるファイルの名前は部品ごと。同じ名前の部品があると上書きし合うので、番号を足す
+                let own = (splits > 1 || parts.len() > 1).then(|| {
+                    let base = safe_name(&p.name);
+                    let mut name = base.clone();
+                    let mut k = 1;
+                    while !used.insert(name.to_lowercase()) {
+                        k += 1;
+                        name = format!("{base}_{k}");
+                    }
+                    format!("_{name}")
+                });
+                let name = own.unwrap_or_default();
                 for piece in &r.list {
                     let mut shapes = piece.lines.clone();
                     // 名札は片の中の、材料がある所に書く
@@ -262,11 +288,6 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
                             .map(|p| (Layer::Label, p)),
                     );
                     let to_origin = Affine::translate(piece.bounds.min * -1.0).then(&adjust);
-                    let name = if splits > 1 || parts.len() > 1 {
-                        format!("_{}", safe_name(&p.name))
-                    } else {
-                        String::new()
-                    };
                     let mut shapes: Vec<_> = shapes
                         .iter()
                         .map(|(l, p)| (*l, p.transform(&to_origin, 0.01)))
@@ -329,7 +350,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
                     let over = if b.w() > range.w() + 1e-6 || b.h() > range.h() + 1e-6 {
                         "カット範囲より大きいので、分割するか、機械の設定を確かめてください。"
                     } else {
-                        "作業シートの緑の枠の中へ動かしてください。"
+                        "「切り抜き・配置」で、緑の枠の中へ動かしてください。"
                     };
                     add(
                         Level::Warn,
@@ -785,6 +806,58 @@ mod tests {
         assert_eq!(j.checks[0].2, 1700.0);
         d.part_mut(id).unwrap().split = None;
         assert_eq!(prepare(&d, &opt()).sheets.len(), 1);
+    }
+
+    #[test]
+    fn 同じ名前の部品を分割しても_ファイルは上書きし合わない() {
+        let mut d = Doc::default();
+        // 大文字と小文字の違い・ファイル名にできない文字の置き換えでも、同じ名前になる
+        for name in ["型紙a", "型紙a", "型紙A", "型/紙", "型_紙", "型紙a_2"] {
+            let id = d
+                .add_lines(name, vec![rect(0.0, 0.0, 1800.0, 1200.0)], true)
+                .unwrap();
+            d.part_mut(id).unwrap().split = Some(Split {
+                x: crate::cut::equal(1800.0, 2, 30.0),
+                y: vec![],
+                paper: (1500.0, 1200.0),
+                mark_len: 5.0,
+                mark_count: 2,
+                mark_inset: 10.0,
+            });
+        }
+        let j = prepare(&d, &opt());
+        assert_eq!(j.sheets.len(), 12, "{}", texts(&j));
+        let names: std::collections::HashSet<String> = file_names(&j, "型紙")
+            .into_iter()
+            .map(|n| n.to_lowercase())
+            .collect();
+        assert_eq!(names.len(), file_names(&j, "型紙").len(), "{names:?}");
+    }
+
+    #[test]
+    fn 分割すると落ちる_閉じていない線は知らせる() {
+        let mut d = Doc::default();
+        let slit = Path::poly([pt(100.0, 100.0), pt(300.0, 100.0)], false);
+        let id = d
+            .add_lines(
+                "型紙",
+                vec![rect(0.0, 0.0, 1800.0, 1200.0), (slit, true)],
+                true,
+            )
+            .unwrap();
+        // 閉じていない線もカット線にする
+        Arc::make_mut(&mut d.part_mut(id).unwrap().lines)
+            .iter_mut()
+            .for_each(|l| l.on = true);
+        d.part_mut(id).unwrap().split = Some(Split {
+            x: crate::cut::equal(1800.0, 2, 30.0),
+            y: vec![],
+            paper: (1500.0, 1200.0),
+            mark_len: 5.0,
+            mark_count: 2,
+            mark_inset: 10.0,
+        });
+        assert!(texts(&prepare(&d, &opt())).contains("分けた DXF には入りません"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! 画像と 2値化と外形認識。画素 (i, j) の中心を (i + 0.5, j + 0.5) とする。
 
 use crate::fit::fit_traced;
-use crate::geom::{Path, Pt, Rect, pt};
+use crate::geom::{Path, Pt, Rect, Seg, pt};
 use serde::{Deserialize, Serialize};
 
 pub type Rgba = [u8; 4];
@@ -150,6 +150,35 @@ pub struct Stroke {
     pub radius: f64,
     /// true は塗る (形に加える)、false は消す
     pub paint: bool,
+}
+
+impl Stroke {
+    /// `w` × `h` の画像に塗るときに調べる画素の数の見積もり。区間ごとに `brush` が調べる範囲を足す。
+    pub fn work(&self, w: u32, h: u32) -> u64 {
+        self.work_at(pt(0.0, 0.0), w, h)
+    }
+
+    /// `work` と同じ見積もりを、左上が `off` の `w` × `h` の範囲について出す。
+    pub fn work_at(&self, off: Pt, w: u32, h: u32) -> u64 {
+        let grow = self.radius + 2.0;
+        let side = |a: f64, b: f64, max: u32| {
+            let lo = (a.min(b) - grow).floor().clamp(0.0, max as f64);
+            let hi = (a.max(b) + grow).ceil().clamp(0.0, max as f64);
+            (hi - lo).max(0.0) as u64
+        };
+        let last = self.points.len().saturating_sub(1);
+        let count = if self.points.is_empty() {
+            0
+        } else {
+            last.max(1)
+        };
+        (0..count).fold(0u64, |sum, i| {
+            let (a, b) = (self.points[i], self.points[(i + 1).min(last)]);
+            // 画像の外の点も、1 区間ごとの手間はかかる
+            let x = side(a.x - off.x, b.x - off.x, w);
+            sum.saturating_add(x * side(a.y - off.y, b.y - off.y, h) + 64)
+        })
+    }
 }
 
 /// 照明のむらを表す 2 次の面。
@@ -501,19 +530,26 @@ impl Field {
     fn brush(&mut self, s: &Stroke) {
         let off = pt(self.x0 as f64, self.y0 as f64);
         let pts: Vec<Pt> = s.points.iter().map(|p| *p - off).collect();
-        let Some(r) = Rect::of(pts.iter().copied()) else {
+        if pts.is_empty() {
             return;
-        };
-        let path = Path::poly(pts.iter().copied(), false);
-        self.edit(r.grow(s.radius + 2.0), |p, v| {
-            let d = if pts.len() == 1 {
-                p.dist(pts[0])
-            } else {
-                path.dist(p)
+        }
+        // 1 区間ずつ、その周りだけを塗る。跡の全体を囲んで塗ると、点の多い長い跡で固まる
+        let last = pts.len() - 1;
+        for i in 0..last.max(1) {
+            let seg = Seg {
+                a: pts[i],
+                b: pts[(i + 1).min(last)],
+                bulge: 0.0,
             };
-            let k = ((s.radius - d) * 256.0).clamp(-16000.0, 16000.0) as i16 | 1;
-            if s.paint { v.max(k) } else { v.min(-k) }
-        });
+            let Some(r) = Rect::of([seg.a, seg.b]) else {
+                continue;
+            };
+            self.edit(r.grow(s.radius + 2.0), |p, v| {
+                let d = seg.dist(p);
+                let k = ((s.radius - d) * 256.0).clamp(-16000.0, 16000.0) as i16 | 1;
+                if s.paint { v.max(k) } else { v.min(-k) }
+            });
+        }
     }
 
     fn crop(&mut self, c: &[Pt]) {
@@ -726,6 +762,65 @@ pub mod tests {
             min_hole: 0,
             ..Binarize::default()
         }
+    }
+
+    #[test]
+    fn 全部白_全部黒_1_画素_細長い画像でも_落ちない() {
+        let flat = Binarize {
+            flatten: true,
+            ..Binarize::default()
+        };
+        for (w, h) in [(1, 1), (1, 500), (500, 1), (2, 2), (3, 30_000)] {
+            for g in [0u8, 255] {
+                let pic = Picture::new(w, h, vec![[g, g, g, 255]; (w * h) as usize]).unwrap();
+                for b in [plain(), Binarize::default(), flat.clone()] {
+                    let f = Field::new(&pic, &b, None).unwrap();
+                    let n = f.outlines().len();
+                    assert!(n <= 1, "{w} x {h} {g}: {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 斜めの_1_画素の線と_端に接した形は_欠けない() {
+        let pic = paint(300, 200, 0, 255, |p| (p.y - p.x * 0.5 - 20.0).abs() < 0.7);
+        let found = Field::new(&pic, &plain(), None).unwrap().outlines();
+        let b = found.iter().filter(|o| !o.hole).fold(None, |a, o| {
+            let r = o.path.bounds().unwrap();
+            Some(a.map_or(r, |a: Rect| a.union(r)))
+        });
+        let b = b.expect("線が見つからない");
+        assert!(b.min.x < 2.0 && b.max.x > 298.0, "{b:?}");
+        let pic = paint(100, 100, 0, 255, |p| p.x < 40.0);
+        let found = Field::new(&pic, &plain(), None).unwrap().outlines();
+        let r = found[0].path.bounds().unwrap();
+        assert!(
+            r.min.dist(pt(0.0, 0.0)) < 0.5 && r.max.dist(pt(40.0, 100.0)) < 0.5,
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn 点の多い長いブラシの跡でも_数秒で塗れる() {
+        let pic = Picture::new(2000, 1500, vec![[255; 4]; 3_000_000]).unwrap();
+        let stroke = Stroke {
+            points: (0..600)
+                .map(|i| pt(20.0 + i as f64 * 3.2, 20.0 + i as f64 * 2.4))
+                .collect(),
+            radius: 8.0,
+            paint: true,
+        };
+        let b = Binarize {
+            auto: false,
+            strokes: vec![stroke],
+            ..plain()
+        };
+        let at = std::time::Instant::now();
+        let f = Field::new(&pic, &b, None).unwrap();
+        assert!(at.elapsed().as_secs() < 8, "{:?}", at.elapsed());
+        assert!(f.is_shape(20, 20) && f.is_shape(980, 740) && !f.is_shape(1000, 100));
+        assert_eq!(f.outlines().len(), 1);
     }
 
     #[test]

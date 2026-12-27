@@ -22,7 +22,7 @@ component Card inherits Rectangle {
             @children
             HorizontalLayout {
                 alignment: end;
-                Do { text: root.close; cmd: Cmd.close-dialog; min-width: 100px; }
+                Do { text: root.close; cmd: Cmd.close-dialog; least: 100px; }
             }
         }
     }
@@ -31,7 +31,7 @@ component Card inherits Rectangle {
 component PdfDialog inherits Card {
     title: "PDF から取り込む";
     w: 780px;
-    close: "やめる";
+    close: "取り込みをやめる";
     Note { text: App.s.pdf-title; }
     HorizontalLayout {
         spacing: 14px;
@@ -66,7 +66,7 @@ component PdfDialog inherits Card {
 
 component UnitDialog inherits Card {
     title: "長さの単位を選んでください";
-    close: "やめる";
+    close: "取り込みをやめる";
     Text { text: App.s.dialog-text; wrap: word-wrap; }
     HorizontalLayout {
         spacing: 6px;
@@ -104,7 +104,7 @@ component LensDialog inherits Card {
 component MaterialDialog inherits Card {
     title: "実測値から補正を作る";
     w: 480px;
-    close: "やめる";
+    close: "補正の作成をやめる";
     Note { text: "寸法を確かめる四角を切り、縦と横を測って入れます。今選んでいる補正「" + App.materials[App.s.material-index] + "」で切った四角を測ってください。"; }
     HorizontalLayout {
         spacing: 8px;
@@ -130,15 +130,111 @@ component MaterialDialog inherits Card {
     Do { text: "補正を保存する"; primary: true; cmd: Cmd.material-save; }
 }
 
-component MachineDialog inherits Card {
-    title: "機械の設定";
-    Note { text: "機械が切れる範囲を入れます。作業シートには、左下から緑の枠で出ます。"; }
-    Num { label: "カット範囲の幅"; value: App.s.range-w; field: Field.range-w; }
-    Num { label: "カット範囲の高さ"; value: App.s.range-h; field: Field.range-h; }
-    Num { label: "作業シートの幅"; value: App.s.sheet-w; field: Field.sheet-w; }
-    Num { label: "作業シートの高さ"; value: App.s.sheet-h; field: Field.sheet-h; }
-    Num { label: "これより短い線を作らない"; value: App.s.min-len; field: Field.min-len; }
-    Do { text: "設定を初期値に戻す"; cmd: Cmd.reset-settings; }
+component SettingsDialog inherits Card {
+    title: "設定";
+    w: 760px;
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            width: 170px;
+            spacing: 6px;
+            alignment: start;
+            for name[i] in ["カット範囲", "作業シート", "出力の初期値", "パターンの保存先"]: Do {
+                text: name;
+                primary: App.s.settings-tab == i;
+                cmd: Cmd.settings-tab;
+                n: i;
+            }
+        }
+        ScrollView {
+            height: 430px;
+            VerticalLayout {
+                alignment: start;
+                spacing: 8px;
+                padding-right: 14px;
+                if App.s.settings-tab < 2: VerticalLayout {
+                    spacing: 8px;
+                    Note { text: App.s.settings-tab == 0 ? "機械が切れる範囲です。作業シートには、左下から緑の枠で出ます。" : "部品を並べる台の大きさです。"; }
+                    ScrollView {
+                        height: 138px;
+                        VerticalLayout {
+                            alignment: start;
+                            for item[i] in App.entries: Row { item: item; clicked => { App.run(Cmd.entry-pick, i); } }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "名前"; vertical-alignment: center; }
+                        Entry { number: false; value: App.s.entry-name; field: Field.entry-name; hint: "空なら大きさが名前"; }
+                    }
+                    Num { label: "幅"; value: App.s.entry-w; field: Field.entry-w; }
+                    Num { label: "高さ"; value: App.s.entry-h; field: Field.entry-h; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Do { text: "新しく登録する"; cmd: Cmd.entry-add; }
+                        Do { text: "選んだ登録を直す"; cmd: Cmd.entry-save; enabled: App.s.entry-picked; }
+                        Do { text: "登録を消す"; cmd: Cmd.entry-remove; enabled: App.s.entry-picked; }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Do { text: "初期値にする"; cmd: Cmd.entry-default; enabled: App.s.entry-picked; }
+                        Do { text: "今の作業で使う"; cmd: Cmd.entry-use; enabled: App.s.entry-picked; }
+                    }
+                    if App.s.settings-tab == 0: Num { label: "これより短い線を作らない"; value: App.s.min-len; field: Field.min-len; }
+                }
+                if App.s.settings-tab == 2: VerticalLayout {
+                    spacing: 8px;
+                    Note { text: "新しい作業を始めるときの値です。出力の画面で値を決めてから、下のボタンで覚えます。開いた作業の値は変わりません。"; }
+                    Text { text: "DXF"; font-weight: 700; color: Look.ink; }
+                    Text { text: App.s.dxf-default; wrap: word-wrap; font-size: 12px; color: Look.ink; }
+                    Do { text: "今の作業の DXF の設定を初期値にする"; cmd: Cmd.keep-dxf; }
+                    Text { text: "PDF"; font-weight: 700; color: Look.ink; }
+                    Text { text: App.s.pdf-default; wrap: word-wrap; font-size: 12px; color: Look.ink; }
+                    Do { text: "今の作業の PDF の設定を初期値にする"; cmd: Cmd.keep-pdf; }
+                }
+                if App.s.settings-tab == 3: VerticalLayout {
+                    spacing: 8px;
+                    Text { text: "今の保存先"; color: Look.ink; }
+                    Text { text: App.s.pattern-path; wrap: char-wrap; color: Look.ink; }
+                    if App.s.pattern-note != "": Text { text: App.s.pattern-note; wrap: word-wrap; color: Look.bad; font-size: 12px; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Do { text: "変える…"; cmd: Cmd.pdir-change; }
+                        Do { text: "最初の場所に戻す"; cmd: Cmd.pdir-default; enabled: App.s.pattern-custom; }
+                        Do { text: "フォルダを開く"; cmd: Cmd.pattern-folder; }
+                    }
+                    Note { text: "最初の場所は、ソフトと同じ場所の「パターン」フォルダです。保存先を変えても、今までのフォルダのファイルは、動かしたり消したりしません。"; }
+                }
+            }
+        }
+    }
+    Rectangle { height: 1px; background: Look.line; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Do { text: "設定ファイルの場所を開く"; cmd: Cmd.settings-folder; horizontal-stretch: 0; }
+        Do { text: "設定を初期値に戻す…"; cmd: Cmd.reset-ask; horizontal-stretch: 0; }
+    }
+}
+
+component ResetDialog inherits Card {
+    title: "設定を初期値に戻します";
+    close: "戻すのをやめる";
+    Text { text: "設定を初期値に戻します。次の物は残します: 登録したカット範囲・作業シート・紙の大きさ、材料の補正、レンズの設定、パターンの保存先。出力の初期値は、決めていない状態に戻ります。"; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: start;
+        Do { text: "初期値に戻す"; primary: true; cmd: Cmd.reset-settings; }
+    }
+}
+
+component EntryOverwriteDialog inherits Card {
+    title: "同じ名前の登録があります";
+    close: "上書きをやめる";
+    Text { text: App.s.dialog-text; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: start;
+        Do { text: "上書きする"; primary: true; cmd: Cmd.entry-overwrite; }
+    }
 }
 
 component AboutDialog inherits Card {
@@ -161,12 +257,12 @@ component AboutDialog inherits Card {
 
 component ConfirmDialog inherits Card {
     title: "作業を保存しますか";
-    close: "やめる";
-    Text { text: "保存していない作業があります。保存しないで続けると、失われます。"; wrap: word-wrap; }
+    close: App.s.confirm-stop;
+    Text { text: App.s.dialog-text; wrap: word-wrap; }
     HorizontalLayout {
         spacing: 8px;
-        Do { text: "保存して続ける"; primary: true; cmd: Cmd.answer-save; }
-        Do { text: "保存しないで続ける"; cmd: Cmd.answer-discard; }
+        Do { text: App.s.confirm-save; primary: true; cmd: Cmd.answer-save; }
+        Do { text: App.s.confirm-discard; cmd: Cmd.answer-discard; }
     }
 }
 
@@ -176,9 +272,65 @@ component RestoreDialog inherits Card {
     Text { text: App.s.dialog-text; wrap: word-wrap; }
     HorizontalLayout {
         spacing: 8px;
-        Do { text: "開く"; primary: true; cmd: Cmd.restore-open; }
+        Do { text: "残っている作業を開く"; primary: true; cmd: Cmd.restore-open; }
         Do { text: "残っている作業を捨てる"; cmd: Cmd.restore-drop; }
     }
+}
+
+component PatternOverwriteDialog inherits Card {
+    title: "同じ名前のパターンがあります";
+    close: "上書きをやめる";
+    Text { text: App.s.dialog-text; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: start;
+        Do { text: "上書きする"; primary: true; cmd: Cmd.pattern-overwrite; }
+    }
+}
+
+component PatternDeleteDialog inherits Card {
+    title: "パターンを消します";
+    close: "消すのをやめる";
+    Text { text: App.s.dialog-text; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: start;
+        Do { text: "ごみ箱へ移す"; primary: true; cmd: Cmd.pattern-remove-yes; }
+    }
+}
+
+component SizeOverwriteDialog inherits Card {
+    title: "同じ名前の大きさがあります";
+    close: "上書きをやめる";
+    Text { text: App.s.dialog-text; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: start;
+        Do { text: "上書きする"; primary: true; cmd: Cmd.size-overwrite; }
+    }
+}
+
+component RecogDiscardDialog inherits Card {
+    title: "認識の画面から戻ります";
+    close: "認識の画面に戻る";
+    Text { text: "変えた内容は、まだ作業に入っていません。"; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: start;
+        Do { text: "変えた内容を捨てて戻る"; cmd: Cmd.recog-discard; }
+    }
+}
+
+component RecogReplaceDialog inherits Card {
+    title: "手で直した線があります";
+    close: "認識の画面に戻る";
+    Text { text: "前に認識した後で、手で直した線があります。どうしますか。"; wrap: word-wrap; }
+    Do { text: "手で直した線を、認識した線に置き換える"; cmd: Cmd.recog-replace; }
+    Do { text: "手で直した線を残す"; primary: true; cmd: Cmd.recog-keep; }
+}
+
+component TraceReplaceDialog inherits Card {
+    title: "手で直した線があります";
+    close: "認識をやめる";
+    Text { text: "前に認識した後で、手で直した線があります。どうしますか。"; wrap: word-wrap; }
+    Do { text: "手で直した線を、認識した線に置き換える"; cmd: Cmd.recog-replace; }
+    Do { text: "手で直した線を残す"; primary: true; cmd: Cmd.recog-keep; }
 }
 
 export component Dialogs inherits Rectangle {
@@ -188,8 +340,16 @@ export component Dialogs inherits Rectangle {
     if App.s.dialog == Dialog.dxf-unit: UnitDialog { }
     if App.s.dialog == Dialog.lens: LensDialog { }
     if App.s.dialog == Dialog.material: MaterialDialog { }
-    if App.s.dialog == Dialog.machine: MachineDialog { }
+    if App.s.dialog == Dialog.settings: SettingsDialog { }
+    if App.s.dialog == Dialog.settings-entry: EntryOverwriteDialog { }
+    if App.s.dialog == Dialog.settings-reset: ResetDialog { }
     if App.s.dialog == Dialog.about: AboutDialog { }
+    if App.s.dialog == Dialog.recognize-discard: RecogDiscardDialog { }
+    if App.s.dialog == Dialog.recognize-replace: RecogReplaceDialog { }
+    if App.s.dialog == Dialog.trace-replace: TraceReplaceDialog { }
     if App.s.dialog == Dialog.confirm: ConfirmDialog { }
     if App.s.dialog == Dialog.restore: RestoreDialog { }
+    if App.s.dialog == Dialog.pattern-overwrite: PatternOverwriteDialog { }
+    if App.s.dialog == Dialog.pattern-delete: PatternDeleteDialog { }
+    if App.s.dialog == Dialog.size-overwrite: SizeOverwriteDialog { }
 }

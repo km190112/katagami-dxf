@@ -1,6 +1,6 @@
 // 画面の共通部品。
 import { LineEdit, ComboBox } from "std-widgets.slint";
-import { App, Cmd, Field, Item, Tool } from "types.slint";
+import { App, Cmd, Field, Item, Tool, PatternRow } from "types.slint";
 
 export global Look {
     out property <color> ink: #1f2733;
@@ -90,7 +90,9 @@ export component Do inherits Rectangle {
     in property <bool> primary;
     in property <bool> enabled: true;
     height: 32px;
-    min-width: label.preferred-width + 16px;
+    // 言葉が長いときは、決めた幅より広がる
+    in property <length> least;
+    min-width: max(label.preferred-width + 16px, root.least);
     horizontal-stretch: 1;
     border-radius: 5px;
     border-width: root.primary ? 0px : 1px;
@@ -144,6 +146,7 @@ export component Check inherits HorizontalLayout {
     in property <string> text;
     in property <bool> on;
     in property <Cmd> cmd;
+    in property <int> n;
     in property <bool> enabled: true;
     height: max(26px, label.preferred-height);
     spacing: 8px;
@@ -179,7 +182,7 @@ export component Check inherits HorizontalLayout {
             x: -26px;
             width: parent.width + 26px;
             enabled: root.enabled;
-            clicked => { App.run(root.cmd, 0); }
+            clicked => { App.run(root.cmd, root.n); }
         }
     }
 }
@@ -248,5 +251,49 @@ export component Row inherits Rectangle {
         alignment: center;
         Text { text: root.item.name; overflow: elide; color: Look.ink; }
         Text { text: root.item.note; overflow: elide; font-size: 11px; color: root.item.alert ? Look.bad : Look.soft; }
+    }
+}
+
+export component PatternItem inherits Rectangle {
+    in property <PatternRow> row-data;
+    callback clicked();
+    callback placed();
+    height: 56px;
+    border-radius: 5px;
+    background: root.row-data.selected ? Look.pale : touch.has-hover ? #eef1f5 : transparent;
+    accessible-role: list-item;
+    accessible-label: root.row-data.name;
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+        double-clicked => { root.placed(); }
+    }
+    if root.row-data.selected: Rectangle { x: 0; width: 3px; border-radius: 1px; background: Look.main; }
+    Rectangle {
+        x: 8px;
+        y: 4px;
+        width: 48px;
+        height: 48px;
+        border-width: 1px;
+        border-color: Look.line;
+        border-radius: 4px;
+        background: #ffffff;
+        if !root.row-data.broken: Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            commands: root.row-data.shape;
+            stroke: Look.ink;
+            stroke-width: 1px;
+            fill: transparent;
+        }
+        if root.row-data.broken: Text { text: "×"; color: Look.bad; font-size: 22px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    VerticalLayout {
+        padding-left: 64px;
+        padding-right: 4px;
+        alignment: center;
+        Text { text: root.row-data.name; overflow: elide; color: Look.ink; }
+        Text { text: root.row-data.note; wrap: word-wrap; overflow: elide; max-height: 30px; font-size: 11px; color: root.row-data.broken ? Look.bad : Look.soft; }
     }
 }

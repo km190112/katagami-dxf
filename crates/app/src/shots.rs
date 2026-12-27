@@ -2,8 +2,9 @@
 //! 使う人の設定や自動保存には触らない。
 
 use crate::editor::Editor;
+use crate::editor::{Button, Mods, Then};
 use crate::{Cmd, Dialog, Field, MainWindow, Shared, Step, Tool, start};
-use katagami_core::geom::{Pt, Rect, pt};
+use katagami_core::geom::{Affine, Pt, Rect, pt};
 use katagami_core::output;
 use katagami_core::photo::{Lens, Shot};
 use katagami_core::{pdf, store};
@@ -58,7 +59,10 @@ fn scenes() -> Vec<(&'static str, Run)> {
         Box::new(|e| e.import_bytes("見本の写真 ①.png", sample()).expect("画像")),
     );
     add("03_補正", Box::new(|e| e.go(Step::Correct)));
-    add("04_補正_写真", Box::new(|e| e.run(Cmd::Mask, 0)));
+    add(
+        "04_補正_シルエット",
+        Box::new(|e| e.run(Cmd::Silhouette, 0)),
+    );
     add(
         "05_補正_傾き",
         Box::new(|e| {
@@ -72,10 +76,10 @@ fn scenes() -> Vec<(&'static str, Run)> {
         }),
     );
     add(
-        "06_補正_ブラシ",
+        "06_補正_シルエットをやめる",
         Box::new(|e| {
-            e.pick(Tool::Erase);
-            e.hover = pt(800.0, 500.0);
+            e.pick(Tool::Select);
+            e.run(Cmd::Silhouette, 0);
         }),
     );
     add(
@@ -179,16 +183,62 @@ fn scenes() -> Vec<(&'static str, Run)> {
                 .expect("部品")
                 .id;
             e.select(id, false);
-            e.run(Cmd::Paper, 1);
-            e.run(Cmd::SplitOn, 0);
+            paper(e, "A4");
+            e.run(Cmd::SplitBest, 0);
             e.run(Cmd::FitSelected, 0);
+        }),
+    );
+    add(
+        "15b_出力_分割_自動",
+        Box::new(|e| {
+            paper(e, "自動");
+            e.run(Cmd::SplitBest, 0);
+            e.run(Cmd::FitSelected, 0);
+        }),
+    );
+    add(
+        "15c_出力_分割_大きさを登録",
+        Box::new(|e| {
+            for (name, w, h) in [
+                ("ロール紙の切り分け", "600", "450"),
+                ("厚紙 B", "270", "220"),
+            ] {
+                e.set(Field::PaperW, 0, w);
+                e.set(Field::PaperH, 0, h);
+                e.set(Field::SizeName, 0, name);
+                e.run(Cmd::SizeAdd, 0);
+                if e.dialog == Dialog::SizeOverwrite {
+                    e.run(Cmd::SizeOverwrite, 0);
+                }
+            }
+            e.set(Field::SizeName, 0, "");
+            e.run(Cmd::SplitBest, 0);
+            e.run(Cmd::FitSelected, 0);
+        }),
+    );
+    add(
+        "15d_小窓_大きさの上書き",
+        Box::new(|e| {
+            e.set(Field::SizeName, 0, "厚紙 B");
+            e.run(Cmd::SizeAdd, 0);
         }),
     );
     add(
         "16_出力_問題なし",
         Box::new(|e| {
+            e.close_dialog();
             e.run(Cmd::SplitOff, 0);
             e.run(Cmd::Fit, 0);
+        }),
+    );
+    add("16b_出力_PDF", Box::new(|e| e.run(Cmd::OutPdf, 0)));
+    add(
+        "16c_出力_PDF_刷り漏れ",
+        Box::new(|e| {
+            e.sheet = Some(1);
+            for _ in 0..12 {
+                e.nudge(pt(10.0, 0.0));
+            }
         }),
     );
     add(
@@ -272,7 +322,232 @@ fn scenes() -> Vec<(&'static str, Run)> {
             e.dialog = Dialog::Restore;
         }),
     );
+    add(
+        "28_点を囲んで選ぶ",
+        Box::new(|e| {
+            fresh(e, "200", "120");
+            let r = e.doc.bounds(&e.doc.parts[0]).expect("範囲");
+            // 上の辺に点を足して、出っ張りを作る
+            e.pick(Tool::AddPoint);
+            for (x, up) in [(0.35, 0.0), (0.65, 0.0), (0.5, 25.0)] {
+                let at = pt(r.min.x + r.w() * x, r.min.y);
+                swipe(e, at, at - pt(0.0, up));
+            }
+            e.pick(Tool::Points);
+            let top = pt(r.center().x, r.min.y);
+            swipe(e, top + pt(-50.0, -45.0), top + pt(50.0, 12.0));
+        }),
+    );
+    add("29_直線にした後", Box::new(|e| e.run(Cmd::Straighten, 0)));
+    add(
+        "30_パターンの一覧",
+        Box::new(|e| {
+            let register = |e: &mut Editor, name: &str| {
+                e.set(Field::PatternName, 0, name);
+                e.run(Cmd::PatternAdd, 0);
+                if e.dialog == Dialog::PatternOverwrite {
+                    e.run(Cmd::PatternOverwrite, 0);
+                }
+            };
+            e.pick(Tool::Select);
+            register(e, "ふた");
+            fresh(e, "300", "60");
+            register(e, "仕切り板 A (長いほう)");
+            fresh(e, "100", "100");
+            e.set(Field::ShapeD, 0, "40");
+            e.run(Cmd::PutCircle, 0);
+            e.select(e.doc.parts[1].id, false);
+            register(e, "丸座");
+            std::fs::write(e.pattern_dir.join("壊れた形.dxf"), "DXF ではない").expect("見本");
+            e.run(Cmd::PatternReload, 0);
+            fresh(e, "200", "120");
+            e.run(Cmd::PatternPick, 0);
+            e.set(Field::PatternName, 0, "");
+        }),
+    );
+    add(
+        "31_小窓_パターンの上書き",
+        Box::new(|e| {
+            e.set(Field::PatternName, 0, "ふた");
+            e.run(Cmd::PatternAdd, 0);
+        }),
+    );
+    add(
+        "32_小窓_パターンを消す",
+        Box::new(|e| {
+            e.close_dialog();
+            e.run(Cmd::PatternRemove, 0);
+        }),
+    );
+    for (name, tab) in [
+        ("40_設定_カット範囲", 0),
+        ("41_設定_作業シート", 1),
+        ("42_設定_出力", 2),
+        ("43_設定_パターンの保存先", 3),
+    ] {
+        add(
+            name,
+            Box::new(move |e| {
+                e.close_dialog();
+                e.run(Cmd::SettingsOpen, tab);
+                if tab == 0 && e.set.ranges.len() < 2 {
+                    e.set(Field::EntryName, 0, "小さい機械");
+                    e.set(Field::EntryW, 0, "900");
+                    e.set(Field::EntryH, 0, "600");
+                    e.run(Cmd::EntryAdd, 0);
+                }
+            }),
+        );
+    }
+    add(
+        "44_小窓_設定を初期値に戻す",
+        Box::new(|e| e.run(Cmd::ResetAsk, 0)),
+    );
+    add(
+        "45_寸法_45度で測る",
+        Box::new(|e| {
+            fresh(e, "200", "120");
+            let r = e.doc.bounds(&e.doc.parts[0]).expect("範囲");
+            e.pick(Tool::Measure);
+            e.run(Cmd::MeasureDir, 3);
+            let a = pt(r.min.x + 30.0, r.max.y - 20.0);
+            swipe(e, a, a);
+            swipe(e, a + pt(80.0, -60.0), a + pt(80.0, -60.0));
+        }),
+    );
+    add(
+        "46_小窓_閉じる前の確かめ",
+        Box::new(|e| {
+            e.then = Some(Then::Quit);
+            e.dialog = Dialog::Confirm;
+        }),
+    );
+    add(
+        "47_小窓_開く前の確かめ",
+        Box::new(|e| {
+            e.then = Some(Then::Open(None));
+            e.dialog = Dialog::Confirm;
+        }),
+    );
+    // 外形の認識の画面
+    add(
+        "50_認識_写真の上の外形",
+        Box::new(|e| {
+            open_sample(e);
+            e.go(Step::Arrange);
+            e.run(Cmd::Recognize, 0);
+        }),
+    );
+    add("51_認識_白黒", Box::new(|e| e.run(Cmd::Mask, 1)));
+    add(
+        "52_認識_ブラシの後",
+        Box::new(|e| {
+            e.pick(Tool::Erase);
+            e.set(Field::Brush, 0, "120");
+            swipe(e, pt(420.0, 530.0), pt(100.0, 530.0));
+            e.hover = pt(420.0, 530.0);
+        }),
+    );
+    add(
+        "53_小窓_認識_捨てる確かめ",
+        Box::new(|e| e.run(Cmd::RecogQuit, 0)),
+    );
+    add(
+        "54_認識_外形なし",
+        Box::new(|e| {
+            e.run(Cmd::RecogDiscard, 0);
+            e.run(Cmd::Recognize, 0);
+            e.set(Field::Threshold, 0, "1");
+        }),
+    );
+    add(
+        "55_小窓_認識_手直しの確かめ",
+        Box::new(|e| {
+            e.run(Cmd::Undo, 0);
+            e.run(Cmd::RecogApply, 0);
+            let p = &e.doc.parts[0];
+            let (part, line) = (p.id, p.lines[0].id);
+            e.doc.change_line(part, line, |path| {
+                path.transform(&Affine::translate(pt(5.0, 0.0)), 0.01)
+            });
+            e.run(Cmd::Recognize, 0);
+            e.run(Cmd::RecogApply, 0);
+        }),
+    );
+    add(
+        "56_認識_複数",
+        Box::new(|e| {
+            e.run(Cmd::CloseDialog, 0);
+            e.run(Cmd::Cancel, 0);
+            e.run(Cmd::Duplicate, 0);
+            e.run(Cmd::SelectAll, 0);
+            e.run(Cmd::Recognize, 0);
+        }),
+    );
+    add("57_認識_小さい窓", Box::new(|e| e.run(Cmd::RecogNext, 0)));
+    add(
+        "58_認識_点線の穴",
+        Box::new(|e| {
+            e.run(Cmd::Cancel, 0);
+            e.run(Cmd::RecogDiscard, 0);
+            open_sample(e);
+            e.go(Step::Arrange);
+            e.run(Cmd::Recognize, 0);
+        }),
+    );
+    add(
+        "59_小窓_全部まとめて_手直しの確かめ",
+        Box::new(|e| {
+            e.run(Cmd::RecogApply, 0);
+            let p = &e.doc.parts[0];
+            let (part, line) = (p.id, p.lines[0].id);
+            e.doc.change_line(part, line, |path| {
+                path.transform(&Affine::translate(pt(5.0, 0.0)), 0.01)
+            });
+            e.run(Cmd::TraceAll, 0);
+        }),
+    );
     v
+}
+
+fn open_sample(e: &mut Editor) {
+    let mut new = Editor::new(e.set.clone());
+    new.resize(e.size.0, e.size.1);
+    new.set_pattern_home(e.pattern_home.clone());
+    *e = new;
+    e.import_bytes("見本の写真 ①.png", sample()).expect("画像");
+}
+
+/// 分けるときの紙を、選択欄の名前で選ぶ。
+fn paper(e: &mut Editor, name: &str) {
+    let i = e.paper_choices().iter().position(|c| c == name);
+    e.run(Cmd::PaperChoice, i.expect("紙の名前") as i32);
+}
+
+/// 四角を 1 つ置いただけの、手順 4 の作業にする。パターンの置き場は変えない。
+fn fresh(e: &mut Editor, w: &str, h: &str) {
+    let mut new = Editor::new(e.set.clone());
+    new.resize(e.size.0, e.size.1);
+    new.set_pattern_home(e.pattern_home.clone());
+    *e = new;
+    e.set(Field::ShapeW, 0, w);
+    e.set(Field::ShapeH, 0, h);
+    e.run(Cmd::PutRect, 0);
+    e.go(Step::Shape);
+    e.select(e.doc.parts[0].id, false);
+    e.run(Cmd::FitSelected, 0);
+}
+
+/// シートの上の a から b まで、左ボタンで引く。
+fn swipe(e: &mut Editor, a: Pt, b: Pt) {
+    let (a, b) = {
+        let v = e.view();
+        (v.to_screen(a), v.to_screen(b))
+    };
+    e.down(a, Button::Left, Mods::default());
+    e.moved(a.lerp(b, 0.5), false);
+    e.moved(b, false);
+    e.up(b);
 }
 
 fn save(ui: &MainWindow, dir: &Path, name: &str) -> Result<(), String> {
@@ -291,6 +566,8 @@ fn save(ui: &MainWindow, dir: &Path, name: &str) -> Result<(), String> {
 pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let (ui, app) = start(true, &dir.join("設定"))?;
+    // パターンは撮影の保存先に置く。ソフトの横には作らない
+    app.ed.borrow_mut().set_pattern_home(dir.join("パターン"));
     ui.window().set_size(LogicalSize::new(1320.0, 840.0));
     let timer = Rc::new(Timer::default());
     let scenes = scenes();
@@ -307,10 +584,17 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if wait == 5 {
             match scenes.get(i) {
                 Some((name, f)) => {
+                    // 右の欄が切れないかを、小さい窓でも確かめる
+                    if name.ends_with("小さい窓") {
+                        ui.window().set_size(LogicalSize::new(1024.0, 700.0));
+                    }
                     let mut e = shared.ed.borrow_mut();
                     f(&mut e);
                     // 出力の画面では、書き出した DXF もほかのソフトで検査できるように残す
-                    if name.contains("出力") && !e.job().blocked() {
+                    if e.printing() {
+                        let r = e.save_pdf(&out.join(format!("{name}.pdf")));
+                        println!("{name}: {r:?}");
+                    } else if name.contains("出力") && !e.job().blocked() {
                         let r = output::save(&e.job(), &out, name);
                         println!("{name}: {:?}", r.map(|l| l.len()));
                     }
@@ -397,9 +681,13 @@ pub fn speed() {
         };
         time("シートの拡大・縮小", &mut e, 60, zoom);
         e.go(Step::Correct);
-        time("しきい値を変える", &mut e, 12, &mut |e, i| {
-            e.set(Field::Threshold, 0, &(100 + i * 5).to_string())
-        });
+        e.run(Cmd::Silhouette, 0);
+        time(
+            "しきい値を変える（シルエット）",
+            &mut e,
+            12,
+            &mut |e, i| e.set(Field::Threshold, 0, &(100 + i * 5).to_string()),
+        );
         time(
             "明るさのむらに合わせる",
             &mut e,
@@ -407,6 +695,15 @@ pub fn speed() {
             &mut |e, _| e.run(Cmd::Flatten, 0),
         );
         e.go(Step::Shape);
+        e.run(Cmd::Recognize, 0);
+        time(
+            "認識の画面でしきい値を変える",
+            &mut e,
+            12,
+            &mut |e, i| e.set(Field::Threshold, 0, &(100 + i * 5).to_string()),
+        );
+        e.run(Cmd::Cancel, 0);
+        e.run(Cmd::RecogDiscard, 0);
         time("外形を認識", &mut e, 3, &mut |e, _| {
             e.run(Cmd::Trace, 0)
         });
@@ -423,6 +720,20 @@ pub fn speed() {
             e.set(Field::Cols, 0, &(2 + i % 2).to_string());
             e.run(Cmd::Equal, 0);
         });
+        e.run(Cmd::OutPdf, 0);
+        e.run(Cmd::PrintPicture, 1);
+        println!("  紙 {} 枚", e.doc.print.sheets.len());
+        time("PDF の画面の拡大・縮小", &mut e, 40, zoom);
+        e.run(Cmd::Fit, 0);
+        let middle = e
+            .sheet_view
+            .to_screen(e.doc.print.sheets[0].rect().center());
+        e.down(middle, Button::Left, Mods::default());
+        time("紙をドラッグ", &mut e, 40, &mut |e, i| {
+            e.moved(middle + pt(10.0 + i as f64 * 3.0, i as f64), false)
+        });
+        e.up(middle);
+        e.run(Cmd::OutDxf, 0);
         let id = e.parts[0];
         println!(
             "  点の数 {}",

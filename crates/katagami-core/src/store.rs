@@ -3,6 +3,7 @@
 use crate::doc::{Doc, Image};
 use crate::pdf::guard;
 use crate::photo::{Lens, MAX_FILE, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, TOO_MANY, open};
+use crate::print::Print;
 use crate::raster::Binarize;
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read, Write};
@@ -53,6 +54,37 @@ impl Material {
     }
 }
 
+/// 登録した紙の大きさ。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PaperSize {
+    pub name: String,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// 登録できる大きさ (mm)、数、名前の長さ
+pub const SIZE_SIDE: std::ops::RangeInclusive<f64> = 20.0..=5_000.0;
+pub const MAX_SIZES: usize = 30;
+pub const MAX_SIZE_NAME: usize = 40;
+/// カット範囲と作業シートに登録できる大きさ (mm)。作業シートは、狭いほうを 50 からにする
+pub const AREA_SIDE: std::ops::RangeInclusive<f64> = 20.0..=20_000.0;
+pub const SHEET_SIDE: std::ops::RangeInclusive<f64> = 50.0..=20_000.0;
+/// 初めにある登録の名前
+pub const STANDARD: &str = "標準";
+
+/// DXF の出力の、新しい作業での初期値。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DxfDefault {
+    pub paper: (f64, f64),
+    pub paper_choice: String,
+    pub overlap: f64,
+    pub mark_len: f64,
+    pub mark_count: usize,
+    pub mark_inset: f64,
+    pub material: String,
+    pub only_selected: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -60,6 +92,12 @@ pub struct Settings {
     pub range: (f64, f64),
     pub sheet: (f64, f64),
     pub paper: (f64, f64),
+    /// 分けるときに選んでいる紙の名前。空なら `paper` の大きさから決める
+    pub paper_choice: String,
+    /// 登録した紙の大きさ
+    pub sizes: Vec<PaperSize>,
+    /// 「自動」で使わない紙の名前
+    pub auto_skip: Vec<String>,
     pub overlap: f64,
     pub mark_len: f64,
     pub mark_count: usize,
@@ -74,6 +112,16 @@ pub struct Settings {
     pub material: String,
     pub lenses: Vec<Lens>,
     pub folder: PathBuf,
+    /// 登録したカット範囲と作業シート。`range` と `sheet` は、今の作業で使っている大きさ
+    pub ranges: Vec<PaperSize>,
+    pub range_default: String,
+    pub sheets: Vec<PaperSize>,
+    pub sheet_default: String,
+    /// パターンの保存先。空なら、ソフトと同じ場所
+    pub pattern_dir: PathBuf,
+    /// 出力の初期値。決めていなければ、DXF は最後に使った値、PDF は決まった値で始まる
+    pub dxf_default: Option<DxfDefault>,
+    pub pdf_default: Option<Print>,
 }
 
 impl Default for Settings {
@@ -82,6 +130,9 @@ impl Default for Settings {
             range: (1500.0, 1200.0),
             sheet: (1800.0, 1200.0),
             paper: (1500.0, 1200.0),
+            paper_choice: String::new(),
+            sizes: Vec::new(),
+            auto_skip: vec!["A2".into()],
             overlap: 10.0,
             mark_len: 5.0,
             mark_count: 2,
@@ -95,6 +146,13 @@ impl Default for Settings {
             material: String::new(),
             lenses: vec![],
             folder: PathBuf::new(),
+            ranges: vec![],
+            range_default: String::new(),
+            sheets: vec![],
+            sheet_default: String::new(),
+            pattern_dir: PathBuf::new(),
+            dxf_default: None,
+            pdf_default: None,
         }
     }
 }
@@ -122,15 +180,127 @@ impl Settings {
         let Ok(text) = std::fs::read(path) else {
             return (Settings::default(), None);
         };
-        match serde_json::from_slice(&text) {
-            Ok(s) => (s, None),
+        match serde_json::from_slice::<Settings>(&text) {
+            Ok(mut s) => {
+                s.tidy();
+                (s, None)
+            }
             Err(_) => {
-                let _ = std::fs::rename(path, path.with_extension("壊れた設定.json"));
+                let mut bak = path.as_os_str().to_os_string();
+                bak.push(".bak");
+                let kept = std::fs::rename(path, &bak).is_ok();
+                let tail = if kept {
+                    "壊れたファイルは、settings.json.bak として残しています。"
+                } else {
+                    "壊れたファイルは、残せませんでした。"
+                };
                 (
                     Settings::default(),
-                    Some("設定ファイルが壊れていたので、初期値で始めました。".into()),
+                    Some(format!(
+                        "設定ファイルが壊れていたので、初期値で始めました。{tail}"
+                    )),
                 )
             }
+        }
+    }
+    /// 手で書き換えた値のうち、使えない物を捨てる。範囲は、登録するときと同じかそれより広い。
+    fn tidy(&mut self) {
+        // 相対の場所は、起動した場所しだいで別のフォルダになる。初めの場所に戻す
+        if !self.pattern_dir.is_absolute() {
+            self.pattern_dir = PathBuf::new();
+        }
+        // このソフトは跡を設定に残さない。あれば、取り込む画像すべてに塗られる
+        self.bin.strokes.clear();
+        self.sizes.retain(|s| {
+            SIZE_SIDE.contains(&s.w)
+                && SIZE_SIDE.contains(&s.h)
+                && s.name.chars().count() <= MAX_SIZE_NAME
+        });
+        self.sizes.truncate(MAX_SIZES);
+        // 補正の倍率が 0 などだと、寸法のつぶれた型紙ができる
+        let fine = |v: f64| v > 0.5 && v < 2.0;
+        self.materials.retain(|m| fine(m.x) && fine(m.y));
+        let factory = Settings::default();
+        let side = |v: (f64, f64), of: &std::ops::RangeInclusive<f64>| {
+            of.contains(&v.0) && of.contains(&v.1)
+        };
+        // 今の大きさは、数の欄で入れられる値をそのまま残し、つぶれた値だけを戻す
+        let plus = |v: (f64, f64)| v.0 > 0.0 && v.1 > 0.0 && v.0 < 1e9 && v.1 < 1e9;
+        if !plus(self.range) {
+            self.range = factory.range;
+        }
+        if !side(self.sheet, &SHEET_SIDE) {
+            self.sheet = factory.sheet;
+        }
+        for (list, of) in [
+            (&mut self.ranges, AREA_SIDE),
+            (&mut self.sheets, SHEET_SIDE),
+        ] {
+            let mut names: Vec<String> = Vec::new();
+            list.retain(|s| {
+                let fine = side((s.w, s.h), &of)
+                    && !s.name.trim().is_empty()
+                    && s.name.chars().count() <= MAX_SIZE_NAME
+                    && !names.contains(&s.name);
+                names.push(s.name.clone());
+                fine
+            });
+            list.truncate(MAX_SIZES);
+        }
+        if self.dxf_default.as_ref().is_some_and(|d| {
+            !(plus(d.paper) && (0.0..=1000.0).contains(&d.overlap) && d.mark_len >= 0.5)
+                || !(2..=20).contains(&d.mark_count)
+                || !(0.0..1e9).contains(&d.mark_inset)
+        }) {
+            self.dxf_default = None;
+        }
+        if let Some(p) = &mut self.pdf_default {
+            p.sheets.clear();
+            p.moved = false;
+            if p.check().is_err() {
+                self.pdf_default = None;
+            }
+        }
+    }
+    /// カット範囲と作業シートの登録が 1 つはあり、初期値がその中の 1 つになるようにする。
+    /// 登録のない設定 (古い版の物) は、今の大きさを「標準」にする。
+    pub fn normalize(&mut self) {
+        for (list, default, now) in [
+            (&mut self.ranges, &mut self.range_default, self.range),
+            (&mut self.sheets, &mut self.sheet_default, self.sheet),
+        ] {
+            if list.is_empty() {
+                list.push(PaperSize {
+                    name: STANDARD.into(),
+                    w: now.0,
+                    h: now.1,
+                });
+            }
+            if !list.iter().any(|s| s.name == *default) {
+                default.clone_from(&list[0].name);
+            }
+        }
+    }
+    /// 新しい作業を始めるときに、初期値を今の値へ写す。
+    pub fn start_new(&mut self) {
+        self.normalize();
+        let size = |list: &[PaperSize], name: &str| {
+            list.iter().find(|s| s.name == name).map(|s| (s.w, s.h))
+        };
+        if let Some(v) = size(&self.ranges, &self.range_default) {
+            self.range = v;
+        }
+        if let Some(v) = size(&self.sheets, &self.sheet_default) {
+            self.sheet = v;
+        }
+        if let Some(d) = self.dxf_default.clone() {
+            self.paper = d.paper;
+            self.paper_choice = d.paper_choice;
+            self.overlap = d.overlap;
+            self.mark_len = d.mark_len;
+            self.mark_count = d.mark_count;
+            self.mark_inset = d.mark_inset;
+            self.material = d.material;
         }
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -269,6 +439,7 @@ fn unpack_inner(bytes: &[u8]) -> Result<Doc, String> {
             return Err(TOO_MANY.into());
         }
     }
+    doc.brush_fits()?;
     Ok(doc)
 }
 
@@ -444,6 +615,88 @@ mod tests {
     }
 
     #[test]
+    fn 塗った跡を細工して増やした作業は_理由を示して開かない() {
+        let mut d = work();
+        let i = d.sources[0].image.as_mut().unwrap();
+        i.bin.strokes.push(crate::raster::Stroke {
+            points: (0..700_000)
+                .map(|k| pt((k % 2) as f64 * 200.0, 50.0))
+                .collect(),
+            radius: 1e6,
+            paint: true,
+        });
+        let e = unpack(&pack(&d).unwrap()).unwrap_err();
+        assert!(e.contains("塗った跡"), "{e}");
+    }
+
+    #[test]
+    fn 画像やレンズや傾きや印刷の値を細工しても_数秒で開くか理由を返す() {
+        use serde_json::Value;
+        let d = work();
+        let image = &d.sources[0].image.as_ref().unwrap().file;
+        let file = |change: &dyn Fn(&mut Value), bytes: Option<&[u8]>| {
+            let mut v = serde_json::to_value(Head {
+                format: FORMAT,
+                doc: d.clone(),
+            })
+            .unwrap();
+            change(&mut v["doc"]);
+            let opt = zip::write::SimpleFileOptions::default();
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            z.start_file("doc.json", opt).unwrap();
+            z.write_all(v.to_string().as_bytes()).unwrap();
+            if let Some(b) = bytes {
+                z.start_file(format!("image/{}", d.sources[0].id), opt)
+                    .unwrap();
+                z.write_all(b).unwrap();
+            }
+            z.finish().unwrap().into_inner()
+        };
+        let one = to_png(1, 1, &[0; 4]).unwrap();
+        let thin = to_png(1, 4000, &[9; 16_000]).unwrap();
+        // 画像がない・途中で切れた・画像でない
+        for bytes in [None, Some(&image[..image.len() / 2]), Some(&b"abc"[..])] {
+            let e = unpack(&file(&|_| {}, bytes)).unwrap_err();
+            assert!(e.contains("開け"), "{e}");
+        }
+        let lens = serde_json::json!({
+            "name": "x", "shot": {"camera": "", "focal": null}, "w": 0, "h": 0,
+            "fx": 1e-8, "fy": 1e8, "cx": 1e8, "cy": -1e8,
+            "k": [1e8, -1e8, 1e8, 1e8, 1e8], "rest": 0.0, "worst": 0.0, "photos": 0
+        });
+        let changes: [&dyn Fn(&mut Value); 8] = [
+            &|_| {},
+            &|v| v["sources"][0]["image"]["lens"] = lens.clone(),
+            &|v| {
+                v["sources"][0]["image"]["tilt"]["w_mm"] = 1e-8.into();
+                v["sources"][0]["image"]["tilt"]["h_mm"] = 1e8.into();
+            },
+            &|v| {
+                v["sources"][0]["image"]["tilt"]["corners"] = serde_json::json!(
+                    [{"x":0.0,"y":0.0},{"x":0.0,"y":0.0},{"x":0.0,"y":0.0},{"x":0.0,"y":0.0}]
+                )
+            },
+            &|v| v["print"]["margin"] = 1e300.into(),
+            &|v| {
+                v["print"]["sheets"] =
+                    serde_json::json!([{"at":{"x":1e300,"y":0.0},"paper":[0.0,-1.0]}])
+            },
+            &|v| v["print"]["kind"] = serde_json::json!({"Custom":[1e300, 1e-300]}),
+            &|v| v["print"]["material"] = "ない補正".into(),
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            for bytes in [&image[..], &one, &thin] {
+                let at = std::time::Instant::now();
+                match unpack(&file(change, Some(bytes))) {
+                    Ok(doc) => doc.check().unwrap(),
+                    Err(e) => assert!(!e.is_empty() && !e.is_ascii(), "{n}: {e}"),
+                }
+                assert!(at.elapsed().as_secs() < 8, "{n}: {:?}", at.elapsed());
+            }
+        }
+    }
+
+    #[test]
     fn 開くとふくらむ中身は_上限で断る() {
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
         z.start_file("a", zip::write::SimpleFileOptions::default())
@@ -591,5 +844,109 @@ mod tests {
         c.finish();
         a.finish();
         assert!(AutoSave::start(&dir).1.is_empty());
+    }
+
+    #[test]
+    fn 書き換えられた設定の_使えない値は捨てる() {
+        let file =
+            std::env::temp_dir().join(format!("katagami-settings-{}.json", std::process::id()));
+        let size = |n: usize, w: f64| format!(r#"{{"name":"紙{n}","w":{w},"h":200}}"#);
+        let mut sizes: Vec<String> = (0..100).map(|n| size(n, 300.0)).collect();
+        sizes.insert(0, size(999, -1.0));
+        let text = format!(
+            r#"{{"sizes":[{}],"materials":[{{"name":"零","x":0,"y":1}},{{"name":"布","x":1.005,"y":1}}],"material":"零"}}"#,
+            sizes.join(",")
+        );
+        std::fs::write(&file, text).unwrap();
+        let (s, warn) = Settings::load(&file);
+        let _ = std::fs::remove_file(&file);
+        assert!(warn.is_none());
+        assert_eq!(s.sizes.len(), MAX_SIZES);
+        assert_eq!((s.materials.len(), s.material()), (1, Material::plain()));
+    }
+
+    #[test]
+    fn 古い設定の範囲とシートは_標準の登録になる() {
+        let path = temp("引き継ぎ").join("settings.json");
+        std::fs::write(&path, r#"{"range":[900.0,800.0],"sheet":[1000.0,700.0]}"#).unwrap();
+        let (mut s, warn) = Settings::load(&path);
+        assert!(warn.is_none(), "{warn:?}");
+        s.normalize();
+        let one = |l: &[PaperSize]| (l.len(), l[0].name.clone(), l[0].w, l[0].h);
+        assert_eq!(one(&s.ranges), (1, STANDARD.into(), 900.0, 800.0));
+        assert_eq!(one(&s.sheets), (1, STANDARD.into(), 1000.0, 700.0));
+        assert_eq!(s.range_default, STANDARD);
+        // 新しい作業は、初期値の大きさで始まる
+        s.range = (1.0, 1.0);
+        s.start_new();
+        assert_eq!((s.range, s.sheet), ((900.0, 800.0), (1000.0, 700.0)));
+    }
+
+    #[test]
+    fn 使えない登録と初期値は捨てる() {
+        let path = temp("使えない値").join("settings.json");
+        let size = |name: &str, w: f64| PaperSize {
+            name: name.into(),
+            w,
+            h: 500.0,
+        };
+        let mut s = Settings {
+            range: (-1.0, 5.0),
+            ranges: (0..40).map(|i| size(&format!("{i}"), 100.0)).collect(),
+            sheets: vec![
+                size("小", 30.0),
+                size("", 100.0),
+                size("良", 100.0),
+                size("良", 200.0),
+            ],
+            range_default: "ない".into(),
+            ..Settings::default()
+        };
+        s.ranges.insert(0, size("大きすぎ", 30_000.0));
+        s.pdf_default = Some(Print {
+            margin: -1.0,
+            ..Print::default()
+        });
+        s.save(&path).unwrap();
+        let (mut s, _) = Settings::load(&path);
+        s.normalize();
+        assert_eq!(s.range, Settings::default().range);
+        assert_eq!((s.ranges.len(), s.range_default.as_str()), (MAX_SIZES, "0"));
+        assert_eq!(s.sheets, [size("良", 100.0)]);
+        assert!(s.pdf_default.is_none());
+    }
+
+    #[test]
+    fn 壊れた設定は_bak_に残す() {
+        let path = temp("壊れた控え").join("settings.json");
+        std::fs::write(&path, "{ こわれている").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert!(warn.unwrap().contains("settings.json.bak"));
+        assert_eq!(s, Settings::default());
+        let bak = path.with_file_name("settings.json.bak");
+        assert_eq!(std::fs::read_to_string(bak).unwrap(), "{ こわれている");
+    }
+
+    #[test]
+    fn 設定の相対のパターンの保存先と_塗った跡は捨てる() {
+        let mut s = Settings {
+            pattern_dir: "  ".into(),
+            ..Settings::default()
+        };
+        s.bin.strokes.push(crate::raster::Stroke {
+            points: vec![pt(0.0, 0.0)],
+            radius: 5.0,
+            paint: true,
+        });
+        s.tidy();
+        assert!(s.pattern_dir.as_os_str().is_empty());
+        assert!(s.bin.strokes.is_empty());
+        s.pattern_dir = "型".into();
+        s.tidy();
+        assert!(s.pattern_dir.as_os_str().is_empty());
+        let full = std::env::temp_dir();
+        s.pattern_dir = full.clone();
+        s.tidy();
+        assert_eq!(s.pattern_dir, full);
     }
 }

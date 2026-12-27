@@ -9,8 +9,9 @@ mod draw;
 mod editor;
 mod shots;
 mod state;
+mod trash;
 
-use editor::{Button, Editor, Mods, SQUARES, Then};
+use editor::{BUSY, Button, Editor, Mods, SQUARES, Then, recog_allows};
 use katagami_core::geom::pt;
 use katagami_core::photo::{self, Lens, Shot};
 use katagami_core::store::{self, AutoSave, Settings};
@@ -96,6 +97,16 @@ impl Main {
         let mut e = self.ed.borrow_mut();
         let g = ui.global::<App>();
         let l = state::lists(&mut e);
+        put(g.get_patterns(), l.patterns, |m| g.set_patterns(m));
+        put(g.get_paper_choices(), l.paper_choices, |m| {
+            g.set_paper_choices(m)
+        });
+        put(g.get_print_kinds(), l.print_kinds, |m| g.set_print_kinds(m));
+        put(g.get_auto_papers(), l.auto_papers, |m| g.set_auto_papers(m));
+        put(g.get_entries(), l.entries, |m| g.set_entries(m));
+        put(g.get_sheet_choices(), l.sheet_choices, |m| {
+            g.set_sheet_choices(m)
+        });
         put(g.get_sources(), l.sources, |m| g.set_sources(m));
         put(g.get_parts(), l.parts, |m| g.set_parts(m));
         put(g.get_issues(), l.issues, |m| g.set_issues(m));
@@ -190,6 +201,15 @@ impl Main {
     fn run(self: &Rc<Self>, cmd: Cmd, n: i32) {
         self.flush();
         self.focus();
+        {
+            // 外形の認識の画面では、ほかの操作は効かせない
+            let mut e = self.ed.borrow_mut();
+            if e.recog.is_some() && !recog_allows(cmd) {
+                e.warn(BUSY);
+                drop(e);
+                return self.refresh();
+            }
+        }
         let result = match cmd {
             Cmd::OpenFiles => {
                 let all: Vec<&str> = IMAGES
@@ -213,6 +233,10 @@ impl Main {
             Cmd::Save => self.save(false).map(|_| ()),
             Cmd::SaveAs => self.save(true).map(|_| ()),
             Cmd::Export => self.export(),
+            Cmd::PrintSave => self.export_pdf(),
+            Cmd::PatternFolder => self.open_patterns(),
+            Cmd::PdirChange => self.pick_pattern_dir(),
+            Cmd::SettingsFolder => self.open_settings_folder(),
             Cmd::ChecksSave => self.save_checks(),
             Cmd::SquareSave => self.save_square(),
             Cmd::LensSheet => self.save_sheet(n),
@@ -252,14 +276,17 @@ impl Main {
             f.extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case(store::EXT))
         };
+        self.ed.borrow().openable()?;
         if let Some(work) = files.iter().find(is_work) {
             let mut e = self.ed.borrow_mut();
+            let others = files.len() - 1;
             if e.dirty() {
                 e.then = Some(Then::Open(Some(work.clone())));
+                e.others = others;
                 e.dialog = Dialog::Confirm;
                 return Ok(());
             }
-            return e.open_work(work, false);
+            return e.open_work_with(work, others);
         }
         if let Some(f) = files.first() {
             self.keep_folder(f);
@@ -311,6 +338,8 @@ impl Main {
     }
 
     fn paste(self: &Rc<Self>) -> Result<(), String> {
+        // ファイルの貼り付けも含めて、出力の画面では取り込まない
+        self.ed.borrow().fixed()?;
         if self.own_copy() {
             return self.ed.borrow_mut().paste_parts();
         }
@@ -343,7 +372,13 @@ impl Main {
                     .add_filter("型紙DXF の作業", &[store::EXT])
                     .set_file_name(name);
                 match d.save_file() {
-                    Some(f) => f.with_extension(store::EXT),
+                    Some(chosen) => {
+                        let file = chosen.with_extension(store::EXT);
+                        if !self.may_overwrite(&chosen, std::slice::from_ref(&file)) {
+                            return Ok(false);
+                        }
+                        file
+                    }
                     None => return Ok(false),
                 }
             }
@@ -360,7 +395,11 @@ impl Main {
             e.then.take()
         };
         match then {
-            Some(Then::Open(Some(f))) => self.ed.borrow_mut().open_work(&f, false),
+            Some(Then::Open(Some(f))) => {
+                let mut e = self.ed.borrow_mut();
+                let others = e.others;
+                e.open_work_with(&f, others)
+            }
             Some(Then::Open(None)) => self.restore(),
             Some(Then::Quit) => {
                 self.finish();
@@ -385,8 +424,14 @@ impl Main {
         // 開けたものは、これからこの窓が自動保存する。残りは次に起動したときにまた訊く
         if r.is_ok() {
             drop(e);
-            self.save_backup(true);
-            let _ = std::fs::remove_file(&f);
+            if self.save_backup(true) {
+                let _ = std::fs::remove_file(&f);
+            } else {
+                // 控えを書けないうちは、元の自動保存を消さない
+                self.ed.borrow_mut().warn(
+                    "作業は戻しましたが、自動保存の控えを書けませんでした。すぐに名前を付けて保存してください。",
+                );
+            }
         } else {
             e.left_over = left;
             e.close_dialog();
@@ -414,8 +459,8 @@ impl Main {
         let Some(file) = d.save_file() else {
             return Ok(());
         };
-        // 分割すると、選んだ名前とは別の名前になる。上書きの確認が出ないので、ここで訊く
-        let exists = {
+        // 分割すると、選んだ名前とは別の名前で、いくつものファイルになる
+        let targets: Vec<PathBuf> = {
             let e = &mut self.ed.borrow_mut();
             let base = file
                 .file_stem()
@@ -424,33 +469,109 @@ impl Main {
                 .into_owned();
             let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
             let names = output::file_names(&e.job(), &base);
-            names
-                .into_iter()
-                .filter(|n| dir.join(n) != file.with_extension("dxf") && dir.join(n).exists())
-                .collect::<Vec<_>>()
+            names.into_iter().map(|n| dir.join(n)).collect()
         };
-        if !exists.is_empty() {
-            let text = format!(
-                "次のファイルがもうあります。上書きしますか。\n\n{}",
-                exists.join("\n")
-            );
-            let ask = rfd::MessageDialog::new()
-                .set_title("上書きの確認")
-                .set_description(text)
-                .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                    "上書きする".into(),
-                    "やめる".into(),
-                ));
-            let ask = match self.ui.upgrade() {
-                Some(ui) => ask.set_parent(&ui.window().window_handle()),
-                None => ask,
-            };
-            if ask.show() != rfd::MessageDialogResult::Custom("上書きする".into()) {
-                return Ok(());
-            }
+        if !self.may_overwrite(&file, &targets) {
+            return Ok(());
         }
         self.ed.borrow_mut().export_to(&file).map(|_| ())
+    }
+
+    /// 保存の小窓で確かめていない名前の上書きがあれば、ここで訊く。
+    fn may_overwrite(&self, chosen: &Path, targets: &[PathBuf]) -> bool {
+        let exists = unconfirmed(chosen, targets);
+        if exists.is_empty() {
+            return true;
+        }
+        let mut names: Vec<String> = exists
+            .iter()
+            .take(15)
+            .map(|f| {
+                f.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        if exists.len() > names.len() {
+            names.push("ほか".into());
+        }
+        let text = format!(
+            "{} 個のファイルを上書きします。よろしいですか。\n\n{}",
+            exists.len(),
+            names.join("\n")
+        );
+        let ask = rfd::MessageDialog::new()
+            .set_title("上書きの確認")
+            .set_description(text)
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                "上書きする".into(),
+                "上書きをやめる".into(),
+            ));
+        let ask = match self.ui.upgrade() {
+            Some(ui) => ask.set_parent(&ui.window().window_handle()),
+            None => ask,
+        };
+        ask.show() == rfd::MessageDialogResult::Custom("上書きする".into())
+    }
+
+    fn open_patterns(&self) -> Result<(), String> {
+        let dir = self.ed.borrow_mut().pattern_folder()?;
+        if !self.quiet {
+            use std::os::windows::process::CommandExt;
+            // 名前だけで呼ぶと、ソフトの横に置かれた explorer.exe が先に動く
+            let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            std::process::Command::new(Path::new(&windows).join("explorer.exe"))
+                // 「,」は explorer の区切りなので、引用符で囲む。パスに引用符は入らない
+                .raw_arg(format!("\"{}\"", dir.display()))
+                .spawn()
+                .map_err(|_| "フォルダを開けませんでした。")?;
+        }
+        Ok(())
+    }
+
+    fn pick_pattern_dir(&self) -> Result<(), String> {
+        let Some(dir) = self.dialog("パターンの保存先を選ぶ").pick_folder() else {
+            return Ok(());
+        };
+        self.ed.borrow_mut().change_pattern_dir(&dir)
+    }
+
+    fn open_settings_folder(&self) -> Result<(), String> {
+        if self.quiet {
+            return Ok(());
+        }
+        let dir = self.settings.parent().ok_or("場所が分かりません。")?;
+        std::fs::create_dir_all(dir).map_err(|_| "フォルダを作れませんでした。")?;
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|_| "フォルダを開けませんでした。")?;
+        Ok(())
+    }
+
+    fn export_pdf(&self) -> Result<(), String> {
+        let name = {
+            let mut e = self.ed.borrow_mut();
+            let view = e.print_view();
+            if view.blocked() {
+                return Err("直していない問題があります。点検の結果を確かめてください。".into());
+            }
+            format!("{}.pdf", e.base_name())
+        };
+        let d = self
+            .dialog("PDF を保存")
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(name);
+        let Some(chosen) = d.save_file() else {
+            return Ok(());
+        };
+        let file = chosen.with_extension("pdf");
+        if !self.may_overwrite(&chosen, std::slice::from_ref(&file)) {
+            return Ok(());
+        }
+        self.ed.borrow_mut().save_pdf(&file)
     }
 
     fn write(
@@ -465,10 +586,13 @@ impl Main {
             .dialog(title)
             .add_filter(kind, &[ext])
             .set_file_name(name);
-        let Some(file) = d.save_file() else {
+        let Some(chosen) = d.save_file() else {
             return Ok(());
         };
-        let file = file.with_extension(ext);
+        let file = chosen.with_extension(ext);
+        if !self.may_overwrite(&chosen, std::slice::from_ref(&file)) {
+            return Ok(());
+        }
         store::write_file(&file, bytes)?;
         self.keep_folder(&file);
         self.ed.borrow_mut().say(format!(
@@ -581,22 +705,23 @@ impl Main {
         }
     }
 
-    /// 変わっていれば自動保存する。`now` なら、書き終わるまで待つ。
-    fn save_backup(&self, now: bool) {
+    /// 変わっていれば自動保存する。`now` なら、書き終わるまで待つ。書き終えたら true。
+    fn save_backup(&self, now: bool) -> bool {
         let e = self.ed.borrow();
         if self.quiet
             || self.auto_busy.get()
             || (!now && (!e.dirty() || e.rev == self.auto_rev.get() || e.dragging()))
         {
-            return;
+            return false;
         }
         let (doc, file, rev) = (e.doc.clone(), self.auto.borrow().file(), e.rev);
         let work = move || store::pack(&doc).and_then(|b| store::write_file(&file, &b));
         if now {
-            if work().is_ok() {
+            let done = work().is_ok();
+            if done {
                 self.auto_rev.set(rev);
             }
-            return;
+            return done;
         }
         let (tx, rx) = channel();
         self.auto_busy.set(true);
@@ -604,6 +729,7 @@ impl Main {
             let _ = tx.send(Done::AutoSave(rev, work()));
         });
         self.jobs.borrow_mut().push(rx);
+        false
     }
 
     fn key(self: &Rc<Self>, text: &str, ctrl: bool, shift: bool) -> bool {
@@ -754,7 +880,12 @@ fn connect(ui: &MainWindow, app: &Shared) {
             let mut e = app.ed.borrow_mut();
             e.moved(at(x, y), shift);
             // 何も書いていないときは、動かしただけで描き直さない
-            if e.dragging() || !matches!(e.tool, Tool::Select | Tool::Lines | Tool::Points) {
+            if e.dragging()
+                || !matches!(
+                    e.tool,
+                    Tool::Select | Tool::Lines | Tool::Points | Tool::AddPoint
+                )
+            {
                 app.refresh();
             }
         }
@@ -815,6 +946,12 @@ fn connect(ui: &MainWindow, app: &Shared) {
         move || {
             app.flush();
             let mut e = app.ed.borrow_mut();
+            // 下書きを変えていれば、先に決めるかやめるかを選んでもらう
+            if e.recog_blocks_close() {
+                drop(e);
+                app.refresh();
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             if e.dirty() && !e.doc.parts.is_empty() {
                 e.then = Some(Then::Quit);
                 e.dialog = Dialog::Confirm;
@@ -886,6 +1023,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let (ui, app) = start(false, &store::data_dir())?;
+    // パターンは、ソフトと同じ場所のフォルダに置く
+    if let Some(d) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        app.ed.borrow_mut().set_pattern_home(d.join("パターン"));
+    }
     let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     if !files.is_empty() {
         let r = app.open(&files);
@@ -898,8 +1042,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     backup.start(TimerMode::Repeated, AUTOSAVE, {
         let app = app.clone();
-        move || app.save_backup(false)
+        move || {
+            app.save_backup(false);
+        }
     });
     ui.run()?;
     Ok(())
+}
+
+/// 上書きになるファイルのうち、保存の小窓で確かめた `chosen` でない物。Windows は大文字と小文字を区別しない。
+fn unconfirmed(chosen: &Path, targets: &[PathBuf]) -> Vec<PathBuf> {
+    let low = |f: &Path| f.to_string_lossy().to_lowercase();
+    targets
+        .iter()
+        .filter(|t| low(t) != low(chosen) && t.exists())
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn 小窓で確かめていない名前の上書きだけを_訊く() {
+        let dir = std::env::temp_dir().join(format!("katagami_over_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = ["a.dxf", "a_1.dxf", "a_2.dxf"]
+            .iter()
+            .map(|n| dir.join(n))
+            .collect();
+        std::fs::write(&files[0], "x").unwrap();
+        std::fs::write(&files[1], "x").unwrap();
+        // 選んだ名前そのものは、保存の小窓で確かめてある
+        assert_eq!(unconfirmed(&dir.join("A.DXF"), &files), [files[1].clone()]);
+        // 拡張子を付け直すと重なる場合は、確かめていない
+        assert_eq!(unconfirmed(&dir.join("a"), &files[..1]), files[..1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

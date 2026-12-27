@@ -1,7 +1,7 @@
 //! 作業シートと、補正中の画像を描く。
 
-use crate::editor::Editor;
-use crate::{Step, Tool};
+use crate::editor::{Dir, Editor};
+use crate::{Out, Step, Tool};
 use katagami_core::cut::Pieces;
 use katagami_core::doc::{Id, LineKind};
 use katagami_core::dxf::Layer;
@@ -14,6 +14,9 @@ use katagami_core::view::{Canvas, Pen, pen};
 use std::sync::OnceLock;
 
 const BACK: Rgba = [226, 230, 236, 255];
+/// 出力の画面の、シートの外と中の色。編集の画面と見分ける
+const OUT_BACK: Rgba = [188, 192, 184, 255];
+const OUT_SHEET: Rgba = [241, 238, 228, 255];
 const CUT: Rgba = [214, 40, 40, 255];
 const HOLE: Rgba = [200, 60, 160, 255];
 const BASE: Rgba = [70, 110, 190, 255];
@@ -21,7 +24,13 @@ const OFF: Rgba = [130, 140, 155, 255];
 const PICK: Rgba = [255, 140, 0, 255];
 const FRAME: Rgba = [30, 100, 220, 255];
 const RANGE: Rgba = [30, 150, 80, 255];
+/// 分けるときの紙の枠
+const PAPER_EDGE: Rgba = [110, 120, 140, 150];
 const JOINT: Rgba = [0, 110, 230, 255];
+/// PDF の画面で、部品を薄める白と、紙の重なり、刷り漏れ
+const PALE: Rgba = [255, 255, 255, 110];
+const SHARED: Rgba = [60, 130, 220, 45];
+const MISSING: Rgba = [230, 40, 40, 140];
 const MARK: Rgba = [120, 60, 200, 255];
 const INK: Rgba = [30, 35, 45, 255];
 /// 画像の寸法線
@@ -45,8 +54,14 @@ fn text(c: &mut Canvas<'_>, s: &str, at: Pt, color: Rgba, ui: f64) {
 /// `ui` は画面の拡大率 (150% 表示なら 1.5)。
 pub fn draw(e: &mut Editor, out: &mut [u8], w: u32, h: u32, ui: f64) {
     let mut c = Canvas { out, w, h };
-    c.fill(BACK);
-    if e.in_image() {
+    c.fill(if e.step == Step::Output {
+        OUT_BACK
+    } else {
+        BACK
+    });
+    if e.recog.is_some() {
+        recognizing(e, &mut c, ui)
+    } else if e.in_image() {
         image(e, &mut c, ui)
     } else {
         sheet(e, &mut c, ui)
@@ -57,7 +72,7 @@ fn image(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
     let v = e.image_view.affine();
     if e.tool == Tool::Tilt {
         if let Some(p) = e.shown() {
-            c.picture(p, &v, None, false);
+            c.picture(&p, &v, None, false);
         }
         let pts: Vec<Pt> = if e.corners.len() == 4 {
             let mut c4 = [pt(0.0, 0.0); 4];
@@ -74,12 +89,48 @@ fn image(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
         }
         return;
     }
-    if e.mask_on {
-        if let Some((m, _)) = e.mask() {
-            c.picture(&m, &v, None, false);
+    if let Some(p) = e.shown() {
+        c.picture(&p, &v, None, false);
+    }
+}
+
+/// 外形の認識の画面。今の部品の画像だけを大きく出し、切り抜きの外は薄くする。
+fn recognizing(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
+    let line = |w: f64| (w * ui) as f32;
+    let Some(r) = &e.recog else { return };
+    let (view, zoom, mask, id) = (r.view.affine(), r.view.zoom, r.mask, r.item().part);
+    let found = e.found().map(|f| (f.lines.clone(), f.mask.clone(), f.at));
+    let Some(holes) = e.recog.as_ref().map(|r| r.item().holes) else {
+        return;
+    };
+    let Some(p) = e.doc.part(id) else { return };
+    let Some(pic) = e.doc.picture(p) else { return };
+    let crop: Vec<Pt> = p.crop.iter().map(|q| view.apply(*q)).collect();
+    let inside = (!crop.is_empty()).then_some(&crop[..]);
+    if inside.is_some() {
+        c.picture(pic, &view, None, true);
+    }
+    match &found {
+        Some((_, black, at)) if mask => {
+            let to = Affine::translate(*at).then(&view);
+            c.picture(black, &to, inside, false);
         }
-    } else if let Some(p) = e.shown() {
-        c.picture(p, &v, None, false);
+        _ => c.picture(pic, &view, inside, false),
+    }
+    if !crop.is_empty() {
+        c.lines(&crop, true, pen(OFF, line(1.0)));
+    }
+    // 手で書いた線は、決めた後も残るので薄く出す
+    for l in p.lines.iter().filter(|l| !l.traced) {
+        c.path(&l.path, &view, pen(BASE, line(1.0)));
+    }
+    for t in found.iter().flat_map(|f| f.0.iter()) {
+        if !t.inner || holes {
+            let color = if t.hole { HOLE } else { CUT };
+            c.path(&t.path, &view, pen(color, line(2.0)));
+        } else {
+            c.path(&t.path, &view, dash(HOLE, line(1.3), line(4.0)));
+        }
     }
     if matches!(e.tool, Tool::Paint | Tool::Erase) {
         let r = katagami_core::input::number(&e.form(crate::Field::Brush)).unwrap_or(20.0) / 2.0;
@@ -88,13 +139,9 @@ fn image(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
         } else {
             [255, 120, 60, 140]
         };
-        let line: Vec<Pt> = e.draft.iter().map(|p| v.apply(*p)).collect();
-        c.lines(
-            &line,
-            false,
-            pen(color, (r * 2.0 * e.image_view.zoom) as f32),
-        );
-        c.path(&Path::circle(e.hover, r), &v, pen(PICK, 1.5 * ui as f32));
+        let trail: Vec<Pt> = e.draft.iter().map(|p| view.apply(*p)).collect();
+        c.lines(&trail, false, pen(color, (r * 2.0 * zoom) as f32));
+        c.path(&Path::circle(e.hover, r), &view, pen(PICK, line(1.5)));
     }
 }
 
@@ -104,17 +151,26 @@ fn sheet(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
     let line = |w: f64| (w * ui) as f32;
     let all = Rect::new(pt(0.0, 0.0), pt(e.doc.sheet.0, e.doc.sheet.1));
     let screen = |r: Rect| Rect::new(view.apply(r.min), view.apply(r.max));
-    c.polygon(&screen(all).corners(), [255; 4]);
+    let output = e.step == Step::Output;
+    // 分ける線と点検は DXF のもの
+    let dxf = output && e.out == Out::Dxf;
+    let back = if output { OUT_SHEET } else { [255; 4] };
+    c.polygon(&screen(all).corners(), back);
     grid(c, &view, all, zoom);
     c.rect(screen(all), pen([150, 158, 170, 255], line(1.0)));
 
     let ids: Vec<Id> = e.doc.parts.iter().map(|p| p.id).collect();
-    let output = e.step == Step::Output;
     // 切り抜き済みの元の画像は、いちばん後ろ
     let mut order = ids.clone();
     order.sort_by_key(|id| !e.doc.part(*id).is_some_and(|p| p.origin));
     for id in order {
         part(e, c, &view, id, output, ui);
+    }
+
+    // PDF の画面では、部品を薄めて紙を見やすくする。部品の寸法や枠は出さない
+    if e.printing() {
+        papers(e, c, &view, all, ui);
+        return;
     }
 
     // 機械が切れる範囲。左下から始まる
@@ -130,7 +186,7 @@ fn sheet(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
         ui,
     );
 
-    if output {
+    if dxf {
         splits(e, c, &view, ui);
         for i in &e.job().issues {
             if let Some(at) = i.at {
@@ -149,10 +205,7 @@ fn sheet(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
         }
     }
 
-    if e.set.show_dims
-        && e.part()
-            .is_some_and(|p| e.step != Step::Output || p.split.is_none())
-    {
+    if e.set.show_dims && e.part().is_some_and(|p| !dxf || p.split.is_none()) {
         dims(e, c, &view, ui);
     }
     for id in e.parts.clone() {
@@ -174,6 +227,64 @@ fn sheet(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
     }
     points(e, c, &view, ui);
     drafts(e, c, &view, ui);
+}
+
+/// 紙の外形、印刷枠、番号、重なり、刷り漏れ。
+fn papers(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, all: Rect, ui: f64) {
+    let checked = e.print_view();
+    let line = |w: f64| (w * ui) as f32;
+    let screen = |r: Rect| Rect::new(view.apply(r.min), view.apply(r.max));
+    c.polygon(&screen(all).corners(), PALE);
+    let margin = e.doc.print.margin;
+    let list: Vec<(Rect, Rect)> = e
+        .doc
+        .print
+        .sheets
+        .iter()
+        .map(|s| {
+            (
+                screen(e.paper_rect(s.rect())),
+                screen(e.paper_rect(s.printable(margin))),
+            )
+        })
+        .collect();
+    for (i, a) in list.iter().enumerate() {
+        for b in &list[i + 1..] {
+            let (a, b) = (a.1, b.1);
+            let lo = pt(a.min.x.max(b.min.x), a.min.y.max(b.min.y));
+            let hi = pt(a.max.x.min(b.max.x), a.max.y.min(b.max.y));
+            if lo.x < hi.x && lo.y < hi.y {
+                c.polygon(&Rect::new(lo, hi).corners(), SHARED);
+            }
+        }
+    }
+    let gaps: Vec<Path> = checked
+        .missing
+        .iter()
+        .map(|r| Path::poly(r.iter().copied(), true))
+        .collect();
+    c.fill_paths(&gaps, view, MISSING);
+    // 線だけの漏れは細くて見えないので、赤い太線でも囲む
+    for g in &gaps {
+        c.path(g, view, pen(CUT, line(3.5)));
+    }
+    for (paper, area) in &list {
+        c.rect(*paper, pen([120, 128, 140, 255], line(1.0)));
+        c.rect(*area, dash(FRAME, line(1.2), line(5.0)));
+    }
+    if let Some((paper, _)) = e.sheet.and_then(|i| list.get(i)) {
+        c.rect(*paper, pen(PICK, line(3.5)));
+    }
+    let Some(f) = font() else { return };
+    for (i, (paper, _)) in list.iter().enumerate() {
+        // 紙が小さく見えるときは、番号も小さくする
+        let size = (paper.w().min(paper.h()) / 4.0).clamp(8.0 * ui, 24.0 * ui);
+        let label = format!("{}", i + 1);
+        let w = f.outline(&label, size).1 + 8.0;
+        let at = paper.center() - pt(w, size * 1.35) * 0.5;
+        let color = if e.sheet == Some(i) { PICK } else { INK };
+        c.text(f, &label, at, size, color);
+    }
 }
 
 /// 拡大に合わせて間隔の変わる薄い目盛り。
@@ -210,10 +321,12 @@ fn grid(c: &mut Canvas<'_>, view: &Affine, all: Rect, zoom: f64) {
 fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool, ui: f64) {
     let line = |w: f64| (w * ui) as f32;
     let cuts = e.cuts(id);
+    let source = e.doc.part(id).map(|p| p.source);
+    let look = source.and_then(|s| e.look(s)).map(|l| l.0);
     let Some(p) = e.doc.part(id) else { return };
     let to_screen = e.doc.to_sheet(p).then(view);
-    let picking = matches!(e.tool, Tool::Lines | Tool::Points);
-    if let Some(pic) = e.doc.picture(p) {
+    let picking = matches!(e.tool, Tool::Lines | Tool::Points | Tool::AddPoint);
+    if let Some(pic) = &look {
         let crop: Vec<Pt> = p.crop.iter().map(|q| to_screen.apply(*q)).collect();
         let dim = p.origin || output || (picking && !p.lines.is_empty());
         c.picture(
@@ -242,7 +355,7 @@ fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool,
         }
     }
     let placed = p.placement().then(view);
-    let divided = output && p.split.is_some();
+    let divided = output && e.out == Out::Dxf && p.split.is_some();
     for l in cuts.iter() {
         let color = if l.kind == LineKind::Hole { HOLE } else { CUT };
         c.path(
@@ -343,9 +456,13 @@ fn splits(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
     .then(view);
     let line = |w: f64| (w * ui) as f32;
     if !e.dragging() {
-        for (_, r) in e.pieces().iter() {
+        let m = e.set.material();
+        for (id, r) in e.pieces().iter() {
             if let Ok(r) = r {
-                pieces(r, c, &up, ui);
+                // 紙の上の大きさは、実測の補正の分だけ小さく見える
+                let paper = e.doc.part(*id).and_then(|p| p.split.as_ref());
+                let paper = paper.map(|s| pt(s.paper.0 / m.x, s.paper.1 / m.y));
+                pieces(r, paper, c, &up, ui);
             }
         }
     }
@@ -372,8 +489,16 @@ fn splits(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
     }
 }
 
-fn pieces(r: &Pieces, c: &mut Canvas<'_>, up: &Affine, ui: f64) {
+fn pieces(r: &Pieces, paper: Option<Pt>, c: &mut Canvas<'_>, up: &Affine, ui: f64) {
     let line = |w: f64| (w * ui) as f32;
+    // 使う紙の枠。片の真ん中に置いて、余りが分かるようにする
+    if let Some(size) = paper {
+        for p in &r.list {
+            let at = p.bounds.center() - size * 0.5;
+            let frame = Path::rect(Rect::new(at, at + size));
+            c.path(&frame, up, pen(PAPER_EDGE, line(1.0)));
+        }
+    }
     // 重ねる所は、2 枚分の塗りが重なって濃く見える
     for p in &r.list {
         let paths: Vec<Path> = p
@@ -405,7 +530,7 @@ fn pieces(r: &Pieces, c: &mut Canvas<'_>, up: &Affine, ui: f64) {
 }
 
 fn points(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
-    if e.tool != Tool::Points {
+    if !matches!(e.tool, Tool::Points | Tool::AddPoint) {
         return;
     }
     let Some(p) = e.part() else { return };
@@ -422,8 +547,12 @@ fn points(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
             }
         }
     }
-    if let Some(v) = e.point.and_then(|i| l.path.v.get(i)) {
-        c.dot(m.apply(v.p), 5.5 * ui, PICK);
+    // 選んだ点は、点の印を出さないときも大きく描く
+    for v in e.points.iter().filter_map(|i| l.path.v.get(*i)) {
+        let q = m.apply(v.p);
+        if screen.contains(q) {
+            c.dot(q, 5.5 * ui, PICK);
+        }
     }
 }
 
@@ -457,6 +586,30 @@ fn drafts(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
         }
     }
     let m: Vec<Pt> = e.measure.iter().map(|p| view.apply(*p)).collect();
+    // 向きを決めて測るときは、1 点目を通る薄い案内線を出す
+    if let Some(&o) = m.first() {
+        let far = 10_000.0 * ui;
+        // 45 度は、2 点目の側の斜め。2 点目がまだなければ、両方の斜め
+        let slant = m.get(1).map(|b| (b.x - o.x) * (b.y - o.y));
+        let along: &[(f64, f64)] = match e.measure_dir {
+            Dir::Free => &[],
+            Dir::Flat => &[(1.0, 0.0)],
+            Dir::Upright => &[(0.0, 1.0)],
+            Dir::Slant => match slant {
+                Some(s) if s > 0.0 => &[(1.0, 1.0)],
+                Some(s) if s < 0.0 => &[(1.0, -1.0)],
+                _ => &[(1.0, 1.0), (1.0, -1.0)],
+            },
+        };
+        for &(x, y) in along {
+            let d = pt(x, y) * far;
+            c.lines(
+                &[o - d, o + d],
+                false,
+                pen([MARK[0], MARK[1], MARK[2], 90], line(1.0)),
+            );
+        }
+    }
     c.lines(&m, false, pen(MARK, line(2.0)));
     m.iter().for_each(|p| c.dot(*p, 5.0 * ui, MARK));
     if let [a, b] = e.measure[..] {

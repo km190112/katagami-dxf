@@ -13,7 +13,7 @@ try {
   cargo build --release -p katagami-dxf --target-dir target/dist
   if ($LASTEXITCODE -ne 0) { throw 'ビルドに失敗しました' }
   New-Item -ItemType Directory -Force dist | Out-Null
-  foreach ($f in 'target/dist/release/katagami-dxf.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt') { Copy-Item -LiteralPath $f dist }
+  foreach ($f in 'target/dist/release/katagami-dxf.exe', 'README.md', 'docs/取扱説明書.html', 'LICENSE', 'THIRD-PARTY-NOTICES.txt') { Copy-Item -LiteralPath $f dist }
   Copy-Item -LiteralPath docs dist -Recurse -Force   # README からのリンク先
   # 作った人の名前が残っていないかを確かめる
   $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Join-Path $root 'dist/katagami-dxf.exe')))

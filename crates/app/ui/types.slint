@@ -2,17 +2,28 @@
 
 export enum Step { import, correct, arrange, shape, output }
 
+// 「点検・出力」で何を出すか
+export enum Out { dxf, pdf }
+
 export enum Tool {
     select, crop-rect, crop-poly, crop-free,
-    lines, points, rect, circle, poly, polyline, measure,
+    lines, points, add-point, rect, circle, poly, polyline, measure,
     tilt, paint, erase,
 }
 
-export enum Dialog { none, pdf, dxf-unit, lens, material, machine, about, confirm, restore }
+export enum Dialog { none, pdf, dxf-unit, lens, material, settings, settings-entry, settings-reset, recognize-discard, recognize-replace, trace-replace, about, confirm, restore, pattern-overwrite, pattern-delete, size-overwrite }
 
 export enum Cmd {
     // 共通
-    open-files, open-work, copy, paste, save, save-as, undo, redo, delete, select-all, cancel, enter,
+    open-files, open-work, copy, paste, save, save-as, undo, redo, delete, select-all, cancel, enter, straighten,
+    pattern-add, pattern-overwrite, pattern-pick, pattern-place, pattern-remove, pattern-remove-yes,
+    pattern-reload, pattern-folder,
+    paper-choice, size-auto, size-add, size-overwrite, size-remove, split-best,
+    settings-open, settings-tab, entry-pick, entry-add, entry-save, entry-remove, entry-default,
+    entry-use, entry-overwrite, sheet-choose, keep-dxf, keep-pdf, pdir-change, pdir-default,
+    settings-folder, reset-ask, measure-dir,
+    silhouette, recognize, recog-prev, recog-next, recog-apply, recog-replace, recog-keep,
+    recog-quit, recog-discard,
     fit, fit-selected, zoom-in, zoom-out, close-dialog, about,
     select-source, select-part, place-source, delete-source,
     // 取り込み
@@ -29,6 +40,10 @@ export enum Cmd {
     line-on, line-off, line-kind, smooth, tidy, put-rect, put-circle,
     label, label-direction, label-output,
     // 点検・出力
+    out-dxf, out-pdf,
+    print-kind, print-arrange, print-target, print-picture, print-outline, print-cut, print-label,
+    print-number, print-frame, print-cross, print-ruler, print-material, print-save,
+    sheet-turn, sheet-a4, sheet-a3, sheet-delete, sheet-add, sheet-renumber,
     split-on, split-off, paper, suggest, equal, joint-x, joint-y, joint-delete, checks-save,
     go-issue, only-selected, export, square-size, square-adjust, square-save,
     material-choose, material-dialog, material-save, material-delete, machine-dialog, reset-settings,
@@ -45,7 +60,16 @@ export enum Field {
     joint-at, joint-overlap, joint-marks,
     range-w, range-h, sheet-w, sheet-h, min-len,
     material-name, want-w, want-h, got-w, got-h,
-    pdf-ratio, pdf-dpi, lens-name,
+    pdf-ratio, pdf-dpi, lens-name, pattern-name, size-name, entry-name, entry-w, entry-h,
+    print-overlap, print-margin, custom-w, custom-h, paper-x, paper-y,
+}
+
+export struct PatternRow {
+    name: string,
+    note: string,
+    shape: string,
+    broken: bool,
+    selected: bool,
 }
 
 export struct Item {
@@ -66,6 +90,7 @@ export struct JointRow {
 export struct State {
     title: string,
     step: Step,
+    out: Out,
     tool: Tool,
     dialog: Dialog,
     can-undo: bool,
@@ -117,6 +142,36 @@ export struct State {
     outer: string,
     hole: string,
     line-count: int,
+    point-count: int,
+    pattern-name: string,
+    pattern-note: string,
+    pattern-picked: bool,
+    measure-dir: int,
+    silhouette: bool,
+    recog: bool,
+    recog-title: string,
+    recog-at: int,
+    recog-count: int,
+    recog-counts: string,
+    recog-advice: string,
+    recog-holes: bool,
+    settings-tab: int,
+    entry-picked: bool,
+    entry-name: string,
+    entry-w: string,
+    entry-h: string,
+    sheet-choice: int,
+    dxf-default: string,
+    pdf-default: string,
+    pattern-path: string,
+    pattern-custom: bool,
+    confirm-save: string,
+    confirm-discard: string,
+    confirm-stop: string,
+    paper-choice: int,
+    paper-auto: bool,
+    size-registered: bool,
+    size-name: string,
     line-total: int,
     line-w: string,
     line-h: string,
@@ -166,6 +221,31 @@ export struct State {
     sheet-h: string,
     min-len: string,
 
+    // PDF (紙に印刷)
+    print-kind: int,
+    print-overlap: string,
+    print-margin: string,
+    custom-w: string,
+    custom-h: string,
+    print-summary: string,
+    sheet-title: string,
+    paper-x: string,
+    paper-y: string,
+    // 1 は A4、2 は A3、0 はそれ以外
+    sheet-size: int,
+    print-all: bool,
+    print-none-chosen: bool,
+    print-picture: int,
+    print-outline: bool,
+    print-cut: bool,
+    print-label: bool,
+    print-number: bool,
+    print-frame: bool,
+    print-cross: bool,
+    print-ruler: bool,
+    print-material: int,
+    print-material-info: string,
+
     // 小窓
     material-name: string,
     want-w: string,
@@ -194,6 +274,12 @@ export global App {
     in property <[JointRow]> joints;
     in property <[string]> lenses;
     in property <[string]> materials;
+    in property <[PatternRow]> patterns;
+    in property <[string]> paper-choices;
+    in property <[string]> print-kinds;
+    in property <[Item]> auto-papers;
+    in property <[Item]> entries;
+    in property <[string]> sheet-choices;
     in property <[string]> saved-lenses;
     in property <string> notices;
     in property <string> version;

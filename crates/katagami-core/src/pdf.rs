@@ -118,6 +118,8 @@ pub fn lines(bytes: &[u8], page: usize) -> Result<PageLines, String> {
         }
         let (dashed, solid): (Vec<_>, Vec<_>) = s.paths.into_iter().partition(|p| p.1);
         let mut paths: Vec<(Path, bool)> = Vec::new();
+        // 重なりは、左下の位置が近い線とだけ比べる。全部と比べると、線の多い図面で固まる
+        let mut near: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
         for (list, d) in [(solid, false), (dashed, true)] {
             for p in join(list.into_iter().map(|p| p.0).collect(), 0.02) {
                 // 塗りと縁取りで同じ線が 2 回出てくることがある
@@ -130,13 +132,25 @@ pub fn lines(bytes: &[u8], page: usize) -> Result<PageLines, String> {
                             .all(|v| p.dist(v.p) < 1e-3)
                 };
                 let b = p.bounds();
-                let dup = paths.iter().any(|(q, _)| {
-                    q.bounds()
-                        .zip(b)
-                        .is_some_and(|(a, b)| a.min.dist(b.min) < 2e-3 && a.max.dist(b.max) < 2e-3)
-                        && same(q)
+                let (kx, ky) = b.map_or((0, 0), |b| {
+                    (
+                        (b.min.x / 2e-3).floor() as i64,
+                        (b.min.y / 2e-3).floor() as i64,
+                    )
+                });
+                let mut around = (-1i64..=1).flat_map(|x| {
+                    (-1i64..=1).map(move |y| (kx.saturating_add(x), ky.saturating_add(y)))
+                });
+                let dup = around.any(|c| {
+                    near.get(&c).into_iter().flatten().any(|&i| {
+                        let q = &paths[i].0;
+                        q.bounds().zip(b).is_some_and(|(a, b)| {
+                            a.min.dist(b.min) < 2e-3 && a.max.dist(b.max) < 2e-3
+                        }) && same(q)
+                    })
                 });
                 if !dup {
+                    near.entry((kx, ky)).or_default().push(paths.len());
                     paths.push((p, d));
                 }
             }
@@ -458,8 +472,7 @@ pub fn write_page(w: f64, h: f64, fills: &[Rect], lines: &[(Pt, Pt)]) -> Vec<u8>
         );
     }
     let objects = [
-        "<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>"
-            .to_string(),
+        CATALOG.to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.4} {:.4}] /Contents 4 0 R /Resources << >> >>",
@@ -468,22 +481,36 @@ pub fn write_page(w: f64, h: f64, fills: &[Rect], lines: &[(Pt, Pt)]) -> Vec<u8>
         ),
         format!("<< /Length {} >>\nstream\n{body}endstream", body.len()),
     ];
-    let mut out = String::from("%PDF-1.7\n");
+    assemble(&objects.map(String::into_bytes))
+}
+
+/// 目次。印刷ソフトに、拡大・縮小しないように伝える。
+pub(crate) const CATALOG: &str =
+    "<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>";
+
+/// 中身を番号順に並べて PDF にする。1 つめが目次。
+pub(crate) fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let mut at = Vec::new();
     for (i, o) in objects.iter().enumerate() {
         at.push(out.len());
-        out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+        out.extend(format!("{} 0 obj\n", i + 1).bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
-    out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
     for a in at {
-        out += &format!("{a:010} 00000 n \n");
+        out.extend(format!("{a:010} 00000 n \n").bytes());
     }
-    out += &format!(
-        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-        objects.len() + 1
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
     );
-    out.into_bytes()
+    out
 }
 
 #[cfg(test)]
@@ -515,6 +542,47 @@ mod tests {
             objects.len() + 1
         );
         out.into_bytes()
+    }
+
+    #[test]
+    fn 細工したページの大きさや単位でも_落ちずに終わる() {
+        let body = "0 0 0 RG 10 10 m 100 100 l S";
+        for (w, h, extra) in [
+            (0.0, 0.0, ""),
+            (1e30, 1e30, ""),
+            (-10.0, 5.0, ""),
+            (200.0, 200.0, "/UserUnit 0"),
+            (200.0, 200.0, "/UserUnit -3"),
+            (200.0, 200.0, "/UserUnit 1000000000000000000000000000000"),
+            (1.0, 100000.0, ""),
+        ] {
+            let b = pdf(w, h, extra, body);
+            let at = std::time::Instant::now();
+            let _ = pages(&b);
+            let _ = lines(&b, 0);
+            let _ = images(&b, 0);
+            let _ = render(&b, 0, 300.0);
+            assert!(
+                at.elapsed().as_secs() < 30,
+                "{w} {h} {extra}: {:?}",
+                at.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn 線が非常に多くても_数秒で読める() {
+        let mut body = String::from("0 0 0 RG\n");
+        for i in 0..40_000 {
+            let (x, y) = ((i % 200) * 5, (i / 200) * 5);
+            body += &format!("{x} {y} m {} {} l S\n", x + 2, y + 1);
+        }
+        // 同じ線の重なりは、今までどおり 1 本にする
+        body += "0 0 m 2 1 l S\n";
+        let b = pdf(1000.0, 1000.0, "", &body);
+        let at = std::time::Instant::now();
+        assert_eq!(lines(&b, 0).unwrap().paths.len(), 40_000);
+        assert!(at.elapsed().as_secs() < 8, "{:?}", at.elapsed());
     }
 
     #[test]

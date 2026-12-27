@@ -1,13 +1,21 @@
 //! 編集の中身を、画面に出す言葉と数に直す。
 
-use crate::editor::{Editor, SQUARES};
-use crate::{Dialog, Field, Item, JointRow, State, Step, Tool};
+use crate::editor::{Editor, Pending, SQUARES, Then, paper_name};
+use crate::{Dialog, Field, Item, JointRow, Out, PatternRow, State, Step, Tool};
 use katagami_core::doc::{LineKind, ScaleBy};
 use katagami_core::geom::Rect;
 use katagami_core::input::show;
 use katagami_core::output::Level;
+use katagami_core::print::{Paper, Shown};
+use katagami_core::raster::Binarize;
 
 pub struct Lists {
+    pub entries: Vec<Item>,
+    pub sheet_choices: Vec<slint::SharedString>,
+    pub paper_choices: Vec<slint::SharedString>,
+    pub print_kinds: Vec<slint::SharedString>,
+    pub auto_papers: Vec<Item>,
+    pub patterns: Vec<PatternRow>,
     pub sources: Vec<Item>,
     pub parts: Vec<Item>,
     pub issues: Vec<Item>,
@@ -64,21 +72,30 @@ pub fn lists(e: &mut Editor) -> Lists {
         })
         .collect();
     let (mut issues, mut checks, mut joints) = (vec![], vec![], vec![]);
-    if e.step == Step::Output && !e.dragging() {
+    let row = |i: usize, x: &katagami_core::output::Issue| {
+        item(
+            i as u32,
+            &x.text,
+            String::new(),
+            x.at.is_some(),
+            x.level == Level::Stop,
+        )
+    };
+    if e.printing() {
+        issues = e
+            .print_view()
+            .issues
+            .iter()
+            .enumerate()
+            .map(|(i, x)| row(i, x))
+            .collect();
+    } else if e.step == Step::Output && !e.dragging() {
         let job = e.job();
         issues = job
             .issues
             .iter()
             .enumerate()
-            .map(|(i, x)| {
-                item(
-                    i as u32,
-                    &x.text,
-                    String::new(),
-                    x.at.is_some(),
-                    x.level == Level::Stop,
-                )
-            })
+            .map(|(i, x)| row(i, x))
             .collect();
         let rows = job.checks.iter().enumerate();
         checks = rows
@@ -131,7 +148,73 @@ pub fn lists(e: &mut Editor) -> Lists {
         p.pages.iter().enumerate().map(row).collect()
     });
     let none = |s: &str| vec![slint::SharedString::from(s)];
+    let picked = e.pattern_index();
+    let patterns = e
+        .patterns
+        .entries
+        .iter()
+        .zip(&e.pattern_thumbs)
+        .enumerate()
+        .map(|(i, (p, thumb))| {
+            let (note, broken) = match &p.result {
+                Ok(s) => (format!("{} × {} mm", show(s.w), show(s.h)), false),
+                Err(t) => (t.clone(), true),
+            };
+            PatternRow {
+                name: p.name.as_str().into(),
+                note: note.into(),
+                shape: thumb.as_str().into(),
+                broken,
+                selected: picked == Some(i),
+            }
+        })
+        .collect();
+    let paper_choices = e
+        .paper_choices()
+        .iter()
+        .map(|c| c.as_str().into())
+        .collect();
+    let print_kinds = ["自動（A4 と A3）", "A4", "A3", "自由な大きさ"]
+        .into_iter()
+        .chain(e.set.sizes.iter().map(|s| s.name.as_str()))
+        .map(Into::into)
+        .collect();
+    let auto_papers = e
+        .auto_papers()
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, on))| item(i as u32, &name, String::new(), on, false))
+        .collect();
+    let (list, default) = e.entries();
+    let now = e.entry_now();
+    let entries = list
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut note = format!("{} × {} mm", show(p.w), show(p.h));
+            if p.name == default {
+                note += "・初期値";
+            }
+            if (p.w, p.h) == now {
+                note += "・今の作業で使用中";
+            }
+            item(i as u32, &p.name, note, e.entry_pick == Some(i), false)
+        })
+        .collect();
+    let sheet_choices = e
+        .set
+        .sheets
+        .iter()
+        .map(|p| p.name.as_str().into())
+        .chain([slint::SharedString::from("自由な大きさ")])
+        .collect();
     Lists {
+        entries,
+        sheet_choices,
+        paper_choices,
+        print_kinds,
+        auto_papers,
+        patterns,
         sources,
         parts,
         issues,
@@ -161,13 +244,17 @@ fn hint(e: &Editor) -> String {
         Tool::CropFree => "ドラッグでなぞって囲む",
         Tool::Lines => "線をクリックするか、ドラッグで囲んで選ぶ。Ctrl で追加",
         Tool::Points if e.lines.is_empty() => "直す線をクリックする",
+        Tool::Points if !e.points.is_empty() => {
+            "「角を消して直線にする」か Delete で消す。Ctrl で追加"
+        }
         Tool::Points if !e.dots_shown() => "点が込み合っています。拡大すると点が出る",
-        Tool::Points => "点をドラッグで動かす。線をダブルクリックで追加、Delete で消す",
+        Tool::Points => "点をドラッグで動かす。何もない所から囲むと、まとめて選べる",
+        Tool::AddPoint => "線の上をクリックすると点が増える。そのままドラッグで動かせる",
         Tool::Rect | Tool::Circle => "ドラッグで書く。Shift で縦横を同じにする",
         Tool::Poly => "角を順にクリックし、最後にダブルクリックか Enter",
         Tool::Polyline => "点を順にクリックし、最後にダブルクリックか Enter",
         Tool::Measure if e.measure.len() < 2 => {
-            "長さの分かる 2 点をクリックする。Shift で水平・垂直"
+            "長さの分かる 2 点をクリックする。Shift で水平・垂直・45 度"
         }
         Tool::Measure if e.step == Step::Shape => {
             "距離を確かめる。寸法を変えるなら実寸を入れる。点は動かせる"
@@ -187,21 +274,130 @@ fn hint(e: &Editor) -> String {
     match e.step {
         Step::Import => "写真のゆがみや傾きを直すなら「補正」へ。切り抜くなら「切り抜き・配置」へ",
         Step::Correct if e.image().is_none() => "左の一覧から画像を選ぶ",
-        Step::Correct => "形が黒くはっきり出るように、しきい値を合わせる",
+        Step::Correct => "傾きや歪みを直す。写真を白黒の絵にするなら「シルエット」",
         Step::Arrange => "要る所を囲んで切り抜く。1 つだけなら、そのまま「外形・寸法」へ",
-        Step::Shape if !has_lines => "「外形を認識」を押す",
+        Step::Shape if !has_lines => "「外形を認識…」を押す",
         Step::Shape if open => "「2 点を測る」で、長さの分かる 2 点を選んで実寸を入れる",
         Step::Shape => "カット線を確かめて「点検・出力」へ",
         Step::Output if !has_lines => "「外形・寸法」で、カット線を作る",
         Step::Output if open => "「外形・寸法」で、縮尺を決める",
+        Step::Output if e.out == Out::Pdf => "紙の並びを確かめて、PDF を保存する",
         Step::Output => "点検の結果を確かめて、DXF を保存する",
     }
     .into()
 }
 
+fn issue_title(stop: usize, warn: usize) -> String {
+    match (stop, warn) {
+        (0, 0) => "問題は見つかりませんでした".to_string(),
+        (0, n) => format!("確かめること {n} 件（出力はできます）"),
+        (n, _) => format!("直すこと {n} 件（直すまで出力できません）"),
+    }
+}
+
+/// PDF の画面の値。
+fn print_state(e: &mut Editor, s: &mut State) {
+    let view = e.print_view();
+    let stop = view
+        .issues
+        .iter()
+        .filter(|i| i.level == Level::Stop)
+        .count();
+    s.blocked = view.blocked();
+    s.issue_title = issue_title(stop, view.issues.len() - stop).into();
+    let p = e.doc.print.clone();
+    let (kind, custom) = match p.kind {
+        Paper::Auto => (0, (210.0, 297.0)),
+        Paper::A4 => (1, (210.0, 297.0)),
+        Paper::A3 => (2, (210.0, 297.0)),
+        Paper::Custom(w, h) => {
+            let named = e.set.sizes.iter().position(|s| (s.w, s.h) == (w, h));
+            (named.map_or(3, |i| 4 + i as i32), (w, h))
+        }
+    };
+    s.print_kind = kind;
+    s.custom_w = show(custom.0).into();
+    s.custom_h = show(custom.1).into();
+    s.print_overlap = show(p.overlap).into();
+    s.print_margin = show(p.margin).into();
+    s.print_summary = format!("{} 枚: {}", p.sheets.len(), e.print_summary()).into();
+    if let Some((i, sheet)) = e.sheet.and_then(|i| Some((i, *p.sheets.get(i)?))) {
+        let name = paper_name(sheet.paper);
+        s.sheet_title = format!("選んだ紙: {} 枚目（{name}）", i + 1).into();
+        s.paper_x = show(sheet.at.x).into();
+        s.paper_y = show(sheet.at.y).into();
+        s.sheet_size = if name.starts_with("A4") {
+            1
+        } else if name.starts_with("A3") {
+            2
+        } else {
+            0
+        };
+    }
+    s.print_all = p.all || e.parts.is_empty();
+    s.print_none_chosen = !p.all && e.parts.is_empty();
+    s.print_picture = match p.picture {
+        Shown::None => 0,
+        Shown::Original => 1,
+        Shown::Binary => 2,
+    };
+    s.print_outline = p.outline;
+    s.print_cut = p.cut;
+    s.print_label = p.label;
+    s.print_number = p.number;
+    s.print_frame = p.frame;
+    s.print_cross = p.cross;
+    s.print_ruler = p.ruler;
+    s.print_material = e
+        .set
+        .materials
+        .iter()
+        .position(|m| m.name == p.material)
+        .map_or(0, |i| i as i32 + 1);
+    let m = e.print_material();
+    s.print_material_info = format!("横 {:.3}%・縦 {:.3}%", m.x * 100.0, m.y * 100.0).into();
+}
+
+fn binarize_state(s: &mut State, b: &Binarize, used: Option<u8>) {
+    s.threshold = used.unwrap_or(b.threshold) as f32;
+    s.auto = b.auto;
+    s.invert = b.invert;
+    s.flatten = b.flatten;
+    s.spot = b.min_spot.to_string().into();
+    s.fill = b.min_hole.to_string().into();
+    s.strokes = b.strokes.len() as i32;
+}
+
+/// 外形の認識の画面の値。
+fn recog_state(e: &mut Editor, s: &mut State) {
+    let used = e.found().map(|f| f.threshold);
+    let (counts, advice) = e.recog_words();
+    let Some(r) = &e.recog else { return };
+    let item = r.item();
+    let name = e.doc.part(item.part).map_or("", |p| p.name.as_str());
+    s.recog = true;
+    s.recog_at = r.at as i32;
+    s.recog_count = r.items.len() as i32;
+    s.recog_title = if r.items.len() > 1 {
+        format!("{} / {}　{name}", r.at + 1, r.items.len())
+    } else {
+        name.to_string()
+    }
+    .into();
+    s.recog_counts = counts.into();
+    s.recog_advice = advice.into();
+    s.recog_holes = item.holes;
+    binarize_state(s, &item.bin, used);
+    s.can_undo = r.can_undo();
+    s.can_redo = r.can_redo();
+    s.hint =
+        "赤い線を確かめて決める。線がおかしいときは、しきい値を変えるか、塗る・消すで直す".into();
+}
+
 pub fn state(e: &mut Editor) -> State {
     let mut s = State {
         step: e.step,
+        out: e.out,
         tool: e.tool,
         dialog: e.dialog,
         can_undo: e.can_undo(),
@@ -211,7 +407,7 @@ pub fn state(e: &mut Editor) -> State {
         hint: hint(e).into(),
         lock: e.set.lock_ratio,
         dims: e.set.show_dims,
-        mask: e.mask_on,
+        mask: e.recog.as_ref().is_some_and(|r| r.mask),
         only_selected: e.only_selected,
         square_index: e.square as i32,
         square_adjust: e.square_adjust,
@@ -226,7 +422,7 @@ pub fn state(e: &mut Editor) -> State {
         });
     s.title = format!("{}{name} - 型紙DXF", if e.dirty() { "● " } else { "" }).into();
     let zoom = e.view().zoom;
-    s.zoom = if e.in_image() {
+    s.zoom = if e.in_image() || e.recog.is_some() {
         format!("{:.0}%", zoom * 100.0)
     } else {
         format!("1 mm = {} 画素", show(zoom))
@@ -267,15 +463,46 @@ pub fn state(e: &mut Editor) -> State {
         (Field::PdfRatio, &mut s.pdf_ratio),
         (Field::PdfDpi, &mut s.pdf_dpi),
         (Field::LensName, &mut s.lens_name),
+        (Field::PatternName, &mut s.pattern_name),
+        (Field::SizeName, &mut s.size_name),
+        (Field::EntryName, &mut s.entry_name),
+        (Field::EntryW, &mut s.entry_w),
+        (Field::EntryH, &mut s.entry_h),
     ] {
         *v = e.form(f).into();
+    }
+    s.measure_dir = e.measure_dir as i32;
+    s.settings_tab = e.set_tab as i32;
+    s.entry_picked = e.entry_pick.is_some();
+    s.sheet_choice = e
+        .set
+        .sheets
+        .iter()
+        .position(|p| (p.w, p.h) == e.doc.sheet)
+        .unwrap_or(e.set.sheets.len()) as i32;
+    let (dxf_default, pdf_default) = e.default_words();
+    s.dxf_default = dxf_default.into();
+    s.pdf_default = pdf_default.into();
+    s.pattern_path = e.pattern_dir.display().to_string().into();
+    s.pattern_custom = !e.set.pattern_dir.as_os_str().is_empty();
+    if e.pattern_gone {
+        s.pattern_note = e.not_found().into();
+    }
+    s.pattern_picked = e.pattern_index().is_some();
+    if e.patterns.dropped > 0 {
+        s.pattern_note = format!(
+            "一覧は {} 件までです。あと {} 件は出していません。",
+            katagami_core::pattern::MAX_FILES,
+            e.patterns.dropped
+        )
+        .into();
     }
 
     if e.step == Step::Correct {
         let used = if e.tool == Tool::Tilt {
             None
         } else {
-            e.mask().map(|m| m.1)
+            e.look_of_image().map(|l| l.1)
         };
         let id = e.image_id();
         if let Some(src) = id.and_then(|id| e.doc.source(id))
@@ -299,13 +526,9 @@ pub fn state(e: &mut Editor) -> State {
                 String::new()
             };
             s.image_info = format!("{size}{camera}").into();
-            s.threshold = used.unwrap_or(i.bin.threshold) as f32;
-            s.auto = i.bin.auto;
-            s.invert = i.bin.invert;
-            s.flatten = i.bin.flatten;
-            s.spot = i.bin.min_spot.to_string().into();
-            s.fill = i.bin.min_hole.to_string().into();
-            s.strokes = i.bin.strokes.len() as i32;
+            s.silhouette = i.silhouette.is_some();
+            let b = i.silhouette.as_ref().unwrap_or(&i.bin);
+            binarize_state(&mut s, b, used);
             s.tilt_on = i.tilt.is_some();
             s.tilt_count = e.corners.len() as i32;
             let at = i
@@ -319,6 +542,10 @@ pub fn state(e: &mut Editor) -> State {
                 .map_or(String::new(), |l| format!("「{}」で補正中", l.name))
                 .into();
         }
+    }
+
+    if e.recog.is_some() {
+        recog_state(e, &mut s);
     }
 
     s.part_count = e.parts.len() as i32;
@@ -367,6 +594,7 @@ pub fn state(e: &mut Editor) -> State {
         s.outer = show(p.finish.outer).into();
         s.hole = show(p.finish.hole).into();
         s.line_count = e.lines.len() as i32;
+        s.point_count = e.points.len() as i32;
         s.line_total = p.lines.len() as i32;
         if let [l] = e.lines[..]
             && let Some(line) = p.line(l)
@@ -419,10 +647,15 @@ pub fn state(e: &mut Editor) -> State {
         .into();
     }
 
-    let paper = e
-        .part()
-        .and_then(|p| p.split.as_ref())
-        .map_or(e.set.paper, |s| s.paper);
+    let paper = e.split_paper();
+    let choice = e.paper_choice();
+    s.paper_choice = e
+        .paper_choices()
+        .iter()
+        .position(|c| *c == choice)
+        .unwrap_or_default() as i32;
+    s.paper_auto = choice == "自動";
+    s.size_registered = e.set.sizes.iter().any(|x| x.name == choice);
     let marks = e
         .part()
         .and_then(|p| p.split.as_ref())
@@ -448,16 +681,13 @@ pub fn state(e: &mut Editor) -> State {
         .position(|x| x.name == e.set.material)
         .map_or(0, |i| i as i32 + 1);
     s.material_info = format!("横 {:.3}%・縦 {:.3}%", m.x * 100.0, m.y * 100.0).into();
-    if e.step == Step::Output && !e.dragging() {
+    if e.printing() {
+        print_state(e, &mut s);
+    } else if e.step == Step::Output && !e.dragging() {
         let job = e.job();
         s.blocked = job.blocked();
         let stop = job.issues.iter().filter(|i| i.level == Level::Stop).count();
-        s.issue_title = match (stop, job.issues.len() - stop) {
-            (0, 0) => "問題は見つかりませんでした".to_string(),
-            (0, n) => format!("確かめること {n} 件（出力はできます）"),
-            (n, _) => format!("直すこと {n} 件（直すまで出力できません）"),
-        }
-        .into();
+        s.issue_title = issue_title(stop, job.issues.len() - stop).into();
         if let Some(id) = id
             && let Some((_, Ok(r))) = e.pieces().iter().find(|p| p.0 == id)
         {
@@ -506,6 +736,62 @@ pub fn state(e: &mut Editor) -> State {
                 }
             }
             .into();
+        }
+        Dialog::PatternOverwrite => {
+            if let Some(Pending::Overwrite { name, .. }) = &e.pending {
+                s.dialog_text = format!("「{name}」を、今の形で上書きしますか。").into();
+            }
+        }
+        Dialog::Confirm => {
+            // 何をする前の確かめかで、言葉を変える
+            let (text, save, discard, stop) = if matches!(e.then, Some(Then::Quit)) {
+                (
+                    "保存していない作業があります。保存しないで閉じると、失われます。",
+                    "保存して閉じる",
+                    "保存しないで閉じる",
+                    "閉じるのをやめる",
+                )
+            } else {
+                (
+                    "保存していない作業があります。保存しないで開くと、今の作業は失われます。",
+                    "保存して開く",
+                    "保存しないで開く",
+                    "開くのをやめる",
+                )
+            };
+            s.dialog_text = text.into();
+            s.confirm_save = save.into();
+            s.confirm_discard = discard.into();
+            s.confirm_stop = stop.into();
+        }
+        Dialog::SettingsEntry => {
+            if let Some(Pending::Entry { size, .. }) = &e.pending {
+                s.dialog_text = format!(
+                    "「{}」を、{} × {} mm で上書きしますか。",
+                    size.name,
+                    show(size.w),
+                    show(size.h)
+                )
+                .into();
+            }
+        }
+        Dialog::SizeOverwrite => {
+            if let Some(Pending::Size(p)) = &e.pending {
+                s.dialog_text = format!(
+                    "大きさ「{}」を、{} × {} mm に上書きしますか。",
+                    p.name,
+                    show(p.w),
+                    show(p.h)
+                )
+                .into();
+            }
+        }
+        Dialog::PatternDelete => {
+            if let Some(Pending::Delete(file)) = &e.pending {
+                let name = file.file_stem().unwrap_or_default().to_string_lossy();
+                s.dialog_text =
+                    format!("「{name}」のファイルをごみ箱へ移します。元に戻すときは、ごみ箱から戻してください。").into();
+            }
         }
         Dialog::Restore => {
             s.dialog_text = format!(
