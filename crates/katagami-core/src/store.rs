@@ -264,7 +264,7 @@ fn unpack_inner(bytes: &[u8]) -> Result<Doc, String> {
                 s.name
             )
         })?;
-        pixels += i.raw.as_ref().map_or(0, |p| p.w() as u64 * p.h() as u64);
+        pixels += i.pixels();
         if pixels > MAX_TOTAL_PIXELS {
             return Err(TOO_MANY.into());
         }
@@ -318,8 +318,14 @@ impl AutoSave {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "lock") {
-                // まだ使っている窓の印は、消せない
-                if std::fs::remove_file(&p).is_ok() {
+                // まだ使っている窓の印は、消せない。ウイルス対策などが一瞬つかんでいるだけのこともあるので、少し待って試し直す
+                let gone = (0..6).any(|i| {
+                    if i > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                    std::fs::remove_file(&p).is_ok()
+                });
+                if gone {
                     let saved = p.with_extension(EXT);
                     if saved.exists() {
                         left.push(saved);
@@ -484,10 +490,12 @@ mod tests {
         .unwrap();
         assert_eq!(n(&r) + 1, n(&d));
         // 計算できない値と、番号の重なりは断る
-        let bad: [&dyn Fn(&mut Value); 4] = [
+        let bad: [&dyn Fn(&mut Value); 6] = [
             &|v| v["sheet"][0] = 0.0.into(),
             &|v| v["global_mm"] = 1e300.into(),
             &|v| v["sources"][0]["mm"] = (-1.0).into(),
+            &|v| v["sources"][0]["image"]["tilt"]["w_mm"] = 0.0.into(),
+            &|v| v["sources"][0]["image"]["tilt"]["corners"][0]["x"] = 1e200.into(),
             &|v| {
                 let s = v["sources"][0].clone();
                 v["sources"].as_array_mut().unwrap().push(s);

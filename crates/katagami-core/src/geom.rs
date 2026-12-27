@@ -355,6 +355,16 @@ pub struct Path {
     pub closed: bool,
 }
 
+/// 円弧を、ずれが `tol` 以下の折れ線にするときの本数。
+fn arc_steps(a: &Arc, tol: f64) -> usize {
+    let step = 2.0 * (1.0 - (tol / a.r).min(0.5)).acos();
+    (a.sweep.abs() / step).ceil().clamp(1.0, 20_000.0) as usize
+}
+/// 変換で長さがいちばん伸びる倍率。
+fn stretch(m: &Affine) -> f64 {
+    pt(m.a, m.b).len().max(pt(m.c, m.d).len()).max(1e-12)
+}
+
 impl Path {
     pub fn poly(points: impl IntoIterator<Item = Pt>, closed: bool) -> Path {
         Path {
@@ -505,8 +515,7 @@ impl Path {
         for s in self.segs() {
             out.push(s.a);
             if let Some(a) = s.arc() {
-                let step = 2.0 * (1.0 - (tol / a.r).min(0.5)).acos();
-                let n = (a.sweep.abs() / step).ceil().clamp(1.0, 20_000.0) as usize;
+                let n = arc_steps(&a, tol);
                 out.extend((1..n).map(|i| a.at(i as f64 / n as f64)));
             }
         }
@@ -514,6 +523,15 @@ impl Path {
             out.extend(self.v.last().map(|v| v.p));
         }
         out
+    }
+    /// `transform` の途中でできる点の数。実際に変換する前に、多すぎないかを確かめるために使う。
+    pub fn transform_cost(&self, m: &Affine, tol: f64) -> usize {
+        if m.keeps_circles() {
+            return self.v.len();
+        }
+        let tol = tol * 0.2 / stretch(m);
+        let steps = |s: Seg| s.arc().map_or(1, |a| arc_steps(&a, tol));
+        self.segs().map(steps).sum()
     }
     /// 円が円でなくなる変換では、先に細かい折れ線にする。`tol` は変換後の長さ。
     pub fn transform(&self, m: &Affine, tol: f64) -> Path {
@@ -531,9 +549,8 @@ impl Path {
                 closed: self.closed,
             };
         }
-        let k = pt(m.a, m.b).len().max(pt(m.c, m.d).len()).max(1e-12);
         let pts: Vec<Pt> = self
-            .flatten(tol * 0.2 / k)
+            .flatten(tol * 0.2 / stretch(m))
             .iter()
             .map(|p| m.apply(*p))
             .collect();

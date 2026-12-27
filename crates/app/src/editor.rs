@@ -636,8 +636,9 @@ impl Editor {
 
     fn add_picture(&mut self, name: &str, image: Image, mm: Option<f64>) {
         let added = self.edit(|d| {
-            d.room_for(&image)?;
-            Ok(d.add_image(name, image, mm))
+            let new = d.add_image(name, image, mm);
+            d.fits()?;
+            Ok(new)
         });
         if let Some((source, part)) = added {
             self.select(part, false);
@@ -1677,6 +1678,7 @@ impl Editor {
                 Some(mm) => (s.mm, s.by) = (mm, ScaleBy::Known),
                 None => (s.mm, s.by) = (global, ScaleBy::Global),
             }
+            d.fits()?;
             d.reset_source(id);
             Ok(())
         });

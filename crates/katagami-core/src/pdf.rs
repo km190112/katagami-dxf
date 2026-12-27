@@ -172,7 +172,9 @@ fn hidden_image(pdf: &Pdf) -> u64 {
             Some(Object::Number(n)) => Some(n.as_f64().max(0.0) as u64),
             _ => None,
         };
-        Some(get(b"Width")?.saturating_mul(get(b"Height")?))
+        // 略した書き方 (W・H) もあり、両方あるときにどちらが使われるかは決めつけない
+        let most = |a: &[u8], b: &[u8]| get(a).max(get(b));
+        Some(most(b"Width", b"W")?.saturating_mul(most(b"Height", b"H")?))
     };
     let all = pdf.objects().into_iter().filter_map(size);
     all.max().unwrap_or(0)
@@ -629,6 +631,10 @@ mod tests {
             let e = render(text.as_bytes(), 0, 100.0).err().unwrap();
             assert!(e.contains("大きすぎて"), "{h}: {e}");
         }
+        // 小さい値と略した書き方の大きい値を並べて、ごまかしても見逃さない
+        let f = pdf(200.0, 200.0, "", "");
+        let text = String::from_utf8_lossy(&f).replace("/Width 40", "/Width 40 /W 40000000");
+        assert!(render(text.as_bytes(), 0, 100.0).is_err());
     }
 
     #[test]

@@ -55,6 +55,17 @@ pub struct Image {
 }
 
 impl Image {
+    /// メモリに持っている画素の数。補正していない段は、元の画像と同じ物を指すので数えない。
+    pub fn pixels(&self) -> u64 {
+        let mut seen: Vec<&Arc<Picture>> = Vec::new();
+        for p in [&self.raw, &self.flat, &self.pic].into_iter().flatten() {
+            if !seen.iter().any(|s| Arc::ptr_eq(s, p)) {
+                seen.push(p);
+            }
+        }
+        seen.iter().map(|p| p.w() as u64 * p.h() as u64).sum()
+    }
+
     pub fn new(file: Vec<u8>, pic: Picture, shot: Shot, bin: Binarize) -> Image {
         let pic = Arc::new(pic);
         Image {
@@ -469,16 +480,15 @@ impl Doc {
         (id, self.place_whole(id))
     }
 
-    /// 画像をもう 1 枚入れられるか。作業ファイルから読み戻すときの上限と同じなので、
-    /// 入れられた物は必ず開き直せる。
-    pub fn room_for(&self, new: &Image) -> Result<(), String> {
-        let size = |i: &Image| {
-            let px = i.raw.as_ref().map_or(0, |p| p.w() as u64 * p.h() as u64);
-            (px, i.file.len() as u64)
-        };
-        let all = self.sources.iter().filter_map(|s| s.image.as_ref());
-        let sum = all.map(size).fold(size(new), |a, b| (a.0 + b.0, a.1 + b.1));
-        if sum.0 > MAX_TOTAL_PIXELS || sum.1 > MAX_TOTAL_BYTES {
+    /// 画像の合計が、扱える大きさに収まっているか。画像を足した後、補正した後、作業を開くときに
+    /// 同じ数え方で確かめるので、作れた作業は必ず開き直せる。
+    pub fn fits(&self) -> Result<(), String> {
+        let (mut px, mut bytes) = (0, 0);
+        for i in self.sources.iter().filter_map(|s| s.image.as_ref()) {
+            px += i.pixels();
+            bytes += i.file.len() as u64;
+        }
+        if px > MAX_TOTAL_PIXELS || bytes > MAX_TOTAL_BYTES {
             return Err(TOO_MANY.into());
         }
         Ok(())
@@ -496,7 +506,18 @@ impl Doc {
                 _ => true,
             };
             let mut strokes = s.image.iter().flat_map(|i| &i.bin.strokes);
-            by && plus(s.mm) && strokes.all(|k| ok(k.radius) && k.points.iter().all(|p| at(*p)))
+            let image = s.image.iter().all(|i| {
+                let tilt =
+                    |t: &Tilt| t.corners.iter().all(|c| at(*c)) && plus(t.w_mm) && plus(t.h_mm);
+                let lens = |l: &Lens| {
+                    let v = [l.fx, l.fy, l.cx, l.cy];
+                    plus(l.fx) && plus(l.fy) && v.iter().chain(&l.k).all(|v| ok(*v))
+                };
+                i.tilt.as_ref().is_none_or(tilt) && i.lens.as_ref().is_none_or(lens)
+            });
+            by && image
+                && plus(s.mm)
+                && strokes.all(|k| ok(k.radius) && k.points.iter().all(|p| at(*p)))
         };
         let split = |s: &Split| {
             let joints = |l: &[Joint]| {
@@ -908,9 +929,6 @@ impl Doc {
                 Some(s) => match added.iter().find(|a| a.0 == s.id) {
                     Some(a) => a.1,
                     None => {
-                        if let Some(i) = &s.image {
-                            self.room_for(i)?;
-                        }
                         let id = self.new_id();
                         // 寸法が決まっていた物は、ほかの作業へ写しても寸法を保つ
                         let (mm, by) = match (&s.by, decided) {
@@ -925,6 +943,7 @@ impl Doc {
                             ..s.clone()
                         });
                         added.push((s.id, id));
+                        self.fits()?;
                         id
                     }
                 },
@@ -1257,6 +1276,33 @@ pub mod tests {
         let c = other.paste(&clip).unwrap()[0];
         assert!((width(&other, c) - w).abs() < 1e-9);
         assert_eq!(other.sources.len(), 2);
+    }
+
+    #[test]
+    fn 画像の合計は_補正した後の画像も数えて_上限を確かめる() {
+        let mut i = photo(100.0);
+        let one = 600 * 500;
+        assert_eq!(i.pixels(), one);
+        i.tilt = Some(Tilt {
+            corners: [
+                pt(0.0, 0.0),
+                pt(600.0, 0.0),
+                pt(600.0, 500.0),
+                pt(0.0, 500.0),
+            ],
+            w_mm: 120.0,
+            h_mm: 100.0,
+        });
+        i.correct().unwrap();
+        assert!(i.pixels() > one, "補正した後の画像を数えていない");
+        // 同じ画像を何枚も入れた作業で、上限の前後を確かめる
+        let mut d = Doc::new((1800.0, 1200.0));
+        d.add_image("1", photo(100.0), None);
+        let s = d.sources[0].clone();
+        d.sources = vec![s; (MAX_TOTAL_PIXELS / one) as usize];
+        assert!(d.fits().is_ok());
+        d.sources.push(d.sources[0].clone());
+        assert!(d.fits().is_err());
     }
 
     #[test]

@@ -593,8 +593,12 @@ impl Reader<'_> {
             *m
         };
         let add = |s: &mut Self, p: Path, m: &Affine| {
-            s.points += p.v.len();
-            if p.v.len() > 1 && p.v.iter().all(|v| v.p.x.is_finite() && v.p.y.is_finite()) {
+            if p.v.len() < 2 || !p.v.iter().all(|v| v.p.x.is_finite() && v.p.y.is_finite()) {
+                return;
+            }
+            // 縦横の倍率が違うと、円弧 1 本が何千もの点になる。作る前に数える
+            s.points = s.points.saturating_add(p.transform_cost(m, s.tol * 2.0));
+            if !s.full() {
                 s.out.push(p.transform(m, s.tol * 2.0));
             }
         };
@@ -724,10 +728,14 @@ impl Reader<'_> {
         let g = |t: f64| m.apply(f(t));
         let mut p = vec![g(spans[0])];
         for w in spans.windows(2) {
+            let before = p.len();
             sample(&g, w[0], w[1], self.tol * 0.2, &mut p);
+            // 区間が多いと 1 本でも膨らむので、毎回確かめる
+            self.points += 1 + p.len() - before;
+            if self.full() {
+                return;
+            }
         }
-        // 細かく分けた点は残らないので、時間の分だけ軽く数える
-        self.points += p.len() / 16;
         if p.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
             let path = fit(&p, closed, self.tol * 0.8);
             if path.v.len() > 1 {
@@ -778,7 +786,9 @@ impl Spline {
         };
         let (x, y, w, knots) = (all(10), all(20), all(41), all(40));
         let degree = e.f(71) as usize;
+        // CAD が使うのは 3 次か 5 次。極端に高い次数は、点 1 つの計算に時間がかかる
         if degree == 0
+            || degree > 25
             || x.len() != y.len()
             || x.len() <= degree
             || knots.len() != x.len() + degree + 1
@@ -1087,6 +1097,38 @@ mod tests {
         // 自分自身を呼ぶブロック
         let body = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nA\n0\nINSERT\n2\nA\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nA\n0\nENDSEC\n";
         read(&entities(body, "4"), None).unwrap();
+    }
+
+    #[test]
+    fn 細工した曲線は_点が膨らむ前に断る() {
+        let t = std::time::Instant::now();
+        let many = |r: Result<Imported, DxfError>| matches!(r, Err(DxfError::Broken(e)) if e.contains("多すぎて"));
+        // 大きな円弧だけの線を、縦横の違う倍率で並べる
+        let mut line = String::from("0\nLWPOLYLINE\n70\n0\n");
+        for i in 0..2000 {
+            line += &format!("10\n{}\n20\n0\n42\n1\n", (i % 2) as f64 * 1e8);
+        }
+        let body = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nA\n{line}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nA\n42\n2\n0\nENDSEC\n"
+        );
+        assert!(many(read(&entities(&body, "4"), None)));
+        // 区間がとても多く、1 つずつが大きく曲がる自由曲線
+        let n = 6000;
+        let mut e = String::from("0\nSPLINE\n71\n2\n");
+        for i in 0..n + 3 {
+            e += &format!("40\n{i}\n");
+        }
+        for i in 0..n {
+            e += &format!(
+                "10\n{}\n20\n{}\n",
+                (i % 2) as f64 * 1e8,
+                (i / 2 % 2) as f64 * 1e8
+            );
+        }
+        let body = format!("0\nSECTION\n2\nENTITIES\n{e}0\nENDSEC\n");
+        assert!(many(read(&entities(&body, "4"), None)));
+        // 断れても、待たせすぎれば固まったのと同じ
+        assert!(t.elapsed().as_secs() < 15, "{:?}", t.elapsed());
     }
 
     #[test]
