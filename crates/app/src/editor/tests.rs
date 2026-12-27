@@ -842,3 +842,84 @@ fn レンズの設定を選ぶと写真が直り_条件が違えば知らせる(
     assert!(e.image().unwrap().lens.is_none());
     assert_eq!((e.doc.parts.len(), e.parts.len()), (1, 1));
 }
+
+#[test]
+fn 切り抜いた部品をコピーして貼ると_画像と線と寸法ごと増える() {
+    let (mut e, whole) = ready();
+    e.go(Step::Arrange);
+    e.pick(Tool::CropRect);
+    let (a, b) = (at(&e, whole, 40.0, 50.0), at(&e, whole, 540.0, 550.0));
+    drag(&mut e, a, b);
+    e.go(Step::Shape);
+    e.run(Cmd::Trace, 0);
+    let p = e.parts[0];
+    let before = size(&mut e, p);
+    // 画像は、100 mm の四角 (400 画素) の形になる
+    let (w, h, px) = e.copy().unwrap().unwrap();
+    assert!(w.abs_diff(400) < 3 && h.abs_diff(400) < 3, "{w} {h}");
+    assert_eq!(px[((h / 2 * w + w / 2) * 4 + 3) as usize], 255);
+    let n = e.doc.parts.len();
+    e.paste_parts().unwrap();
+    e.paste_parts().unwrap();
+    assert_eq!((e.doc.parts.len(), e.doc.sources.len()), (n + 2, 1));
+    let new = e.parts[0];
+    assert_ne!(new, p);
+    near(size(&mut e, new), before, 1e-6);
+    // 貼った部品の線を消しても、元の部品の線は残る
+    e.pick(Tool::Lines);
+    e.lines = vec![e.doc.part(new).unwrap().lines[0].id];
+    e.run(Cmd::Delete, 0);
+    assert_eq!(e.doc.part(new).unwrap().lines.len(), 0);
+    assert_eq!(e.doc.part(p).unwrap().lines.len(), 1);
+    // 保存して開き直せる
+    let dir = folder("写し");
+    e.save_to(&dir.join("写し.katagami")).unwrap();
+    let bytes = std::fs::read(dir.join("写し.katagami")).unwrap();
+    assert_eq!(store::unpack(&bytes).unwrap().parts.len(), n + 2);
+    // 何も選んでいなければ、理由を返す
+    e.parts.clear();
+    assert!(e.copy().is_err());
+}
+
+#[test]
+fn 画像と外形と広げた線の大きさを_別々に出す() {
+    let mut e = editor();
+    let p = open(&mut e, "型紙.png", card());
+    e.go(Step::Shape);
+    // 縮尺が決まるまでは、仮の大きさを寸法として見せない
+    assert_eq!(crate::state::state(&mut e).size_picture, "未決定");
+    assert_eq!(e.parts, [p]);
+    let (mut e, p) = ready();
+    let numbers = |s: &str| -> Vec<f64> {
+        let s = s.trim_end_matches(" mm");
+        s.split(" × ").map(|v| v.parse().unwrap()).collect()
+    };
+    let s = crate::state::state(&mut e);
+    // 画像は 900 × 600 画素 = 225 × 150 mm。外形は四角の左端から円の右端まで
+    let v = numbers(&s.size_picture);
+    near((v[0], v[1]), (225.0, 150.0), 0.2);
+    let v = numbers(&s.size_outline);
+    near((v[0], v[1]), (180.0, 100.0), 0.2);
+    assert_eq!(s.size_cut, "");
+    e.set(Field::Outer, 0, "5");
+    let s = crate::state::state(&mut e);
+    let v = numbers(&s.size_cut);
+    near((v[0], v[1]), (190.0, 110.0), 0.2);
+    let v = numbers(&s.size_outline);
+    near((v[0], v[1]), (180.0, 100.0), 0.2);
+    // 横倒しにすると、幅と高さが入れ替わる
+    e.run(Cmd::TurnRight, 0);
+    let v = numbers(&crate::state::state(&mut e).size_picture);
+    near((v[0], v[1]), (150.0, 225.0), 0.2);
+    // 2 点の間は、横と縦の内訳も出す
+    e.run(Cmd::TurnLeft, 0);
+    e.pick(Tool::Measure);
+    e.measure = vec![at(&e, p, 80.0, 90.0), at(&e, p, 480.0, 390.0)];
+    let s = crate::state::state(&mut e);
+    let near_text = |t: &str| s.measure_now.contains(t);
+    assert!(
+        near_text("2 点の間 125") && near_text("横 100") && near_text("縦 75"),
+        "{}",
+        s.measure_now
+    );
+}

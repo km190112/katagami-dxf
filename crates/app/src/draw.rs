@@ -24,6 +24,8 @@ const RANGE: Rgba = [30, 150, 80, 255];
 const JOINT: Rgba = [0, 110, 230, 255];
 const MARK: Rgba = [120, 60, 200, 255];
 const INK: Rgba = [30, 35, 45, 255];
+/// 画像の寸法線
+const DIM: Rgba = [90, 100, 112, 255];
 
 const fn dash(color: Rgba, width: f32, dash: f32) -> Pen {
     Pen { color, width, dash }
@@ -147,6 +149,12 @@ fn sheet(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
         }
     }
 
+    if e.set.show_dims
+        && e.part()
+            .is_some_and(|p| e.step != Step::Output || p.split.is_none())
+    {
+        dims(e, c, &view, ui);
+    }
     for id in e.parts.clone() {
         if let Some(b) = e.doc.part(id).and_then(|p| e.doc.bounds(p)) {
             c.rect(screen(b).grow(3.0 * ui), dash(FRAME, line(1.5), line(4.0)));
@@ -270,6 +278,59 @@ fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool,
         }
         let at = view.apply(pt(b.min.x, b.max.y)) + pt(0.0, 5.0) * ui;
         text(c, &name, at, if p.origin { OFF } else { INK }, ui);
+    }
+}
+
+/// 選んだ部品の、画像 (下と左) と外形 (上と右) の寸法線。
+fn dims(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
+    let Some(p) = e.part().filter(|p| e.parts.len() == 1 && e.doc.decided(p)) else {
+        return;
+    };
+    let to = e.doc.to_sheet(p);
+    let mut one = |b: Rect, color: Rgba, low: bool, gap: (f64, f64)| {
+        let q = b.corners().map(|q| to.apply(q));
+        let edges: Vec<(Pt, Pt)> = (0..4).map(|i| (q[i], q[(i + 1) % 4])).collect();
+        let middle = view.apply(q[0].lerp(q[2], 0.5));
+        let mid = |s: &(Pt, Pt)| view.apply(s.0.lerp(s.1, 0.5));
+        // 向かい合う 2 辺のうち、画面で外側に来るほうに引く。回した部品でも、辺に沿って測る
+        for [a, b] in [[edges[0], edges[2]], [edges[1], edges[3]]] {
+            let flat = (a.1 - a.0).unit().x.abs() > 0.7;
+            let key = |s: &(Pt, Pt)| if flat { mid(s).y } else { -mid(s).x };
+            let s = if (key(&a) > key(&b)) == low { a } else { b };
+            let out = (mid(&s) - middle).unit();
+            let off = out * (if flat { gap.0 } else { gap.1 } * ui);
+            let (from, to) = (view.apply(s.0), view.apply(s.1));
+            // 小さすぎると、文字だけが重なって読めない
+            if from.dist(to) < 24.0 * ui {
+                continue;
+            }
+            // 画面の外の部品の寸法が、端に寄って残らないようにする
+            let all = Rect::new(pt(0.0, 0.0), pt(c.w as f64, c.h as f64));
+            if !Rect::new(from + off, to + off).touches(&all) {
+                continue;
+            }
+            let thin = pen(color, (1.2 * ui) as f32);
+            let (m, n) = (from + off, to + off);
+            c.lines(&[m, n], false, thin);
+            for (q, r) in [(from, m), (to, n)] {
+                c.lines(&[q + out * (3.0 * ui), r + out * (4.0 * ui)], false, thin);
+            }
+            let label = format!("{} mm", show(s.0.dist(s.1)));
+            let half = label.chars().count() as f64 * 3.6 * ui + 4.0 * ui;
+            // 上の辺の真ん中には、回すつまみがある
+            let t = if flat && !low { 0.25 } else { 0.5 };
+            let at = m.lerp(n, t) - pt(half, 9.0 * ui);
+            // 端で切れると違う数に読めるので、必ず全部が見える所に書く
+            let most = c.w as f64 - half * 2.0 - 4.0 * ui;
+            let at = pt(at.x.min(most).max(2.0 * ui), at.y);
+            text(c, &label, at, color, ui);
+        }
+    };
+    if let Some(b) = e.doc.picture_box(p) {
+        one(b, DIM, true, (36.0, 26.0));
+    }
+    if let Some(b) = e.doc.outline_box(p) {
+        one(b, CUT, false, (44.0, 26.0));
     }
 }
 
@@ -405,7 +466,7 @@ fn drafts(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
             c,
             &format!(
                 "{} {} mm",
-                if sure { "今" } else { "仮に" },
+                if sure { "2 点" } else { "仮に" },
                 show(a.dist(b))
             ),
             at,

@@ -99,6 +99,11 @@ component PlacePanel inherits VerticalLayout {
         }
         HorizontalLayout {
             spacing: 6px;
+            Do { text: "コピー（Ctrl+C）"; cmd: Cmd.copy; }
+            Do { text: "貼り付け（Ctrl+V）"; cmd: Cmd.paste; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
             Do { text: "複製"; cmd: Cmd.duplicate; }
             Do { text: "反転して複製"; cmd: Cmd.flip-copy; }
         }
@@ -121,6 +126,32 @@ component PlacePanel inherits VerticalLayout {
     }
 }
 
+component Size inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> mark;
+    spacing: 6px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 10px; height: 3px; background: root.mark; }
+    }
+    Text { text: root.label; vertical-alignment: center; }
+    Text { text: root.value; horizontal-alignment: right; vertical-alignment: center; horizontal-stretch: 1; }
+}
+
+component SizePanel inherits VerticalLayout {
+    Section {
+        title: "寸法を測る（幅 × 高さ）";
+        Pick { text: "2 点を測る"; tool: Tool.measure; }
+        if App.s.measure-ready: Text { text: App.s.measure-now; wrap: word-wrap; font-weight: 700; }
+        if App.s.part-count == 0: Note { text: "部品を選ぶと、画像と外形の大きさが出ます。"; }
+        if App.s.size-picture != "": Size { label: App.s.is-crop ? "切り抜いた画像" : "画像"; value: App.s.size-picture; mark: #5a6470; }
+        if App.s.size-outline != "": Size { label: "外形"; value: App.s.size-outline; mark: #d62828; }
+        if App.s.size-cut != "": Size { label: "広げた後の線"; value: App.s.size-cut; mark: transparent; }
+        Check { text: "選んだ部品に寸法線を出す"; on: App.s.dims; cmd: Cmd.dims; }
+    }
+}
+
 export component ArrangePanel inherits VerticalLayout {
     spacing: 10px;
     Section {
@@ -136,6 +167,7 @@ export component ArrangePanel inherits VerticalLayout {
     }
     if App.s.part-count == 0: Note { text: "部品を選ぶと、位置や向きを変えられます。"; }
     if App.s.part-count > 0: PlacePanel { }
+    SizePanel { }
     Section {
         title: "作業シート";
         Do { text: "重ならないように並べ直す"; cmd: Cmd.arrange; }
@@ -155,12 +187,12 @@ export component ShapePanel inherits VerticalLayout {
         }
         Check { text: "内側の穴もカット線にする"; on: App.s.holes; cmd: Cmd.holes; enabled: App.s.part-count > 0; }
     }
+    SizePanel { }
     Section {
         title: "寸法を決める";
-        Pick { text: "2 点を測る"; tool: Tool.measure; }
+        if !App.s.measure-ready: Note { text: "「2 点を測る」で長さの分かる 2 点を選ぶか、幅か高さを入れます。"; }
         if App.s.measure-ready: VerticalLayout {
             spacing: 7px;
-            Note { text: App.s.measure-now; }
             Num { label: "この 2 点の実寸"; value: App.s.measure; field: Field.measure; }
             Do { text: "全体をこの実寸に合わせる"; primary: true; cmd: Cmd.measure-all; }
             Do { text: "この画像だけ合わせる"; cmd: Cmd.measure-source; enabled: App.s.has-picture; }

@@ -3,6 +3,7 @@
 use crate::editor::{Editor, SQUARES};
 use crate::{Dialog, Field, Item, JointRow, State, Step, Tool};
 use katagami_core::doc::{LineKind, ScaleBy};
+use katagami_core::geom::Rect;
 use katagami_core::input::show;
 use katagami_core::output::Level;
 
@@ -168,7 +169,10 @@ fn hint(e: &Editor) -> String {
         Tool::Measure if e.measure.len() < 2 => {
             "長さの分かる 2 点をクリックする。Shift で水平・垂直"
         }
-        Tool::Measure => "実寸を入れて、どれに合わせるかを選ぶ。点は動かせる",
+        Tool::Measure if e.step == Step::Shape => {
+            "距離を確かめる。寸法を変えるなら実寸を入れる。点は動かせる"
+        }
+        Tool::Measure => "2 点の距離を確かめる。点は動かせる",
         Tool::Tilt if e.corners.len() < 4 => "大きさの分かる四角の、四隅をクリックする",
         Tool::Tilt => "四隅を合わせ、幅と高さを入れて「傾きを直す」を押す",
         Tool::Paint => "形が欠けた所を塗る",
@@ -206,6 +210,7 @@ pub fn state(e: &mut Editor) -> State {
         alert: e.alert,
         hint: hint(e).into(),
         lock: e.set.lock_ratio,
+        dims: e.set.show_dims,
         mask: e.mask_on,
         only_selected: e.only_selected,
         square_index: e.square as i32,
@@ -322,8 +327,24 @@ pub fn state(e: &mut Editor) -> State {
         s.pos_x = show(at.0).into();
         s.pos_y = show(at.1).into();
     }
+    let cut = e
+        .parts
+        .first()
+        .copied()
+        .filter(|_| e.parts.len() == 1)
+        .and_then(|id| e.cut_size(id));
     if let Some(p) = e.part() {
         let d = &e.doc;
+        // 縮尺が決まる前の仮の大きさは、寸法として見せない
+        let show_size = |v: Option<(f64, f64)>| match v {
+            None => String::new(),
+            Some(_) if !d.decided(p) => "未決定".into(),
+            Some((w, h)) => format!("{} × {} mm", show(w), show(h)),
+        };
+        let of = |b: Option<Rect>| show_size(b.map(|b| d.size_of_box(p, b)));
+        s.size_picture = of(d.picture_box(p)).into();
+        s.size_outline = of(d.outline_box(p)).into();
+        s.size_cut = show_size(cut).into();
         s.name = p.name.as_str().into();
         s.has_picture = d.picture(p).is_some();
         s.is_crop = !p.crop.is_empty();
@@ -387,9 +408,13 @@ pub fn state(e: &mut Editor) -> State {
     if let [a, b] = e.measure[..] {
         s.measure_ready = true;
         s.measure_now = if e.part().is_none_or(|p| e.doc.decided(p)) {
-            format!("今の長さ {} mm", show(a.dist(b)))
-        } else {
+            let v = b - a;
+            let (x, y) = (show(v.x.abs()), show(v.y.abs()));
+            format!("2 点の間 {} mm（横 {x}、縦 {y}）", show(a.dist(b)))
+        } else if e.step == Step::Shape {
             "縮尺がまだ決まっていません。実寸を入れてください。".into()
+        } else {
+            "縮尺がまだ決まっていません。「外形・寸法」で実寸を入れると、距離が出ます。".into()
         }
         .into();
     }

@@ -2,7 +2,7 @@
 
 use crate::{Cmd, Dialog, Field, Step, Tool};
 use katagami_core::cut::{self, Joint, Split};
-use katagami_core::doc::{CutLine, Doc, Finish, Id, Image, Label, LineKind, Part, ScaleBy};
+use katagami_core::doc::{Clip, CutLine, Doc, Finish, Id, Image, Label, LineKind, Part, ScaleBy};
 use katagami_core::geom::{Affine, Path, Pt, Rect, pt};
 use katagami_core::output::{self, Job, Options};
 use katagami_core::photo::{Lens, Tilt, order_corners};
@@ -143,6 +143,8 @@ pub struct Editor {
     pub auto_fit: bool,
     drag: Drag,
     last: Pt,
+    /// 写し取った部品
+    clip: Option<Clip>,
     /// 押した場所 (画面)
     pressed: Pt,
     last_down: Option<(Instant, Pt)>,
@@ -216,6 +218,7 @@ impl Editor {
             size: (0, 0),
             auto_fit: true,
             drag: Drag::None,
+            clip: None,
             last: pt(0.0, 0.0),
             pressed: pt(0.0, 0.0),
             last_down: None,
@@ -632,14 +635,8 @@ impl Editor {
     }
 
     fn add_picture(&mut self, name: &str, image: Image, mm: Option<f64>) {
-        let new = image
-            .raw
-            .as_ref()
-            .map_or(0, |p| p.w() as u64 * p.h() as u64);
         let added = self.edit(|d| {
-            if d.pixels() + new > photo::MAX_TOTAL_PIXELS {
-                return Err(photo::TOO_MANY.into());
-            }
+            d.room_for(&image)?;
             Ok(d.add_image(name, image, mm))
         });
         if let Some((source, part)) = added {
@@ -652,6 +649,45 @@ impl Editor {
         if self.auto_fit {
             self.fit();
         }
+    }
+
+    /// 選んだ部品を写し取る。戻り値は、ほかのソフトへ貼るための画像 (形の外は透明)。
+    pub fn copy(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        let clip = self.doc.copy(&self.parts);
+        if clip.is_empty() {
+            return Err("先に、写したい部品を選んでください。".into());
+        }
+        let n = clip.len();
+        self.clip = Some(clip);
+        let image = self.parts.iter().find_map(|id| self.doc.cutout(*id));
+        self.say(match (&image, n) {
+            (None, _) => format!("部品を {n} 個コピーしました。Ctrl+V で貼り付けます。"),
+            (_, 1) => "部品をコピーしました。Ctrl+V で貼り付けます。ほかのソフトへは、切り抜いた画像として貼れます。".into(),
+            _ => format!("部品を {n} 個コピーしました。Ctrl+V で貼り付けます。ほかのソフトへは、最初の 1 個だけを画像として貼れます。"),
+        });
+        Ok(image)
+    }
+    pub fn has_clip(&self) -> bool {
+        self.clip.is_some()
+    }
+    /// 写し取った部品を、画像・カット線・寸法ごと置く。
+    pub fn paste_parts(&mut self) -> Result<(), String> {
+        let clip = self.clip.clone().ok_or("先に部品をコピーしてください。")?;
+        if matches!(self.step, Step::Import | Step::Correct) {
+            self.go(Step::Arrange);
+        }
+        if let Some(new) = self.edit(|d| d.paste(&clip)) {
+            self.say(format!("部品を {} 個貼り付けました。", new.len()));
+            self.source = new
+                .first()
+                .and_then(|id| self.doc.part(*id))
+                .map(|p| p.source)
+                .filter(|s| self.doc.source(*s).is_some_and(|s| s.image.is_some()));
+            self.parts = new;
+            self.lines.clear();
+            self.after_import();
+        }
+        Ok(())
     }
 
     pub fn paste(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
@@ -830,6 +866,18 @@ impl Editor {
         let v = Arc::new(self.doc.finished(p));
         self.cuts.insert(id, (key, v.clone()));
         v
+    }
+    /// 広げた後の外形の幅と高さ (mm)。広げていなければ None。
+    pub fn cut_size(&mut self, id: Id) -> Option<(f64, f64)> {
+        let p = self.doc.part(id)?;
+        if p.finish.outer == 0.0 {
+            return None;
+        }
+        let side = p.on_side();
+        let cuts = self.cuts(id);
+        let outer = cuts.iter().filter(|c| c.kind == LineKind::Outer);
+        let b = outer.filter_map(|c| c.path.bounds()).reduce(Rect::union)?;
+        Some(if side { (b.h(), b.w()) } else { (b.w(), b.h()) })
     }
     /// カット線の範囲 (シートの上)。
     pub fn cut_bounds(&mut self, id: Id) -> Option<Rect> {
@@ -1905,6 +1953,7 @@ impl Editor {
             }
             Cmd::Round => self.each_part(|p| p.finish.round = !p.finish.round),
             Cmd::Lock => self.settings(|s| s.lock_ratio = !s.lock_ratio),
+            Cmd::Dims => self.settings(|s| s.show_dims = !s.show_dims),
             Cmd::FollowGlobal => {
                 self.each(|d, id| {
                     d.follow_global(id);
@@ -2102,6 +2151,7 @@ impl Editor {
             | Cmd::ChecksSave
             | Cmd::AnswerSave
             | Cmd::AnswerDiscard
+            | Cmd::Copy
             | Cmd::RestoreOpen
             | Cmd::RestoreDrop => {}
         }

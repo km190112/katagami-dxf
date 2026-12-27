@@ -133,6 +133,12 @@ try {
       Invoke-Click 800 52
       [W]::keybd_event(0x11, 0, 0, 0); Send-Key 0x56; [W]::keybd_event(0x11, 0, 2, 0); Start-Sleep -Milliseconds 700
       Save-Window $h '5_貼り付けの後.png'
+      # 貼った物は選ばれているので、そのまま部品としてコピーし、2 回貼る
+      Invoke-Click 513 97
+      [W]::keybd_event(0x11, 0, 0, 0); Send-Key 0x43; Start-Sleep -Milliseconds 500; Send-Key 0x56; Start-Sleep -Milliseconds 300; Send-Key 0x56; [W]::keybd_event(0x11, 0, 2, 0); Start-Sleep -Milliseconds 500
+      Save-Window $h '5b_部品のコピーの後.png'
+      $got = [Windows.Forms.Clipboard]::GetImage()
+      Write-Output "ほかのソフトへ渡る画像: $(if ($got) { "$($got.Width) x $($got.Height)" } else { 'なし' })"
     } finally {
       if ($null -ne $keep) { [Windows.Forms.Clipboard]::SetText($keep); if ([Windows.Forms.Clipboard]::GetText() -cne $keep) { Write-Output '注意: クリップボードの文字が元と違います' } } else { [Windows.Forms.Clipboard]::Clear() }
     }

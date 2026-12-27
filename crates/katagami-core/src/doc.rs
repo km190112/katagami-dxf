@@ -1,11 +1,12 @@
 //! 作業の中身。作業シートの座標は mm、左上が原点で下が y の正の向き。
 //! 画像・部品・線は「元の単位」(画像なら画素) で持ち、縮尺を掛けて mm にする。元の線は書き換えない。
 
-use crate::cut::{Split, offset_cached};
+use crate::cut::{Joint, Split, offset_cached};
 use crate::fit::Tidied;
 use crate::geom::{Affine, Path, Pt, Rect, in_polygon, pt};
-use crate::photo::{Lens, Shot, Tilt, correct_tilt};
+use crate::photo::{Lens, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, Shot, TOO_MANY, Tilt, correct_tilt};
 use crate::raster::{Binarize, Field, Picture};
+use crate::view::Canvas;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -223,6 +224,33 @@ impl Default for Doc {
 /// 部品を並べるときの間隔 (mm)
 const GAP: f64 = 20.0;
 
+/// 写し取った部品と、その画像、画像の縮尺が決まっていたか。
+#[derive(Clone, Debug)]
+pub struct Clip(Vec<(Part, Option<Source>, bool)>);
+
+impl Clip {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Source {
+    /// 同じ画像で、同じ補正のままか。補正し直すと、部品の座標が合わなくなる。
+    fn same_picture(&self, o: &Source) -> bool {
+        match (&self.image, &o.image) {
+            (Some(a), Some(b)) => match (&a.pic, &b.pic) {
+                (Some(a), Some(b)) => self.id == o.id && Arc::ptr_eq(a, b),
+                _ => false,
+            },
+            (None, None) => self.id == o.id && self.name == o.name,
+            _ => false,
+        }
+    }
+}
+
 impl Doc {
     pub fn new(sheet: (f64, f64)) -> Doc {
         Doc {
@@ -316,12 +344,29 @@ impl Doc {
             .or_else(|| of(&|_| true))
             .or_else(|| self.extent(p))
     }
-    /// 部品の幅と高さ (mm)。回す前の向きで測り、横倒しのときは入れ替える。
-    pub fn size(&self, p: &Part) -> Option<(f64, f64)> {
-        let b = self.measured(p)?;
+    /// 画像の範囲 (元の単位)。切り抜いた部品では、切り抜いた範囲。
+    pub fn picture_box(&self, p: &Part) -> Option<Rect> {
+        let pic = self.picture(p)?;
+        if p.crop.is_empty() {
+            Some(pic.bounds())
+        } else {
+            Rect::of(p.crop.iter().copied())
+        }
+    }
+    /// カット線にする外形の範囲 (元の単位)。広げる前の線で測る。
+    pub fn outline_box(&self, p: &Part) -> Option<Rect> {
+        let on = p.lines.iter().filter(|l| l.on && l.kind == LineKind::Outer);
+        on.filter_map(|l| l.path.bounds()).reduce(Rect::union)
+    }
+    /// 元の単位の範囲を、幅と高さ (mm) に直す。横倒しのときは入れ替える。
+    pub fn size_of_box(&self, p: &Part, b: Rect) -> (f64, f64) {
         let (sx, sy) = self.scale_of(p);
         let (w, h) = (b.w() * sx, b.h() * sy);
-        Some(if p.on_side() { (h, w) } else { (w, h) })
+        if p.on_side() { (h, w) } else { (w, h) }
+    }
+    /// 部品の幅と高さ (mm)。回す前の向きで測り、横倒しのときは入れ替える。
+    pub fn size(&self, p: &Part) -> Option<(f64, f64)> {
+        Some(self.size_of_box(p, self.measured(p)?))
     }
 
     /// 空いている場所に置いたときの、範囲の左上。カット範囲は左下から始まるので、左下から詰める。
@@ -424,11 +469,111 @@ impl Doc {
         (id, self.place_whole(id))
     }
 
-    /// 入っている画像の、画素数の合計。
-    pub fn pixels(&self) -> u64 {
-        let raw = |s: &Source| s.image.as_ref()?.raw.clone();
-        let all = self.sources.iter().filter_map(raw);
-        all.map(|p| p.w() as u64 * p.h() as u64).sum()
+    /// 画像をもう 1 枚入れられるか。作業ファイルから読み戻すときの上限と同じなので、
+    /// 入れられた物は必ず開き直せる。
+    pub fn room_for(&self, new: &Image) -> Result<(), String> {
+        let size = |i: &Image| {
+            let px = i.raw.as_ref().map_or(0, |p| p.w() as u64 * p.h() as u64);
+            (px, i.file.len() as u64)
+        };
+        let all = self.sources.iter().filter_map(|s| s.image.as_ref());
+        let sum = all.map(size).fold(size(new), |a, b| (a.0 + b.0, a.1 + b.1));
+        if sum.0 > MAX_TOTAL_PIXELS || sum.1 > MAX_TOTAL_BYTES {
+            return Err(TOO_MANY.into());
+        }
+        Ok(())
+    }
+
+    /// 計算が壊れるような値がないかを調べる。保存の前と、開いた後の両方で使う。
+    pub fn check(&self) -> Result<(), String> {
+        const BIG: f64 = 1e9;
+        let ok = |v: f64| v.abs() < BIG;
+        let plus = |v: f64| v > 1.0 / BIG && v < BIG;
+        let at = |p: Pt| ok(p.x) && ok(p.y);
+        let source = |s: &Source| {
+            let by = match &s.by {
+                ScaleBy::TwoPoints { a, b, mm } => at(*a) && at(*b) && plus(*mm),
+                _ => true,
+            };
+            let mut strokes = s.image.iter().flat_map(|i| &i.bin.strokes);
+            by && plus(s.mm) && strokes.all(|k| ok(k.radius) && k.points.iter().all(|p| at(*p)))
+        };
+        let split = |s: &Split| {
+            let joints = |l: &[Joint]| {
+                l.len() <= 200
+                    && l.iter()
+                        .all(|j| ok(j.at) && ok(j.overlap) && j.marks.iter().all(|m| ok(*m)))
+            };
+            joints(&s.x)
+                && joints(&s.y)
+                && ok(s.paper.0)
+                && ok(s.paper.1)
+                && ok(s.mark_len)
+                && ok(s.mark_inset)
+                && s.mark_count <= 200
+        };
+        let part = |p: &Part| {
+            let line = |l: &Line| l.path.v.iter().all(|v| at(v.p) && ok(v.bulge));
+            p.crop.iter().all(|q| at(*q))
+                && at(p.pivot)
+                && at(p.pos)
+                && ok(p.rot)
+                && p.own.is_none_or(|o| plus(o.0) && plus(o.1))
+                && p.lines.iter().all(line)
+                && ok(p.finish.outer)
+                && ok(p.finish.hole)
+                && p.label.as_ref().is_none_or(|l| plus(l.height) && at(l.at))
+                && p.split.as_ref().is_none_or(split)
+        };
+        let fine = plus(self.sheet.0)
+            && plus(self.sheet.1)
+            && plus(self.global_mm)
+            && plus(self.global_ratio)
+            && self.sources.iter().all(source)
+            && self.parts.iter().all(part);
+        fine.then_some(())
+            .ok_or_else(|| "大きすぎるか小さすぎる寸法が入っています。".into())
+    }
+
+    /// 開いたファイルの、形にならない線を除き、番号の重なりを調べる。
+    pub fn repair(&mut self) -> Result<(), String> {
+        self.check()?;
+        for p in &mut self.parts {
+            if p.lines.iter().any(|l| l.path.v.len() < 2) {
+                Arc::make_mut(&mut p.lines).retain(|l| l.path.v.len() > 1);
+            }
+            if p.crop.len() < 3 {
+                p.crop.clear();
+            }
+        }
+        let ids = self.sources.iter().map(|s| s.id);
+        let ids = ids.chain(self.parts.iter().map(|p| p.id));
+        let mut seen = std::collections::HashSet::new();
+        let mut top = 0;
+        for id in ids {
+            if !seen.insert(id) {
+                return Err("同じ番号の物が 2 つあります。".into());
+            }
+            top = top.max(id);
+        }
+        let lines = self.parts.iter().flat_map(|p| p.lines.iter());
+        let count = lines.clone().count() as u64;
+        top = lines.map(|l| l.id).fold(top, Id::max);
+        self.next = self.next.max(top.saturating_add(1));
+        if self.next as u64 + count >= Id::MAX as u64 / 2 {
+            return Err("番号が大きすぎます。".into());
+        }
+        // 線は番号で選ぶので、重なっていたら新しい番号に付け直す
+        for p in &mut self.parts {
+            for l in Arc::make_mut(&mut p.lines) {
+                if !seen.insert(l.id) {
+                    l.id = self.next;
+                    self.next += 1;
+                    seen.insert(l.id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 画像の全体を、もう一度シートに置く。
@@ -726,7 +871,129 @@ impl Doc {
 
     pub fn duplicate(&mut self, part: Id) -> Option<Id> {
         let p = self.part(part)?.clone();
-        Some(self.put(Part { origin: false, ..p }))
+        Some(self.put_copy(p))
+    }
+
+    /// 写した部品を置く。線は番号で選ぶので、線の番号も新しくする。
+    fn put_copy(&mut self, mut p: Part) -> Id {
+        p.origin = false;
+        for l in Arc::make_mut(&mut p.lines) {
+            l.id = self.new_id();
+        }
+        self.put(p)
+    }
+
+    /// 部品を、画像や寸法と一緒に写し取る。
+    pub fn copy(&self, parts: &[Id]) -> Clip {
+        let one = |id: &Id| {
+            let p = self.part(*id)?.clone();
+            let s = self.source(p.source).cloned();
+            let decided = self.source_decided(p.source);
+            Some((p, s, decided))
+        };
+        Clip(parts.iter().filter_map(one).collect())
+    }
+
+    /// 写し取った部品を置く。元の画像がこの作業にあれば使い、なければ画像も足す。
+    pub fn paste(&mut self, clip: &Clip) -> Result<Vec<Id>, String> {
+        let mut added: Vec<(Id, Id)> = Vec::new();
+        let mut out = Vec::new();
+        for (p, source, decided) in &clip.0 {
+            let mut p = p.clone();
+            let here = self.source(p.source);
+            p.source = match source {
+                None if here.is_none() => p.source,
+                None => 0,
+                Some(s) if here.is_some_and(|h| h.same_picture(s)) => s.id,
+                Some(s) => match added.iter().find(|a| a.0 == s.id) {
+                    Some(a) => a.1,
+                    None => {
+                        if let Some(i) = &s.image {
+                            self.room_for(i)?;
+                        }
+                        let id = self.new_id();
+                        // 寸法が決まっていた物は、ほかの作業へ写しても寸法を保つ
+                        let (mm, by) = match (&s.by, decided) {
+                            (ScaleBy::Global, true) => (s.mm, ScaleBy::Known),
+                            (ScaleBy::Global, false) => (self.global_mm, ScaleBy::Global),
+                            _ => (s.mm, s.by.clone()),
+                        };
+                        self.sources.push(Source {
+                            id,
+                            mm,
+                            by,
+                            ..s.clone()
+                        });
+                        added.push((s.id, id));
+                        id
+                    }
+                },
+            };
+            out.push(self.put_copy(p));
+        }
+        Ok(out)
+    }
+
+    /// 部品の形に切り抜いた画像 (幅、高さ、RGBA)。形の外は透明。向きは作業シートで見えるとおり。
+    ///
+    /// 外形があれば外形で切り、カット線にした穴は抜く。なければ、切り抜いた枠で切る。
+    pub fn cutout(&self, id: Id) -> Option<(u32, u32, Vec<u8>)> {
+        let p = self.part(id)?;
+        let pic = self.picture(p)?;
+        let lines = |kind| {
+            let on = p.lines.iter().filter(move |l| l.on && l.path.closed);
+            on.filter(move |l| l.kind == kind)
+                .map(|l| l.path.flatten(0.1))
+        };
+        let mut outer: Vec<Vec<Pt>> = lines(LineKind::Outer).collect();
+        let mut holes: Vec<Vec<Pt>> = lines(LineKind::Hole).collect();
+        if outer.is_empty() {
+            holes.clear();
+            outer.push(if p.crop.is_empty() {
+                pic.bounds().corners().to_vec()
+            } else {
+                p.crop.clone()
+            });
+        }
+        let to = self.to_sheet(p);
+        let area = Rect::of(outer.iter().flatten().map(|q| to.apply(*q)))?;
+        // 元の画像の細かさを保つ。大きすぎるときだけ縮める
+        let (sx, sy) = self.scale_of(p);
+        let k = (1.0 / sx.min(sy))
+            .min((40e6 / (area.w() * area.h())).sqrt())
+            .min(16_000.0 / area.w().max(area.h()));
+        let size = |v: f64| (v * k).ceil().max(1.0) as u32;
+        let (w, h) = (size(area.w()), size(area.h()));
+        let m = to
+            .then(&Affine::translate(area.min * -1.0))
+            .then(&Affine::scale(k, k));
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        let mut mask = px.clone();
+        Canvas { out: &mut px, w, h }.picture(pic, &m, None, false);
+        let mut c = Canvas {
+            out: &mut mask,
+            w,
+            h,
+        };
+        c.fill([0, 0, 0, 255]);
+        for (rings, color) in [(&outer, [255; 4]), (&holes, [0, 0, 0, 255])] {
+            for r in rings {
+                let r: Vec<Pt> = r.iter().map(|q| m.apply(*q)).collect();
+                c.polygon(&r, color);
+            }
+        }
+        for (d, m) in px
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask.as_chunks::<4>().0)
+        {
+            d[3] = d[3].min(m[0]);
+            if d[3] == 0 {
+                *d = [0; 4];
+            }
+        }
+        Some((w, h, px))
     }
 
     /// 選択枠 (切り抜いた範囲) を、そのままカット線にする。
@@ -960,6 +1227,58 @@ pub mod tests {
 
     fn width(d: &Doc, id: Id) -> f64 {
         d.size(d.part(id).unwrap()).unwrap().0
+    }
+
+    #[test]
+    fn 部品を写すと_画像も寸法も付いてきて_ほかの作業にも置ける() {
+        let mut d = Doc::new((1800.0, 1200.0));
+        let (s, p) = d.add_image("1", photo(200.0), None);
+        d.trace(p).unwrap();
+        d.resize(p, Some(100.0), None, true).unwrap();
+        d.scale_all(2.0);
+        let width = |d: &Doc, id| {
+            let p = d.part(id).unwrap();
+            d.finished(p)[0].path.bounds().unwrap().w()
+        };
+        let w = width(&d, p);
+        let clip = d.copy(&[p]);
+        // 同じ作業では、画像を増やさない
+        let a = d.paste(&clip).unwrap()[0];
+        assert_eq!(d.sources.len(), 1);
+        assert!((width(&d, a) - w).abs() < 1e-9);
+        let ids = |d: &Doc, id| d.part(id).unwrap().lines[0].id;
+        assert_ne!(ids(&d, a), ids(&d, p));
+        // 元の画像を消した後や、ほかの作業でも置ける
+        d.remove_source(s);
+        let b = d.paste(&clip).unwrap()[0];
+        assert!((width(&d, b) - w).abs() < 1e-9 && d.decided(d.part(b).unwrap()));
+        let mut other = Doc::new((1800.0, 1200.0));
+        other.add_image("別", photo(100.0), None);
+        let c = other.paste(&clip).unwrap()[0];
+        assert!((width(&other, c) - w).abs() < 1e-9);
+        assert_eq!(other.sources.len(), 2);
+    }
+
+    #[test]
+    fn 切り抜いた画像は_形の外と穴が透明になる() {
+        let mut d = Doc::new((1800.0, 1200.0));
+        let (_, p) = d.add_image("1", photo(200.0), None);
+        d.trace(p).unwrap();
+        let (w, h, px) = d.cutout(p).unwrap();
+        let b = d.part(p).unwrap().lines[0].path.bounds().unwrap();
+        assert!((w as f64 - b.w()).abs() < 2.0 && (h as f64 - b.h()).abs() < 2.0);
+        let at = |px: &[u8], x: u32, y: u32| px[((y * w + x) * 4 + 3) as usize];
+        assert_eq!(at(&px, w / 2, h / 2), 255);
+        let c = b.center();
+        d.add_line(p, &{
+            let m = d.to_sheet(d.part(p).unwrap());
+            Path::circle(m.apply(c), b.w() * m.mean_scale() * 0.2)
+        });
+        let lines = &mut d.part_mut(p).unwrap().lines;
+        Arc::make_mut(lines).last_mut().unwrap().kind = LineKind::Hole;
+        let (_, _, px) = d.cutout(p).unwrap();
+        assert_eq!(at(&px, w / 2, h / 2), 0, "穴が抜けていない");
+        assert_eq!(at(&px, w / 2, h / 8), 255);
     }
 
     #[test]

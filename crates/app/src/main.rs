@@ -38,6 +38,15 @@ enum Done {
     AutoSave(u64, Result<(), String>),
 }
 
+/// クリップボードの中身が変わるたびに増える番号。
+fn clipboard_number() -> u32 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        safe fn GetClipboardSequenceNumber() -> u32;
+    }
+    GetClipboardSequenceNumber()
+}
+
 struct Main {
     ui: slint::Weak<MainWindow>,
     ed: RefCell<Editor>,
@@ -47,6 +56,8 @@ struct Main {
     busy: RefCell<String>,
     jobs: RefCell<Vec<Receiver<Done>>>,
     auto: RefCell<AutoSave>,
+    /// 部品をコピーしたときの、クリップボードの番号
+    copied: Cell<Option<u32>>,
     auto_rev: Cell<u64>,
     auto_busy: Cell<bool>,
     settings: PathBuf,
@@ -197,6 +208,7 @@ impl Main {
                     .add_filter("型紙DXF の作業", &[store::EXT]);
                 d.pick_file().map_or(Ok(()), |f| self.open(&[f]))
             }
+            Cmd::Copy => self.copy(),
             Cmd::Paste => self.paste(),
             Cmd::Save => self.save(false).map(|_| ()),
             Cmd::SaveAs => self.save(true).map(|_| ()),
@@ -272,7 +284,36 @@ impl Main {
         }
     }
 
+    fn copy(&self) -> Result<(), String> {
+        let image = self.ed.borrow_mut().copy()?;
+        let mut failed = false;
+        if let Some((w, h, px)) = image {
+            let data = arboard::ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: px.into(),
+            };
+            let set = arboard::Clipboard::new().and_then(|mut c| c.set_image(data));
+            failed = set.is_err();
+        }
+        self.copied.set(Some(clipboard_number()));
+        if failed {
+            return Err(
+                "部品はコピーしましたが、ほかのソフトへ渡す画像は作れませんでした。".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// 最後にコピーした物が、このソフトの部品か。後からほかのソフトでコピーした物があれば、そちらを貼る。
+    fn own_copy(&self) -> bool {
+        self.ed.borrow().has_clip() && self.copied.get() == Some(clipboard_number())
+    }
+
     fn paste(self: &Rc<Self>) -> Result<(), String> {
+        if self.own_copy() {
+            return self.ed.borrow_mut().paste_parts();
+        }
         let mut cb = arboard::Clipboard::new()
             .map_err(|_| "クリップボードを使えませんでした。もう一度試してください。")?;
         if let Ok(img) = cb.get_image() {
@@ -578,6 +619,7 @@ impl Main {
             "o" if ctrl => Cmd::OpenFiles,
             _ if is(Key::Escape) => Cmd::Cancel,
             _ if typing || self.ed.borrow().dialog != Dialog::None => return false,
+            "c" if ctrl => Cmd::Copy,
             "z" if ctrl => Cmd::Undo,
             "y" | "Z" if ctrl => Cmd::Redo,
             "a" if ctrl => Cmd::SelectAll,
@@ -808,6 +850,7 @@ fn start(quiet: bool, dir: &Path) -> Result<(MainWindow, Shared), Box<dyn std::e
         busy: RefCell::default(),
         jobs: RefCell::default(),
         auto: RefCell::new(auto),
+        copied: Cell::new(None),
         auto_rev: Cell::new(0),
         auto_busy: Cell::new(false),
         settings,

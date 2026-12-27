@@ -1,7 +1,8 @@
 //! 作業ファイル・自動保存・設定。
 
 use crate::doc::{Doc, Image};
-use crate::photo::{Lens, MAX_FILE, MAX_TOTAL_PIXELS, TOO_MANY, open};
+use crate::pdf::guard;
+use crate::photo::{Lens, MAX_FILE, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, TOO_MANY, open};
 use crate::raster::Binarize;
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read, Write};
@@ -67,6 +68,8 @@ pub struct Settings {
     pub bin: Binarize,
     pub label_height: f64,
     pub lock_ratio: bool,
+    /// シートに寸法線を出すか
+    pub show_dims: bool,
     pub materials: Vec<Material>,
     pub material: String,
     pub lenses: Vec<Lens>,
@@ -87,6 +90,7 @@ impl Default for Settings {
             bin: Binarize::default(),
             label_height: 15.0,
             lock_ratio: true,
+            show_dims: true,
             materials: vec![],
             material: String::new(),
             lenses: vec![],
@@ -186,6 +190,7 @@ struct Head {
 pub fn pack(doc: &Doc) -> Result<Vec<u8>, String> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let fail = |e: &dyn std::fmt::Display| format!("作業ファイルを作れませんでした。({e})");
+    doc.check().map_err(|e| fail(&e))?;
     let opt = |m| {
         zip::write::SimpleFileOptions::default()
             .compression_method(m)
@@ -217,12 +222,24 @@ pub fn pack(doc: &Doc) -> Result<Vec<u8>, String> {
 }
 
 pub fn unpack(bytes: &[u8]) -> Result<Doc, String> {
+    guard(|| unpack_inner(bytes))
+}
+
+fn unpack_inner(bytes: &[u8]) -> Result<Doc, String> {
     let bad = || {
         "作業ファイルを開けませんでした。壊れているか、このソフトのファイルではありません。"
             .to_string()
     };
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| bad())?;
-    let mut entry = |name: &str| entry(&mut zip, name, MAX_FILE).ok_or_else(bad);
+    let mut left = MAX_TOTAL_BYTES;
+    let mut entry = |name: &str| {
+        let out = entry(&mut zip, name, MAX_FILE.min(left)).ok_or_else(bad)?;
+        // 線のデータは合計に数えない (取り込むときの上限と合わせる)
+        if name != "doc.json" {
+            left -= out.len() as u64;
+        }
+        Ok::<_, String>(out)
+    };
     let text = entry("doc.json")?;
     #[derive(Deserialize)]
     struct Version {
@@ -235,6 +252,7 @@ pub fn unpack(bytes: &[u8]) -> Result<Doc, String> {
     let mut doc = serde_json::from_slice::<Head>(&text)
         .map_err(|_| bad())?
         .doc;
+    doc.repair().map_err(|e| format!("{}({e})", bad()))?;
     let mut pixels = 0;
     for s in &mut doc.sources {
         let id = s.id;
@@ -429,6 +447,55 @@ mod tests {
         let mut zip = zip::ZipArchive::new(Cursor::new(&b[..])).unwrap();
         assert_eq!(entry(&mut zip, "a", 100_000).unwrap().len(), 100_000);
         assert!(entry(&mut zip, "a", 99_999).is_none());
+    }
+
+    #[test]
+    fn 細工した作業ファイルは_落ちずに直すか断る() {
+        use serde_json::Value;
+        let mut d = work();
+        let id = d.parts[0].id;
+        d.add_line(id, &crate::geom::Path::circle(pt(50.0, 50.0), 10.0));
+        let file = |change: &dyn Fn(&mut Value)| {
+            let mut v = serde_json::to_value(Head {
+                format: FORMAT,
+                doc: d.clone(),
+            })
+            .unwrap();
+            change(&mut v["doc"]);
+            let opt = zip::write::SimpleFileOptions::default();
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            z.start_file("doc.json", opt).unwrap();
+            z.write_all(v.to_string().as_bytes()).unwrap();
+            z.start_file(format!("image/{}", d.sources[0].id), opt)
+                .unwrap();
+            z.write_all(&d.sources[0].image.as_ref().unwrap().file)
+                .unwrap();
+            z.finish().unwrap().into_inner()
+        };
+        let n = |d: &Doc| d.parts.iter().map(|p| p.lines.len()).sum::<usize>();
+        assert_eq!(n(&unpack(&file(&|_| {})).unwrap()), n(&d));
+        // 点のない線は除く。残りは使え、点検しても落ちない
+        let part = d.parts.iter().position(|p| !p.lines.is_empty()).unwrap();
+        let r = unpack(&file(&|v| {
+            let line = &mut v["parts"][part]["lines"][0]["path"]["v"];
+            assert!(line.is_array(), "{line}");
+            *line = Value::Array(vec![]);
+        }))
+        .unwrap();
+        assert_eq!(n(&r) + 1, n(&d));
+        // 計算できない値と、番号の重なりは断る
+        let bad: [&dyn Fn(&mut Value); 4] = [
+            &|v| v["sheet"][0] = 0.0.into(),
+            &|v| v["global_mm"] = 1e300.into(),
+            &|v| v["sources"][0]["mm"] = (-1.0).into(),
+            &|v| {
+                let s = v["sources"][0].clone();
+                v["sources"].as_array_mut().unwrap().push(s);
+            },
+        ];
+        for f in bad {
+            assert!(unpack(&file(f)).unwrap_err().contains("開けませんでした"));
+        }
     }
 
     #[test]

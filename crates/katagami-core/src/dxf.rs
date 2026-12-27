@@ -507,6 +507,7 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
         out: Vec::new(),
         skipped: BTreeMap::new(),
         visits: 0,
+        points: 0,
     };
     r.all(&entities, &Affine::scale(unit, unit), 0);
     if r.full() {
@@ -528,6 +529,8 @@ const MAX_ENTITIES: usize = 200_000;
 /// 読めない図形や空のブロックも含めて、たどる数の上限。ブロックがブロックを何重にも並べると、
 /// 小さなファイルでも数が爆発する
 const MAX_VISITS: usize = 2_000_000;
+/// 書き写す点の数の上限。点の多い線を、ブロックで何度も並べたときのため
+const MAX_POINTS: usize = 10_000_000;
 
 fn japanese(kind: &str) -> String {
     let name = match kind {
@@ -555,6 +558,7 @@ struct Reader<'a> {
     out: Vec<Path>,
     skipped: BTreeMap<String, usize>,
     visits: usize,
+    points: usize,
 }
 
 impl Reader<'_> {
@@ -563,7 +567,7 @@ impl Reader<'_> {
     }
 
     fn full(&self) -> bool {
-        self.out.len() > MAX_ENTITIES || self.visits > MAX_VISITS
+        self.out.len() > MAX_ENTITIES || self.visits > MAX_VISITS || self.points > MAX_POINTS
     }
 
     fn all(&mut self, list: &[Raw], m: &Affine, depth: usize) {
@@ -589,6 +593,7 @@ impl Reader<'_> {
             *m
         };
         let add = |s: &mut Self, p: Path, m: &Affine| {
+            s.points += p.v.len();
             if p.v.len() > 1 && p.v.iter().all(|v| v.p.x.is_finite() && v.p.y.is_finite()) {
                 s.out.push(p.transform(m, s.tol * 2.0));
             }
@@ -721,6 +726,8 @@ impl Reader<'_> {
         for w in spans.windows(2) {
             sample(&g, w[0], w[1], self.tol * 0.2, &mut p);
         }
+        // 細かく分けた点は残らないので、時間の分だけ軽く数える
+        self.points += p.len() / 16;
         if p.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
             let path = fit(&p, closed, self.tol * 0.8);
             if path.v.len() > 1 {
@@ -1080,6 +1087,19 @@ mod tests {
         // 自分自身を呼ぶブロック
         let body = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nA\n0\nINSERT\n2\nA\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nA\n0\nENDSEC\n";
         read(&entities(body, "4"), None).unwrap();
+    }
+
+    #[test]
+    fn 点の多い線を何度も並べても_途中で断る() {
+        let mut line = String::from("0\nLWPOLYLINE\n70\n0\n");
+        for i in 0..2000 {
+            line += &format!("10\n{i}\n20\n{}\n", i % 2);
+        }
+        let body = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nA\n{line}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nA\n70\n400\n71\n400\n0\nENDSEC\n"
+        );
+        let r = read(&entities(&body, "4"), None);
+        assert!(matches!(r, Err(DxfError::Broken(e)) if e.contains("多すぎて")));
     }
 
     #[test]

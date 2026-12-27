@@ -27,6 +27,8 @@ impl Shot {
 pub const MAX_PIXELS: u64 = 120_000_000;
 /// 1 つの作業に入れられる画像の、画素数の合計の上限 (メモリで約 6 GB)
 pub const MAX_TOTAL_PIXELS: u64 = 1_500_000_000;
+/// 1 つの作業に入れられる画像ファイルの、大きさの合計の上限
+pub const MAX_TOTAL_BYTES: u64 = 4 << 30;
 /// 画像ファイル 1 つの上限。作業ファイルから読み戻すときの上限と同じ
 pub const MAX_FILE: u64 = 1 << 30;
 pub const TOO_MANY: &str = "画像の合計が大きすぎます。使わない画像を消すか、作業を分けてください。";
@@ -352,7 +354,8 @@ pub fn correct_tilt(src: &Picture, t: &Tilt) -> Result<(Picture, f64), String> {
     let k = fine.min((60e6 / (area.w() * area.h())).sqrt());
     let (w, h) = ((area.w() * k).ceil() as u32, (area.h() * k).ceil() as u32);
     let back = Homography::from_quad(real, c).ok_or("四隅から傾きを計算できませんでした。")?;
-    let out = remap(src, w.max(1), h.max(1), |p| {
+    // 極端に細長い四角でも、画素の数が 6000 万ほどで収まるようにする
+    let out = remap(src, w.clamp(1, 60_000), h.clamp(1, 60_000), |p| {
         let (q, w) = back.raw(area.min + p * (1.0 / k));
         if w > 0.0 { q } else { pt(-10.0, -10.0) }
     });

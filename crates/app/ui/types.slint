@@ -12,7 +12,7 @@ export enum Dialog { none, pdf, dxf-unit, lens, material, machine, about, confir
 
 export enum Cmd {
     // 共通
-    open-files, open-work, paste, save, save-as, undo, redo, delete, select-all, cancel, enter,
+    open-files, open-work, copy, paste, save, save-as, undo, redo, delete, select-all, cancel, enter,
     fit, fit-selected, zoom-in, zoom-out, close-dialog, about,
     select-source, select-part, place-source, delete-source,
     // 取り込み
@@ -24,7 +24,7 @@ export enum Cmd {
     duplicate, flip-x, flip-y, flip-copy, turn-left, turn-right, arrange,
     align-left, align-center, align-right, align-top, align-middle, align-bottom, frame-to-line,
     // 外形・寸法
-    trace, trace-all, holes, round, lock, follow-global,
+    dims, trace, trace-all, holes, round, lock, follow-global,
     measure-all, measure-source, measure-part,
     line-on, line-off, line-kind, smooth, tidy, put-rect, put-circle,
     label, label-direction, label-output,
@@ -124,6 +124,11 @@ export struct State {
     measure: string,
     measure-now: string,
     measure-ready: bool,
+    // 選んだ部品の、画像・外形・広げた後のカット線の大きさ。ないものは空
+    size-picture: string,
+    size-outline: string,
+    size-cut: string,
+    dims: bool,
     smooth: string,
     tidy: string,
     shape-w: string,

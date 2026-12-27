@@ -163,13 +163,28 @@ pub fn images(bytes: &[u8], page: usize) -> Result<Vec<(Picture, f64)>, String> 
     })
 }
 
+/// ファイルの中で、いちばん大きい画像の画素数。模様や透かしの中の画像は、ページをたどるだけでは見つからない。
+fn hidden_image(pdf: &Pdf) -> u64 {
+    let size = |o: Object<'_>| {
+        let Object::Stream(s) = o else { return None };
+        let d = s.dict();
+        let get = |k: &[u8]| match d.get::<Object<'_>>(k) {
+            Some(Object::Number(n)) => Some(n.as_f64().max(0.0) as u64),
+            _ => None,
+        };
+        Some(get(b"Width")?.saturating_mul(get(b"Height")?))
+    };
+    let all = pdf.objects().into_iter().filter_map(size);
+    all.max().unwrap_or(0)
+}
+
 /// ページ全体を画像にする。
 pub fn render(bytes: &[u8], page: usize, dpi: f64) -> Result<(Picture, f64), String> {
     guard(|| {
         let pdf = load(bytes)?;
         let p = pdf.pages().get(page).ok_or("そのページはありません。")?;
-        let huge = |s: &(u32, u32)| s.0 as u64 * s.1 as u64 > MAX_PIXELS * 4;
-        if scan(&pdf, p, false).sizes.iter().any(huge) {
+        let (most, all) = scan(&pdf, p, false).drawn;
+        if most.max(hidden_image(&pdf)) > MAX_PIXELS * 4 || all > MAX_TOTAL_PIXELS * 4 {
             return Err("PDF の中の画像が大きすぎて、開けません。".into());
         }
         let (w, h) = p.render_dimensions();
@@ -224,6 +239,8 @@ struct Scan {
     images: Vec<(Picture, f64)>,
     sizes: Vec<(u32, u32)>,
     texts: usize,
+    /// ページに置かれた画像の画素数の、最大と合計。小さな飾りも数える
+    drawn: (u64, u64),
     /// 取り出した画像の画素数の合計
     pixels: u64,
     /// 大きすぎて取り出さなかった画像がある
@@ -239,6 +256,7 @@ impl Default for Scan {
             images: vec![],
             sizes: vec![],
             texts: 0,
+            drawn: (0, 0),
             pixels: 0,
             too_big: false,
         }
@@ -354,6 +372,8 @@ impl<'a> Device<'a> for Scan {
     fn pop_transparency_group(&mut self) {}
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
         let (w, h) = (image.width(), image.height());
+        let n = w as u64 * h as u64;
+        self.drawn = (self.drawn.0.max(n), self.drawn.1.saturating_add(n));
         // 飾りの小さな画像は一覧に出さない
         if w < 16 || h < 16 {
             return;
@@ -363,7 +383,6 @@ impl<'a> Device<'a> for Scan {
             return;
         }
         // 書いてある大きさだけで場所を取るので、取り出す前に確かめる
-        let n = w as u64 * h as u64;
         if n > MAX_PIXELS || self.pixels + n > MAX_TOTAL_PIXELS {
             self.too_big = true;
             return;
@@ -602,6 +621,14 @@ mod tests {
         assert!(e.contains("大きすぎます"), "{e}");
         let e = render(text.as_bytes(), 0, 100.0).err().unwrap();
         assert!(e.contains("大きすぎて"), "{e}");
+        // 細長い画像も、ページから見えない画像も見逃さない
+        for (h, draw) in [("15", "/I Do "), ("40000", "")] {
+            let f = pdf(200.0, 200.0, "", &format!("q 72 0 0 36 10 10 cm {draw}Q\n"));
+            let text = String::from_utf8_lossy(&f).replace("/Width 40", "/Width 40000000");
+            let text = text.replace("/Height 20", &format!("/Height {h}"));
+            let e = render(text.as_bytes(), 0, 100.0).err().unwrap();
+            assert!(e.contains("大きすぎて"), "{h}: {e}");
+        }
     }
 
     #[test]

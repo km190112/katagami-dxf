@@ -192,6 +192,26 @@ fn scenes() -> Vec<(&'static str, Run)> {
         }),
     );
     add(
+        "17_コピーと貼り付け",
+        Box::new(|e| {
+            e.go(Step::Arrange);
+            let (w, h, px) = e.copy().expect("コピー").expect("画像");
+            let file = store::to_png(w, h, &px).expect("PNG");
+            std::fs::write(std::env::temp_dir().join("katagami-cutout.png"), file).expect("保存");
+            e.paste_parts().expect("貼り付け");
+        }),
+    );
+    add(
+        "18_寸法",
+        Box::new(|e| {
+            e.set(Field::Rot, 0, "20");
+            e.run(Cmd::FitSelected, 0);
+            let b = e.cut_bounds(e.parts[0]).expect("範囲");
+            e.pick(Tool::Measure);
+            e.measure = vec![b.min.lerp(b.max, 0.3), b.min.lerp(b.max, 0.7)];
+        }),
+    );
+    add(
         "20_小窓_PDF",
         Box::new(|e| {
             let b = pdf::write_page(
