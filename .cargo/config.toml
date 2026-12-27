@@ -1,0 +1,3 @@
+# 実行ファイル 1 つだけで動くように、C の実行時ライブラリを組み込む
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

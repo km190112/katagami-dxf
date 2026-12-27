@@ -1,0 +1,996 @@
+//! 点検と DXF の出力。ここから先は、上が y の正の向き (DXF と同じ) で扱う。
+
+use crate::cut::{Pieces, Region, split};
+use crate::doc::{Doc, Id, LineKind, Part};
+use crate::dxf::{Layer, write};
+use crate::fit::{deviation, drop_short};
+use crate::geom::{Affine, Path, Pt, Rect, pt};
+use crate::label::Font;
+use crate::store::Material;
+use std::sync::OnceLock;
+
+/// 短い線をまとめるときに許すずれ (mm)。図面や数値で書いた線は、寸法の目標 ±0.05 mm を守る
+const JOIN_LIMIT: f64 = 0.05;
+/// 写真から取った線の目標は ±0.3 mm なので、少し大きく動かしてでも短い線をなくす
+const JOIN_LIMIT_PHOTO: f64 = 0.15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// 直すまで出力できない
+    Stop,
+    /// 確かめたうえで出力できる
+    Warn,
+}
+
+#[derive(Clone, Debug)]
+pub struct Issue {
+    pub level: Level,
+    pub text: String,
+    /// シートの上の場所 (mm、下が y の正)
+    pub at: Option<Pt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// 空なら全部
+    pub parts: Vec<Id>,
+    /// 機械が切れる範囲 (幅、高さ)
+    pub range: (f64, f64),
+    /// これより短い線を作らない
+    pub min_len: f64,
+    pub material: Material,
+}
+
+/// 書き出す 1 ファイル分。
+#[derive(Clone, Debug)]
+pub struct Sheet {
+    /// ファイル名の後ろに付ける文字 (例: _1of2)
+    pub suffix: String,
+    pub shapes: Vec<(Layer, Path)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Job {
+    pub sheets: Vec<Sheet>,
+    pub issues: Vec<Issue>,
+    /// つないだ後に測る場所と、正しい寸法 (部品の名前, 場所, mm)
+    pub checks: Vec<(String, String, f64)>,
+}
+
+impl Job {
+    pub fn blocked(&self) -> bool {
+        self.issues.iter().any(|i| i.level == Level::Stop)
+    }
+}
+
+/// 下が y の正のシートから、上が y の正の DXF へ。
+fn flip(sheet_h: f64) -> Affine {
+    Affine {
+        d: -1.0,
+        f: sheet_h,
+        ..Affine::IDENTITY
+    }
+}
+
+fn font() -> Option<&'static Font> {
+    static FONT: OnceLock<Option<Font>> = OnceLock::new();
+    FONT.get_or_init(Font::system).as_ref()
+}
+
+/// 部品の線を、上が y の正の座標で返す。
+pub fn final_lines(doc: &Doc, p: &Part) -> Vec<(Layer, Path)> {
+    let m = p.placement().then(&flip(doc.sheet.1));
+    doc.finished(p)
+        .into_iter()
+        .map(|c| {
+            let layer = if c.kind == LineKind::Hole {
+                Layer::Hole
+            } else {
+                Layer::Outer
+            };
+            (layer, c.path.transform(&m, 0.01))
+        })
+        .collect()
+}
+
+fn region_of(lines: &[(Layer, Path)]) -> Region {
+    Region::new(lines.iter().map(|(l, p)| (p, *l == Layer::Hole)))
+}
+
+/// 部品を分割した結果 (上が y の正)。分割していなければ None。
+pub fn pieces(
+    doc: &Doc,
+    p: &Part,
+    range: (f64, f64),
+    scale: (f64, f64),
+) -> Option<Result<Pieces, String>> {
+    let s = p.split.as_ref()?;
+    Some(split(&region_of(&final_lines(doc, p)), s, range, scale))
+}
+
+/// 名札の線 (上が y の正)。戻り値の 2 つめは、フォントに無い文字。
+pub fn label_lines(
+    doc: &Doc,
+    p: &Part,
+    piece: Option<(usize, usize)>,
+    center: Option<Pt>,
+) -> (Vec<Path>, String) {
+    let (Some(l), Some(f)) = (&p.label, font()) else {
+        return (vec![], String::new());
+    };
+    let mut rows = vec![l.text.clone()];
+    if let Some((i, n)) = piece {
+        rows.push(format!("{i}/{n}"));
+    }
+    if l.direction {
+        rows.push("↑上 (表)".into());
+    }
+    rows.retain(|r| !r.trim().is_empty());
+    // 部品を反転しても、文字は裏返さない
+    let c = center.unwrap_or_else(|| flip(doc.sheet.1).apply(p.pos + l.at));
+    let step = l.height * 1.4;
+    let top = c.y + step * (rows.len() as f64 - 1.0) / 2.0 - l.height * 0.4;
+    let (mut out, mut missing) = (vec![], String::new());
+    for (i, r) in rows.iter().enumerate() {
+        let (paths, w, miss) = f.outline(r, l.height);
+        missing += &miss;
+        let m = Affine::translate(pt(c.x - w / 2.0, top - step * i as f64));
+        out.extend(paths.iter().map(|p| p.transform(&m, 0.01)));
+    }
+    (out, missing)
+}
+
+/// 点検して、書き出す中身を作る。
+pub fn prepare(doc: &Doc, o: &Options) -> Job {
+    let mut job = Job::default();
+    let up = flip(doc.sheet.1);
+    let down = |p: Pt| up.apply(p); // 同じ反転をもう一度掛けると元に戻る
+    let mut add = |level, text: String, at: Option<Pt>| job.issues.push(Issue { level, text, at });
+    let parts: Vec<&Part> = doc
+        .parts
+        .iter()
+        .filter(|p| {
+            if o.parts.is_empty() {
+                true
+            } else {
+                o.parts.contains(&p.id)
+            }
+        })
+        .filter(|p| p.lines.iter().any(|l| l.on))
+        .collect();
+    if parts.is_empty() {
+        add(
+            Level::Stop,
+            "カット線がありません。「外形・寸法」で外形を認識するか、枠を書いてください。".into(),
+            None,
+        );
+        return job;
+    }
+    // 認識し忘れた部品が、黙って抜けないようにする
+    for p in doc
+        .parts
+        .iter()
+        .filter(|p| o.parts.is_empty() || o.parts.contains(&p.id))
+    {
+        if !p.origin && !p.lines.iter().any(|l| l.on) {
+            add(
+                Level::Warn,
+                format!("「{}」にはカット線がないので、DXF に入りません。", p.name),
+                Some(p.pos),
+            );
+        }
+    }
+    let undecided: Vec<&&Part> = parts.iter().filter(|p| !doc.decided(p)).collect();
+    if !undecided.is_empty() {
+        for p in undecided {
+            add(
+                Level::Stop,
+                format!(
+                    "「{}」の実寸が決まっていません。「外形・寸法」で長さを mm で入れてください。",
+                    p.name
+                ),
+                Some(p.pos),
+            );
+        }
+        return job;
+    }
+    let scale = (o.material.x, o.material.y);
+    let adjust = Affine::scale(scale.0, scale.1);
+    let range = Rect::new(pt(0.0, 0.0), pt(o.range.0, o.range.1));
+    let splits = parts.iter().filter(|p| p.split.is_some()).count();
+    let mut together: Vec<(Layer, Path)> = Vec::new();
+    let mut sheets = Vec::new();
+    let mut checks = Vec::new();
+    let mut regions: Vec<(&Part, Region, Rect)> = Vec::new();
+    for p in &parts {
+        let lines = final_lines(doc, p);
+        let limit = if doc.picture(p).is_some() {
+            JOIN_LIMIT_PHOTO
+        } else {
+            JOIN_LIMIT
+        };
+        inspect(p, doc, &lines, &down, &mut add);
+        let region = region_of(&lines);
+        if let Some(b) = region.bounds() {
+            for (q, r, rb) in &regions {
+                if b.touches(rb) {
+                    let a = region.overlap(r);
+                    if a > 0.01 {
+                        add(
+                            Level::Warn,
+                            format!(
+                                "「{}」と「{}」が重なっています（{a:.1} mm²）。離して置いてください。",
+                                q.name, p.name
+                            ),
+                            Some(down(b.center())),
+                        );
+                    }
+                }
+            }
+            regions.push((p, region, b));
+        }
+        let wants_label = p.label.as_ref().is_some_and(|l| l.output);
+        let missing = std::cell::RefCell::new(String::new());
+        let label = |piece, center| {
+            if !wants_label {
+                return vec![];
+            }
+            let (paths, miss) = label_lines(doc, p, piece, center);
+            *missing.borrow_mut() = miss;
+            paths
+        };
+        match pieces(doc, p, o.range, scale) {
+            Some(Ok(r)) => {
+                let n = r.list.len();
+                for piece in &r.list {
+                    let mut shapes = piece.lines.clone();
+                    // 名札は片の中の、材料がある所に書く
+                    let spot = inside_of(
+                        &region_of(
+                            &piece
+                                .lines
+                                .iter()
+                                .filter(|l| l.0 != Layer::Mark)
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        ),
+                        piece.bounds,
+                    );
+                    shapes.extend(
+                        label(Some((piece.no, n)), Some(spot))
+                            .into_iter()
+                            .map(|p| (Layer::Label, p)),
+                    );
+                    let to_origin = Affine::translate(piece.bounds.min * -1.0).then(&adjust);
+                    let name = if splits > 1 || parts.len() > 1 {
+                        format!("_{}", safe_name(&p.name))
+                    } else {
+                        String::new()
+                    };
+                    let mut shapes: Vec<_> = shapes
+                        .iter()
+                        .map(|(l, p)| (*l, p.transform(&to_origin, 0.01)))
+                        .collect();
+                    // 片のファイルは原点へ動かしてあるので、元の場所へ戻して示す
+                    let back = to_origin.inverse().unwrap_or(Affine::IDENTITY);
+                    let who = format!("「{}」の {} 枚目", p.name, piece.no);
+                    no_short(
+                        &mut shapes,
+                        o.min_len,
+                        limit,
+                        &who,
+                        &|q| down(back.apply(q)),
+                        &mut add,
+                    );
+                    sheets.push(Sheet {
+                        suffix: format!("{name}_{}of{n}", piece.no),
+                        shapes,
+                    });
+                }
+                for (text, at) in r.warnings {
+                    add(
+                        Level::Warn,
+                        format!("「{}」 {text}", p.name),
+                        Some(down(at)),
+                    );
+                }
+                checks.extend(r.checks.into_iter().map(|(t, v)| (p.name.clone(), t, v)));
+            }
+            Some(Err(e)) => add(
+                Level::Stop,
+                format!("「{}」を分割できません。{e}", p.name),
+                Some(p.pos),
+            ),
+            None => {
+                let mut shapes: Vec<_> = lines
+                    .iter()
+                    .map(|(l, p)| (*l, p.transform(&adjust, 0.01)))
+                    .collect();
+                shapes.extend(
+                    label(None, None)
+                        .into_iter()
+                        .map(|p| (Layer::Label, p.transform(&adjust, 0.01))),
+                );
+                no_short(
+                    &mut shapes,
+                    o.min_len,
+                    limit,
+                    &format!("「{}」", p.name),
+                    &down,
+                    &mut add,
+                );
+                together.extend(shapes);
+                if let Some(b) = lines
+                    .iter()
+                    .filter_map(|l| l.1.transform(&adjust, 0.01).bounds())
+                    .reduce(Rect::union)
+                    && !range.grow(1e-6).contains_rect(&b)
+                {
+                    let over = if b.w() > range.w() + 1e-6 || b.h() > range.h() + 1e-6 {
+                        "カット範囲より大きいので、分割するか、機械の設定を確かめてください。"
+                    } else {
+                        "作業シートの緑の枠の中へ動かしてください。"
+                    };
+                    add(
+                        Level::Warn,
+                        format!(
+                            "「{}」がカット範囲（{:.0} × {:.0} mm）からはみ出しています。{over}",
+                            p.name, o.range.0, o.range.1
+                        ),
+                        Some(down(b.center())),
+                    );
+                }
+            }
+        }
+        let missing = missing.into_inner();
+        if !missing.is_empty() {
+            add(
+                Level::Warn,
+                format!("名札の「{missing}」は、使えるフォントに無い文字なので書けません。"),
+                Some(p.pos),
+            );
+        }
+    }
+    if !together.is_empty() {
+        sheets.insert(
+            0,
+            Sheet {
+                suffix: String::new(),
+                shapes: together,
+            },
+        );
+    }
+    job.sheets = sheets;
+    job.checks = checks;
+    job
+}
+
+/// 短すぎる線を、形を大きく変えない範囲でなくす。残った分は知らせる。
+fn no_short(
+    shapes: &mut [(Layer, Path)],
+    min: f64,
+    limit: f64,
+    who: &str,
+    down: &dyn Fn(Pt) -> Pt,
+    add: &mut dyn FnMut(Level, String, Option<Pt>),
+) {
+    let (mut cut, mut name) = ((0, None), (0, None));
+    for (layer, path) in shapes {
+        // 続けてまとめると、ずれが積み重なることがある。最後に元の線と比べ、超えたら控えめにやり直す
+        let run = |limit: f64| {
+            let tries = [1.0, 0.5, 0.2]
+                .into_iter()
+                .map(|k| drop_short(path, min, limit * k));
+            let safe = |t: &(Path, usize, f64)| deviation(path, &t.0) <= limit * 1.02;
+            tries
+                .into_iter()
+                .find(safe)
+                .unwrap_or_else(|| drop_short(path, min, 0.0))
+        };
+        // 角の寸法を守るため、まず小さいずれで試す。短い線が残ったときだけ緩める
+        let mut best = run(limit.min(JOIN_LIMIT));
+        if best.1 > 0 && limit > JOIN_LIMIT {
+            best = run(limit);
+        }
+        let (p, n, _) = best;
+        *path = p;
+        if n > 0 {
+            let first = path.segs().find(|s| s.len() < min).map(|s| s.a);
+            let to = if *layer == Layer::Label {
+                &mut name
+            } else {
+                &mut cut
+            };
+            *to = (to.0 + n, to.1.or(first));
+        }
+    }
+    if cut.0 > 0 {
+        let text = format!(
+            "{who}に、{min:.1} mm より短い線が {} 本残っています。制御ソフトが読み飛ばすことがあります。「線を滑らかにする」か、点の手直しで減らせます。",
+            cut.0
+        );
+        add(Level::Warn, text, cut.1.map(down));
+    }
+    if name.0 > 0 {
+        let text = format!(
+            "{who}の名札に、{min:.1} mm より短い線が {} 本あります。文字を大きくしてください。",
+            name.0
+        );
+        add(Level::Warn, text, name.1.map(down));
+    }
+}
+
+/// 材料のある、できるだけ真ん中の場所。
+fn inside_of(r: &Region, b: Rect) -> Pt {
+    let c = b.center();
+    let mut best = (f64::INFINITY, c);
+    for i in 0..15 * 15 {
+        let q = pt(
+            b.min.x + b.w() * ((i % 15) as f64 + 0.5) / 15.0,
+            b.min.y + b.h() * ((i / 15) as f64 + 0.5) / 15.0,
+        );
+        if q.dist(c) < best.0 && r.contains(q) {
+            best = (q.dist(c), q);
+        }
+    }
+    best.1
+}
+
+fn inspect(
+    p: &Part,
+    doc: &Doc,
+    lines: &[(Layer, Path)],
+    down: &dyn Fn(Pt) -> Pt,
+    add: &mut dyn FnMut(Level, String, Option<Pt>),
+) {
+    for (_, path) in lines.iter().filter(|l| !l.1.closed) {
+        let (a, b) = (path.v[0].p, path.v[path.v.len() - 1].p);
+        add(
+            Level::Warn,
+            format!(
+                "「{}」に閉じていない線があります（端と端の間 {:.2} mm）。",
+                p.name,
+                a.dist(b)
+            ),
+            Some(down(a)),
+        );
+    }
+    if let Some((at, same)) = crossing(lines) {
+        let text = if same {
+            "同じ場所を通る線が 2 本あります。2 度切りになるので、片方を外してください。"
+        } else {
+            "線が交差しています。"
+        };
+        add(
+            Level::Warn,
+            format!("「{}」の{text}", p.name),
+            Some(down(at)),
+        );
+    }
+    // 縮めた結果、なくなった・分かれた線
+    let made = doc.finished(p);
+    for l in p.lines.iter().filter(|l| l.on) {
+        let n = made.iter().filter(|c| c.line == l.id).count();
+        let at = l.path.v.first().map(|v| doc.to_sheet(p).apply(v.p));
+        if n == 0 {
+            add(
+                Level::Warn,
+                format!("「{}」の線が、縮めた幅より細くてなくなりました。", p.name),
+                at,
+            );
+        } else if n > 1 {
+            add(
+                Level::Warn,
+                format!(
+                    "「{}」の線が、広げるか縮めた結果 {n} 本に分かれました。細い部分を確かめてください。",
+                    p.name
+                ),
+                at,
+            );
+        }
+    }
+    // 穴が外形からはみ出していないか
+    let outer: Vec<_> = lines.iter().filter(|l| l.0 == Layer::Outer).collect();
+    for (_, h) in lines.iter().filter(|l| l.0 == Layer::Hole) {
+        if let Some(v) =
+            h.v.iter()
+                .find(|v| !outer.iter().any(|o| o.1.contains(v.p)))
+        {
+            add(
+                Level::Warn,
+                format!("「{}」の穴が、外形の外に出ています。", p.name),
+                Some(down(v.p)),
+            );
+        }
+    }
+}
+
+/// 線が交わる場所を 1 つ探す。2 つめは、同じ場所を重なって通るとき true。
+fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
+    struct S {
+        a: Pt,
+        b: Pt,
+        line: usize,
+        no: usize,
+        count: usize,
+        closed: bool,
+    }
+    let mut all: Vec<S> = Vec::new();
+    for (line, (_, p)) in lines.iter().enumerate() {
+        let f = p.flatten(0.02);
+        let n = f.len();
+        let count = if p.closed { n } else { n - 1 };
+        all.extend((0..count).map(|i| S {
+            a: f[i],
+            b: f[(i + 1) % n],
+            line,
+            no: i,
+            count,
+            closed: p.closed,
+        }));
+    }
+    all.sort_by(|p, q| p.a.x.min(p.b.x).total_cmp(&q.a.x.min(q.b.x)));
+    let mut active: Vec<usize> = Vec::new();
+    let mut twin = None;
+    for i in 0..all.len() {
+        let s = &all[i];
+        let x = s.a.x.min(s.b.x);
+        active.retain(|k| all[*k].a.x.max(all[*k].b.x) >= x - 1e-6);
+        for k in &active {
+            let t = &all[*k];
+            if s.a.y.max(s.b.y) < t.a.y.min(t.b.y) - 1e-6
+                || t.a.y.max(t.b.y) < s.a.y.min(s.b.y) - 1e-6
+            {
+                continue;
+            }
+            let (u, v) = (s.b - s.a, t.b - t.a);
+            if s.line == t.line {
+                let gap = s.no.abs_diff(t.no);
+                if gap <= 1 || (s.closed && gap == s.count - 1) {
+                    continue;
+                }
+            }
+            let d = u.cross(v);
+            if d.abs() < 1e-9 * u.len() * v.len() {
+                // 平行。重なって通る長さがあるか
+                let n = u.unit();
+                if (t.a - s.a).cross(n).abs() < 0.01 && u.len() > 0.0 {
+                    let (p, q) = ((t.a - s.a).dot(n), (t.b - s.a).dot(n));
+                    let shared = p.max(q).min(u.len()) - p.min(q).max(0.0);
+                    if shared > 0.1 {
+                        twin = twin.or(Some(s.a));
+                    }
+                }
+                continue;
+            }
+            let (e, f) = ((t.a - s.a).cross(v) / d, (t.a - s.a).cross(u) / d);
+            let (m, n) = (1e-4 / u.len(), 1e-4 / v.len());
+            if e > m && e < 1.0 - m && f > n && f < 1.0 - n {
+                return Some((s.a.lerp(s.b, e), false));
+            }
+        }
+        active.push(i);
+    }
+    twin.map(|p| (p, true))
+}
+
+/// ファイル名に使えない文字を除く。
+pub fn safe_name(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            if r#"\/:*?"<>|"#.contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let t = t.trim().trim_end_matches('.').to_string();
+    if t.is_empty() { "型紙".into() } else { t }
+}
+
+const CHECKS: &str = "_つないだ後の寸法.csv";
+
+/// 保存するときのファイル名。
+pub fn file_names(job: &Job, base: &str) -> Vec<String> {
+    let base = safe_name(base);
+    let mut names: Vec<String> = job
+        .sheets
+        .iter()
+        .map(|s| format!("{base}{}.dxf", s.suffix))
+        .collect();
+    if !job.checks.is_empty() {
+        names.push(format!("{base}{CHECKS}"));
+    }
+    names
+}
+
+/// つないだ後に測る場所の一覧。Excel で開いても化けないように、先頭に印を付ける。
+pub fn checks_csv(job: &Job) -> String {
+    let mut csv = String::from("\u{feff}部品,測る場所,正しい寸法 (mm)\r\n");
+    for (p, t, v) in &job.checks {
+        // 表計算ソフトは、= などで始まる文字を式として動かしてしまう
+        let formula =
+            p.trim_start().starts_with(['=', '+', '-', '@']) || p.starts_with(['\t', '\r']);
+        let mark = if formula { "'" } else { "" };
+        csv += &format!("\"{mark}{}\",\"{t}\",{v:.2}\r\n", p.replace('"', "\"\""));
+    }
+    csv
+}
+
+/// DXF を保存する。`base` は拡張子を除いたファイル名。途中で失敗しても、書きかけのファイルを残さない。
+pub fn save(
+    job: &Job,
+    dir: &std::path::Path,
+    base: &str,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    if job.blocked() || job.sheets.is_empty() {
+        return Err("直していない問題があるので、DXF を作りませんでした。".into());
+    }
+    let paths: Vec<_> = file_names(job, base)
+        .into_iter()
+        .map(|n| dir.join(n))
+        .collect();
+    for (s, path) in job.sheets.iter().zip(&paths) {
+        crate::store::write_file(path, write(&s.shapes).as_bytes())?;
+    }
+    if !job.checks.is_empty() {
+        crate::store::write_file(&paths[paths.len() - 1], checks_csv(job).as_bytes())?;
+    }
+    Ok(paths)
+}
+
+/// 寸法を確かめる四角。ファイル名で、大きさと補正の有無を示す。
+pub fn test_square(size: f64, m: Option<&Material>) -> (String, String) {
+    let (kx, ky) = m.map_or((1.0, 1.0), |m| (m.x, m.y));
+    let p = Path::rect(Rect::new(pt(0.0, 0.0), pt(size * kx, size * ky)));
+    let name = match m {
+        Some(m) if (kx, ky) != (1.0, 1.0) => format!(
+            "確認用の四角_{size:.0}mm_補正あり_{}.dxf",
+            safe_name(&m.name)
+        ),
+        _ => format!("確認用の四角_{size:.0}mm_補正なし.dxf"),
+    };
+    (name, write(&[(Layer::Outer, p)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cut::Joint;
+    use crate::cut::Split;
+    use crate::doc::Label;
+    use crate::doc::tests::photo;
+    use std::sync::Arc;
+
+    fn opt() -> Options {
+        Options {
+            parts: vec![],
+            range: (1500.0, 1200.0),
+            min_len: 0.5,
+            material: Material::plain(),
+        }
+    }
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> (Path, bool) {
+        (Path::rect(Rect::new(pt(x, y), pt(x + w, y + h))), true)
+    }
+    fn texts(j: &Job) -> String {
+        j.issues
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn 縮尺を決めずに出力すると止まり_ファイルを作らない() {
+        // T8 の前半
+        let mut d = Doc::default();
+        let (s, p) = d.add_image("写真", photo(200.0), None);
+        d.trace(p).unwrap();
+        let j = prepare(&d, &opt());
+        assert!(j.blocked() && texts(&j).contains("実寸が決まっていません"));
+        let dir = std::env::temp_dir().join("katagami_t8");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(save(&j, &dir, "型紙").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        d.scale_source(s, pt(200.0, 250.0), pt(400.0, 250.0), 50.0)
+            .unwrap();
+        let j = prepare(&d, &opt());
+        assert!(!j.blocked() && j.issues.is_empty(), "{}", texts(&j));
+        // T1: 画像の円が、実寸の円になる
+        let b = j.sheets[0].shapes[0].1.bounds().unwrap();
+        assert!((b.w() - 50.0).abs() < 0.1 && (b.h() - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn カット範囲を超えると知らせるが_出力はできる() {
+        // T8 の後半
+        let mut d = Doc::default();
+        d.add_lines("大きい型紙", vec![rect(0.0, 0.0, 1800.0, 1200.0)], true)
+            .unwrap();
+        let j = prepare(&d, &opt());
+        assert!(
+            !j.blocked() && texts(&j).contains("カット範囲（1500 × 1200 mm）からはみ出し"),
+            "{}",
+            texts(&j)
+        );
+        // 範囲は左下から始まる。右下に置いた小さい型紙も、はみ出しになる
+        let mut d = Doc::default();
+        d.add_lines("右", vec![rect(1600.0, 1000.0, 100.0, 100.0)], true)
+            .unwrap();
+        assert!(texts(&prepare(&d, &opt())).contains("緑の枠の中へ"));
+    }
+
+    #[test]
+    fn 上下が逆にならずに_dxf_になる() {
+        let mut d = Doc::default();
+        // 画面で左上に角がある三角形
+        let t = Path::poly([pt(10.0, 1100.0), pt(60.0, 1100.0), pt(10.0, 1180.0)], true);
+        d.add_lines("三角", vec![(t, true)], true).unwrap();
+        let j = prepare(&d, &opt());
+        let r = crate::dxf::read(write(&j.sheets[0].shapes).as_bytes(), None).unwrap();
+        // シートの下端が y = 0。画面で上の辺が、DXF でも上に来る
+        assert!(r.paths[0].contains(pt(40.0, 90.0)) && !r.paths[0].contains(pt(40.0, 30.0)));
+    }
+
+    #[test]
+    fn 分割した型紙は_番号の付いたファイルになる() {
+        let mut d = Doc::default();
+        let id = d
+            .add_lines("型紙", vec![rect(0.0, 0.0, 1800.0, 1200.0)], true)
+            .unwrap();
+        d.part_mut(id).unwrap().split = Some(Split {
+            x: vec![Joint {
+                at: 900.0,
+                overlap: 30.0,
+                marks: vec![],
+            }],
+            y: vec![],
+            paper: (1500.0, 1200.0),
+            mark_len: 5.0,
+            mark_count: 2,
+            mark_inset: 10.0,
+        });
+        let j = prepare(&d, &opt());
+        assert!(j.issues.is_empty(), "{}", texts(&j));
+        let dir = std::env::temp_dir().join("katagami_split_日本語");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = save(&j, &dir, "型紙").unwrap();
+        let names: Vec<_> = files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "型紙_1of2.dxf",
+                "型紙_2of2.dxf",
+                "型紙_つないだ後の寸法.csv"
+            ]
+        );
+        let r = crate::dxf::read(&std::fs::read(&files[0]).unwrap(), None).unwrap();
+        let b = r
+            .paths
+            .iter()
+            .filter_map(|p| p.bounds())
+            .reduce(Rect::union)
+            .unwrap();
+        assert!((b.w() - 915.0).abs() < 1e-6 && b.min.dist(pt(0.0, 0.0)) < 1e-6);
+        // 元の形を直すと、片にも反映する。解除すると 1 枚に戻る
+        d.resize(id, Some(1700.0), None, false).unwrap();
+        let j = prepare(&d, &opt());
+        assert_eq!(j.checks[0].2, 1700.0);
+        d.part_mut(id).unwrap().split = None;
+        assert_eq!(prepare(&d, &opt()).sheets.len(), 1);
+    }
+
+    #[test]
+    fn 実測補正を掛けて出力する() {
+        let mut d = Doc::default();
+        d.add_lines(
+            "四角",
+            vec![
+                rect(0.0, 1000.0, 200.0, 100.0),
+                (Path::circle(pt(100.0, 1050.0), 20.0), true),
+            ],
+            true,
+        )
+        .unwrap();
+        let mut o = opt();
+        // 100 mm の四角が、横 99.8・縦 100.1 に切れたとき
+        o.material = Material::plain()
+            .measured("紙", (100.0, 100.0), (99.8, 100.1))
+            .unwrap();
+        let j = prepare(&d, &o);
+        let b = j.sheets[0].shapes[0].1.bounds().unwrap();
+        assert!(
+            (b.w() - 200.0 * 100.0 / 99.8).abs() < 1e-6
+                && (b.h() - 100.0 * 100.0 / 100.1).abs() < 1e-6
+        );
+        assert!(
+            Material::plain()
+                .measured("紙", (100.0, 100.0), (60.0, 100.0))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn 名札は専用のレイヤーに入り_出さない設定では含まれない() {
+        // T19・T16 の後半
+        let mut d = Doc::default();
+        let id = d
+            .add_lines("箱", vec![rect(100.0, 900.0, 200.0, 150.0)], true)
+            .unwrap();
+        d.part_mut(id).unwrap().label = Some(Label {
+            text: "仕切り A".into(),
+            height: 15.0,
+            at: pt(0.0, 0.0),
+            direction: true,
+            output: true,
+        });
+        let labels = |d: &Doc| -> Vec<Path> {
+            prepare(d, &opt()).sheets[0]
+                .shapes
+                .iter()
+                .filter(|s| s.0 == Layer::Label)
+                .map(|s| s.1.clone())
+                .collect()
+        };
+        let before = labels(&d);
+        assert!(before.len() > 8);
+        let b = before
+            .iter()
+            .filter_map(|p| p.bounds())
+            .reduce(Rect::union)
+            .unwrap();
+        assert!(
+            Rect::new(pt(100.0, 150.0), pt(300.0, 300.0)).contains_rect(&b),
+            "{b:?}"
+        );
+        // 部品を左右反転しても、文字は同じ形のまま
+        d.part_mut(id).unwrap().flip_x = true;
+        assert_eq!(labels(&d), before);
+        d.part_mut(id).unwrap().label.as_mut().unwrap().output = false;
+        assert!(labels(&d).is_empty());
+        assert!(!write(&prepare(&d, &opt()).sheets[0].shapes).contains("  8\r\nLABEL"));
+    }
+
+    #[test]
+    fn 線の問題を見つける() {
+        let find = |paths: Vec<Path>, word: &str| {
+            let mut d = Doc::default();
+            let id = d
+                .add_lines("形", paths.into_iter().map(|p| (p, true)).collect(), true)
+                .unwrap();
+            Arc::make_mut(&mut d.part_mut(id).unwrap().lines)
+                .iter_mut()
+                .for_each(|l| l.on = true);
+            let j = prepare(&d, &opt());
+            assert!(texts(&j).contains(word), "{word} が無い: {}", texts(&j));
+            assert!(j.issues.iter().all(|i| i.at.is_some()));
+        };
+        let sq = |x: f64, y: f64| rect(x, y, 100.0, 100.0).0;
+        find(
+            vec![Path::poly(
+                [pt(0.0, 1000.0), pt(100.0, 1000.0), pt(100.0, 1100.0)],
+                false,
+            )],
+            "閉じていない線",
+        );
+        find(
+            vec![Path::poly(
+                [
+                    pt(0.0, 1000.0),
+                    pt(100.0, 1100.0),
+                    pt(100.0, 1000.0),
+                    pt(0.0, 1100.0),
+                ],
+                true,
+            )],
+            "線が交差",
+        );
+        find(vec![sq(0.0, 1000.0), sq(50.0, 1050.0)], "線が交差");
+        find(vec![sq(0.0, 1000.0), sq(0.0, 1000.0)], "同じ場所を通る線");
+        find(
+            vec![Path::poly(
+                [
+                    pt(0.0, 1000.0),
+                    pt(50.0, 1000.0),
+                    pt(50.0, 1010.0),
+                    pt(50.3, 1010.0),
+                    pt(50.3, 1050.0),
+                    pt(0.0, 1050.0),
+                ],
+                true,
+            )],
+            "短い線が 1 本",
+        );
+        // 問題のない形では、何も言わない
+        let mut d = Doc::default();
+        d.add_lines(
+            "形",
+            vec![
+                (sq(0.0, 1000.0), true),
+                (Path::circle(pt(50.0, 1050.0), 20.0), true),
+            ],
+            true,
+        )
+        .unwrap();
+        assert!(prepare(&d, &opt()).issues.is_empty());
+    }
+
+    #[test]
+    fn 部品どうしの重なりと_縮めて消えた線を知らせる() {
+        let mut d = Doc::default();
+        d.add_lines("左", vec![rect(0.0, 1000.0, 100.0, 100.0)], true)
+            .unwrap();
+        let b = d
+            .add_lines("右", vec![rect(105.0, 1000.0, 100.0, 100.0)], true)
+            .unwrap();
+        assert!(prepare(&d, &opt()).issues.is_empty());
+        d.part_mut(b).unwrap().finish.outer = 10.0;
+        assert!(texts(&prepare(&d, &opt())).contains("重なっています"));
+        d.part_mut(b).unwrap().finish.outer = -60.0;
+        assert!(texts(&prepare(&d, &opt())).contains("なくなりました"));
+    }
+
+    #[test]
+    fn 細かい曲線を出しても_短い線がなく閉じている() {
+        // T10
+        let mut d = Doc::default();
+        let p: Vec<Pt> = (0..20_000)
+            .map(|i| {
+                let a = i as f64 / 20_000.0 * std::f64::consts::TAU;
+                let r = 100.0 + 4.0 * (a * 24.0).sin();
+                pt(200.0 + r * a.cos(), 1000.0 + r * a.sin())
+            })
+            .collect();
+        d.add_lines(
+            "歯車",
+            vec![(Path::poly(p.iter().copied(), true), true)],
+            true,
+        )
+        .unwrap();
+        let j = prepare(&d, &opt());
+        assert!(j.issues.is_empty(), "{}", texts(&j));
+        let out = &j.sheets[0].shapes[0].1;
+        assert!(out.closed && out.segs().all(|s| s.len() >= 0.5));
+        assert!(p.iter().all(|q| out.dist(pt(q.x, 1200.0 - q.y)) <= 0.06));
+    }
+
+    #[test]
+    fn 一覧の部品名は_表計算ソフトで式にならない() {
+        let row = |name: &str| {
+            let job = Job {
+                checks: vec![(name.into(), "幅".into(), 10.0)],
+                ..Job::default()
+            };
+            checks_csv(&job).lines().nth(1).unwrap().to_string()
+        };
+        assert_eq!(row("=1+\"a\""), "\"'=1+\"\"a\"\"\",\"幅\",10.00");
+        assert_eq!(row(" @x"), "\"' @x\",\"幅\",10.00");
+        assert_eq!(row("型紙-1"), "\"型紙-1\",\"幅\",10.00");
+    }
+
+    #[test]
+    fn 確認用の四角は_大きさと補正の有無が名前で分かる() {
+        assert_eq!(
+            test_square(500.0, None).0,
+            "確認用の四角_500mm_補正なし.dxf"
+        );
+        let m = Material {
+            name: "紙:0.3".into(),
+            x: 1.001,
+            y: 0.999,
+        };
+        let (name, text) = test_square(1000.0, Some(&m));
+        assert_eq!(name, "確認用の四角_1000mm_補正あり_紙_0.3.dxf");
+        let b = crate::dxf::read(text.as_bytes(), None).unwrap().paths[0]
+            .bounds()
+            .unwrap();
+        assert!((b.w() - 1001.0).abs() < 1e-6 && (b.h() - 999.0).abs() < 1e-6);
+    }
+}

@@ -1,0 +1,222 @@
+// 画面と Rust の間でやり取りする型。
+
+export enum Step { import, correct, arrange, shape, output }
+
+export enum Tool {
+    select, crop-rect, crop-poly, crop-free,
+    lines, points, rect, circle, poly, polyline, measure,
+    tilt, paint, erase,
+}
+
+export enum Dialog { none, pdf, dxf-unit, lens, material, machine, about, confirm, restore }
+
+export enum Cmd {
+    // 共通
+    open-files, open-work, paste, save, save-as, undo, redo, delete, select-all, cancel, enter,
+    fit, fit-selected, zoom-in, zoom-out, close-dialog, about,
+    select-source, select-part, place-source, delete-source,
+    // 取り込み
+    pdf-page, pdf-lines, pdf-images, pdf-whole, pdf-real, dxf-unit,
+    // 補正
+    auto, invert, flatten, mask, clear-strokes, tilt-paper, tilt-apply, tilt-clear,
+    lens-choose, lens-dialog, lens-photos, lens-sheet, lens-delete,
+    // 切り抜き・配置
+    duplicate, flip-x, flip-y, flip-copy, turn-left, turn-right, arrange,
+    align-left, align-center, align-right, align-top, align-middle, align-bottom, frame-to-line,
+    // 外形・寸法
+    trace, trace-all, holes, round, lock, follow-global,
+    measure-all, measure-source, measure-part,
+    line-on, line-off, line-kind, smooth, tidy, put-rect, put-circle,
+    label, label-direction, label-output,
+    // 点検・出力
+    split-on, split-off, paper, suggest, equal, joint-x, joint-y, joint-delete, checks-save,
+    go-issue, only-selected, export, square-size, square-adjust, square-save,
+    material-choose, material-dialog, material-save, material-delete, machine-dialog, reset-settings,
+    // 確かめの返事
+    answer-save, answer-discard, restore-open, restore-drop,
+}
+
+export enum Field {
+    threshold, spot, fill, brush, tilt-w, tilt-h,
+    pos-x, pos-y, rot, name, width, height, line-w, line-h, measure, outer, hole,
+    smooth, tidy, shape-w, shape-h, shape-d,
+    label-text, label-height, label-x, label-y,
+    paper-w, paper-h, overlap, mark-len, mark-count, mark-inset, cols, rows,
+    joint-at, joint-overlap, joint-marks,
+    range-w, range-h, sheet-w, sheet-h, min-len,
+    material-name, want-w, want-h, got-w, got-h,
+    pdf-ratio, pdf-dpi, lens-name,
+}
+
+export struct Item {
+    id: int,
+    name: string,
+    note: string,
+    selected: bool,
+    alert: bool,
+}
+
+export struct JointRow {
+    title: string,
+    at: string,
+    overlap: string,
+    marks: string,
+}
+
+export struct State {
+    title: string,
+    step: Step,
+    tool: Tool,
+    dialog: Dialog,
+    can-undo: bool,
+    can-redo: bool,
+    busy: string,
+    message: string,
+    alert: bool,
+    hint: string,
+    scale-text: string,
+    scale-ok: bool,
+    zoom: string,
+    size-text: string,
+
+    // 選んでいる画像
+    has-image: bool,
+    image-name: string,
+    image-info: string,
+    threshold: float,
+    auto: bool,
+    invert: bool,
+    flatten: bool,
+    spot: string,
+    fill: string,
+    mask: bool,
+    strokes: int,
+    brush: string,
+    tilt-w: string,
+    tilt-h: string,
+    tilt-on: bool,
+    tilt-count: int,
+    lens-index: int,
+    lens-note: string,
+
+    // 選んでいる部品
+    part-count: int,
+    has-picture: bool,
+    is-crop: bool,
+    name: string,
+    pos-x: string,
+    pos-y: string,
+    rot: string,
+    width: string,
+    height: string,
+    lock: bool,
+    own: bool,
+    decided: bool,
+    holes: bool,
+    round: bool,
+    outer: string,
+    hole: string,
+    line-count: int,
+    line-total: int,
+    line-w: string,
+    line-h: string,
+    line-info: string,
+    measure: string,
+    measure-now: string,
+    measure-ready: bool,
+    smooth: string,
+    tidy: string,
+    shape-w: string,
+    shape-h: string,
+    shape-d: string,
+    label: bool,
+    label-text: string,
+    label-height: string,
+    label-x: string,
+    label-y: string,
+    label-direction: bool,
+    label-output: bool,
+
+    // 分割と出力
+    split: bool,
+    paper-w: string,
+    paper-h: string,
+    overlap: string,
+    mark-len: string,
+    mark-count: string,
+    mark-inset: string,
+    cols: string,
+    rows: string,
+    split-info: string,
+    blocked: bool,
+    issue-title: string,
+    only-selected: bool,
+    square-index: int,
+    square-adjust: bool,
+    material-index: int,
+    material-info: string,
+    range-w: string,
+    range-h: string,
+    sheet-w: string,
+    sheet-h: string,
+    min-len: string,
+
+    // 小窓
+    material-name: string,
+    want-w: string,
+    want-h: string,
+    got-w: string,
+    got-h: string,
+    pdf-title: string,
+    pdf-kind: string,
+    pdf-has-lines: bool,
+    pdf-has-images: bool,
+    pdf-ratio: string,
+    pdf-dpi: string,
+    pdf-real: bool,
+    lens-name: string,
+    lens-result: string,
+    dialog-text: string,
+}
+
+export global App {
+    in property <State> s;
+    in property <[Item]> sources;
+    in property <[Item]> parts;
+    in property <[Item]> issues;
+    in property <[Item]> pages;
+    in property <[Item]> checks;
+    in property <[JointRow]> joints;
+    in property <[string]> lenses;
+    in property <[string]> materials;
+    in property <[string]> saved-lenses;
+    in property <string> notices;
+    in property <string> version;
+    in property <image> canvas;
+    in property <image> page;
+    // 文字の欄に入力している間は 1 以上
+    in-out property <int> typing: 0;
+    // 打っている途中で、まだ渡していない値
+    in-out property <bool> pending: false;
+    in-out property <Field> pending-field;
+    in-out property <int> pending-row;
+    in-out property <string> pending-text;
+    public function flush() {
+        if (root.pending) {
+            root.pending = false;
+            root.set(root.pending-field, root.pending-row, root.pending-text);
+        }
+    }
+
+    callback run(Cmd, int);
+    callback go(Step);
+    callback pick(Tool);
+    callback set(Field, int, string);
+    callback resized(length, length);
+    callback down(length, length, int, bool, bool);
+    callback moved(length, length, bool);
+    callback up(length, length);
+    callback wheel(length, length, length);
+    callback key(string, bool, bool) -> bool;
+    callback paste-key(bool) -> bool;
+}

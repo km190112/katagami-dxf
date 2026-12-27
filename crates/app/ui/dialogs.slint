@@ -1,0 +1,195 @@
+// 小窓。
+import { ScrollView, AboutSlint, TextEdit } from "std-widgets.slint";
+import { App, Cmd, Field, Dialog } from "types.slint";
+import { Look, Note, Section, Entry, Num, Do, Check, Row } from "parts.slint";
+
+component Card inherits Rectangle {
+    in property <string> title;
+    in property <length> w: 440px;
+    in property <string> close: "閉じる";
+    Rectangle {
+        width: min(root.w, root.width - 40px);
+        height: min(body.preferred-height, root.height - 40px);
+        border-radius: 10px;
+        background: Look.card;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000050;
+        clip: true;
+        body := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text { text: root.title; font-size: 18px; font-weight: 700; color: Look.ink; wrap: word-wrap; }
+            @children
+            HorizontalLayout {
+                alignment: end;
+                Do { text: root.close; cmd: Cmd.close-dialog; min-width: 100px; }
+            }
+        }
+    }
+}
+
+component PdfDialog inherits Card {
+    title: "PDF から取り込む";
+    w: 780px;
+    close: "やめる";
+    Note { text: App.s.pdf-title; }
+    HorizontalLayout {
+        spacing: 14px;
+        height: 330px;
+        ScrollView {
+            width: 230px;
+            VerticalLayout {
+                alignment: start;
+                for p[n] in App.pages: Row { item: p; clicked => { App.run(Cmd.pdf-page, n); } }
+            }
+        }
+        Rectangle {
+            background: #e2e6ec;
+            Image { width: parent.width - 12px; height: parent.height - 12px; source: App.page; image-fit: contain; }
+        }
+    }
+    Note { text: "このページの中身: " + App.s.pdf-kind; }
+    HorizontalLayout {
+        spacing: 14px;
+        Num { label: "図面の縮尺（1:2 など）"; unit: ""; value: App.s.pdf-ratio; field: Field.pdf-ratio; }
+        Num { label: "画像にするときの細かさ"; unit: "dpi"; value: App.s.pdf-dpi; field: Field.pdf-dpi; }
+    }
+    Check { text: "画像も、図面の縮尺で実寸にする（外すと、後で縮尺を決める）"; on: App.s.pdf-real; cmd: Cmd.pdf-real; }
+    HorizontalLayout {
+        spacing: 8px;
+        Do { text: "線を取り込む"; primary: App.s.pdf-has-lines; enabled: App.s.pdf-has-lines; cmd: Cmd.pdf-lines; }
+        Do { text: "中の画像を取り出す"; primary: !App.s.pdf-has-lines && App.s.pdf-has-images; enabled: App.s.pdf-has-images; cmd: Cmd.pdf-images; }
+        Do { text: "ページ全体を画像にする"; cmd: Cmd.pdf-whole; }
+    }
+    if App.s.message != "" && App.s.alert: Text { text: App.s.message; color: Look.bad; wrap: word-wrap; }
+}
+
+component UnitDialog inherits Card {
+    title: "長さの単位を選んでください";
+    close: "やめる";
+    Text { text: App.s.dialog-text; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 6px;
+        Do { text: "mm"; primary: true; cmd: Cmd.dxf-unit; n: 0; }
+        Do { text: "cm"; cmd: Cmd.dxf-unit; n: 1; }
+        Do { text: "m"; cmd: Cmd.dxf-unit; n: 2; }
+        Do { text: "インチ"; cmd: Cmd.dxf-unit; n: 3; }
+    }
+}
+
+component LensDialog inherits Card {
+    title: "レンズの設定を作る";
+    w: 560px;
+    Note { text: "カメラと倍率（ズーム）の組ごとに、1 つ作ります。\n1. 格子を実寸（100%）で印刷し、平らな板に貼る\n2. 型紙を撮るときと同じ倍率で、角度を変えて 10 枚ほど撮る。格子が画面の端まで入るようにする\n3. 写真をまとめて選ぶ"; }
+    HorizontalLayout {
+        spacing: 8px;
+        Do { text: "A4 の格子を PDF で保存…"; cmd: Cmd.lens-sheet; n: 0; }
+        Do { text: "A3 の格子を PDF で保存…"; cmd: Cmd.lens-sheet; n: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: "設定の名前"; vertical-alignment: center; }
+        Entry { horizontal-stretch: 1; number: false; value: App.s.lens-name; field: Field.lens-name; hint: "例: スマホ 1 倍"; }
+    }
+    Do { text: "格子の写真を選んで計算する…"; primary: true; cmd: Cmd.lens-photos; enabled: App.s.busy == ""; }
+    if App.s.busy != "": Text { text: App.s.busy; color: Look.main; }
+    if App.s.lens-result != "": Text { text: App.s.lens-result; wrap: word-wrap; }
+    if App.saved-lenses.length > 0: Text { text: "保存した設定"; font-weight: 600; }
+    for l[n] in App.saved-lenses: HorizontalLayout {
+        Text { text: l; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        Do { text: "消す"; cmd: Cmd.lens-delete; n: n; horizontal-stretch: 0; }
+    }
+}
+
+component MaterialDialog inherits Card {
+    title: "実測値から補正を作る";
+    w: 480px;
+    close: "やめる";
+    Note { text: "寸法を確かめる四角を切り、縦と横を測って入れます。今選んでいる補正「" + App.materials[App.s.material-index] + "」で切った四角を測ってください。"; }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: "材料の名前"; vertical-alignment: center; }
+        Entry { horizontal-stretch: 1; number: false; value: App.s.material-name; field: Field.material-name; hint: "例: 薄紙 0.3 mm"; }
+    }
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            spacing: 7px;
+            Text { text: "正しい寸法"; font-weight: 600; }
+            Num { label: "横"; value: App.s.want-w; field: Field.want-w; }
+            Num { label: "縦"; value: App.s.want-h; field: Field.want-h; }
+        }
+        VerticalLayout {
+            spacing: 7px;
+            Text { text: "測った寸法"; font-weight: 600; }
+            Num { label: "横"; value: App.s.got-w; field: Field.got-w; }
+            Num { label: "縦"; value: App.s.got-h; field: Field.got-h; }
+        }
+    }
+    if App.s.message != "" && App.s.alert: Text { text: App.s.message; color: Look.bad; wrap: word-wrap; }
+    Do { text: "補正を保存する"; primary: true; cmd: Cmd.material-save; }
+}
+
+component MachineDialog inherits Card {
+    title: "機械の設定";
+    Note { text: "機械が切れる範囲を入れます。作業シートには、左下から緑の枠で出ます。"; }
+    Num { label: "カット範囲の幅"; value: App.s.range-w; field: Field.range-w; }
+    Num { label: "カット範囲の高さ"; value: App.s.range-h; field: Field.range-h; }
+    Num { label: "作業シートの幅"; value: App.s.sheet-w; field: Field.sheet-w; }
+    Num { label: "作業シートの高さ"; value: App.s.sheet-h; field: Field.sheet-h; }
+    Num { label: "これより短い線を作らない"; value: App.s.min-len; field: Field.min-len; }
+    Do { text: "設定を初期値に戻す"; cmd: Cmd.reset-settings; }
+}
+
+component AboutDialog inherits Card {
+    title: "このソフトについて";
+    w: 640px;
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 6px;
+            Text { text: "型紙DXF " + App.version; font-size: 15px; font-weight: 600; }
+            Note { text: "写真・PDF・DXF から、実寸の型紙 DXF を作ります。ライセンスは MIT です。無保証です。切る前に、必ず寸法を確かめてください。"; }
+            Note { text: "写真や図面を、外部へ送ることはありません。"; }
+        }
+        AboutSlint { width: 190px; }
+    }
+    Text { text: "使っている部品とライセンス"; font-weight: 600; }
+    TextEdit { height: 230px; read-only: true; text: App.notices; font-size: 12px; }
+}
+
+component ConfirmDialog inherits Card {
+    title: "作業を保存しますか";
+    close: "やめる";
+    Text { text: "保存していない作業があります。保存しないで続けると、失われます。"; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 8px;
+        Do { text: "保存して続ける"; primary: true; cmd: Cmd.answer-save; }
+        Do { text: "保存しないで続ける"; cmd: Cmd.answer-discard; }
+    }
+}
+
+component RestoreDialog inherits Card {
+    title: "前の作業が残っています";
+    close: "後で決める";
+    Text { text: App.s.dialog-text; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 8px;
+        Do { text: "開く"; primary: true; cmd: Cmd.restore-open; }
+        Do { text: "残っている作業を捨てる"; cmd: Cmd.restore-drop; }
+    }
+}
+
+export component Dialogs inherits Rectangle {
+    background: #10182899;
+    TouchArea { }
+    if App.s.dialog == Dialog.pdf: PdfDialog { }
+    if App.s.dialog == Dialog.dxf-unit: UnitDialog { }
+    if App.s.dialog == Dialog.lens: LensDialog { }
+    if App.s.dialog == Dialog.material: MaterialDialog { }
+    if App.s.dialog == Dialog.machine: MachineDialog { }
+    if App.s.dialog == Dialog.about: AboutDialog { }
+    if App.s.dialog == Dialog.confirm: ConfirmDialog { }
+    if App.s.dialog == Dialog.restore: RestoreDialog { }
+}

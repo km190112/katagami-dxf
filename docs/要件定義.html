@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>型紙DXF作成ソフト 要件定義</title>
+<style>
+:root{--bg:#f7f8f8;--panel:#fff;--ink:#1d2628;--sub:#566367;--line:#d3dadc;--cut:#c2331f;--fill:#e9eff0;--mark:#fbeae6;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#141a1c;--panel:#1c2427;--ink:#e6ecee;--sub:#a3b0b4;--line:#38454a;--cut:#ff8a73;--fill:#263135;--mark:#3a2521;color-scheme:dark}}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 "BIZ UDPGothic","Yu Gothic UI","Hiragino Sans","Noto Sans JP",sans-serif}
+main{max-width:1000px;margin:0 auto;padding:40px 20px 80px}
+h1{font-size:30px;line-height:1.35;margin:0 0 8px}
+h2{font-size:22px;line-height:1.4;margin:56px 0 12px;padding-top:14px;border-top:2px solid var(--ink)}
+h3{font-size:17px;margin:32px 0 8px}
+h4{font-size:15px;margin:20px 0 8px}
+p{max-width:46em;margin:0 0 14px}
+ul,ol{max-width:46em;padding-left:1.4em;margin:0 0 14px}
+li{margin:4px 0}
+a{color:inherit;text-underline-offset:3px}
+.sub{color:var(--sub);font-size:14px}
+.toc{columns:2;list-style-position:inside;padding:0;margin:20px 0 0;font-size:15px}
+.scroll{overflow-x:auto;margin:0 0 16px;border:1px solid var(--line);background:var(--panel)}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:14.5px;line-height:1.6}
+th,td{text-align:left;vertical-align:top;padding:9px 12px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{background:var(--fill);font-weight:700;white-space:nowrap}
+td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
+td:first-child{white-space:nowrap}
+.warn{background:var(--mark);padding:14px 18px;margin:0 0 16px;max-width:none}
+.warn p:last-child{margin-bottom:0}
+figure{margin:0 0 16px}
+figure .scroll{padding:16px;margin-bottom:8px}
+svg{display:block;width:100%;min-width:700px;height:auto;color:var(--ink)}
+svg text{font-size:14px;fill:currentColor}
+svg .s{font-size:12px;fill:var(--sub)}
+svg .b{fill:var(--fill);stroke:currentColor;stroke-width:1.2}
+svg .c{fill:var(--mark);stroke:var(--cut);stroke-width:1.6}
+svg .o{fill:none;stroke:var(--sub);stroke-dasharray:5 4}
+svg .a{fill:none;stroke:currentColor;stroke-width:1.4}
+svg .r{fill:none;stroke:var(--cut);stroke-width:1.4;stroke-dasharray:5 4}
+figcaption{color:var(--sub);font-size:14px}
+.new{color:var(--cut);font-weight:700}
+@media (max-width:600px){.toc{columns:1}h1{font-size:25px}main{padding-top:24px}}
+</style>
+</head>
+<body>
+<main>
+<h1>型紙DXF作成ソフト 要件定義</h1>
+<p>写真・画像・PDF から切りたい形を取り出し、実寸の DXF にしてカッティングプロッタへ渡すソフトの要件です。</p>
+<p class="sub">版 1.3（2026-12-27）　状態: <b>確定</b>。以後の変更は版を上げる　名前 katagami-dxf は仮</p>
+<ol class="toc">
+<li><a href="#s1">目的と範囲</a></li><li><a href="#s2">業務の流れ</a></li><li><a href="#s3">言葉の決まり</a></li><li><a href="#s4">機能要件</a></li><li><a href="#s5">寸法と精度</a></li><li><a href="#s6">画面</a></li><li><a href="#s7">非機能要件</a></li><li><a href="#s8">受け入れの確認</a></li><li><a href="#s9">作る順番</a></li><li><a href="#s10">技術とライセンス</a></li><li><a href="#s11">決定事項</a></li>
+</ol>
+
+<h2 id="s1">1. 目的と範囲</h2>
+<div class="scroll"><table>
+<tr><th>項目</th><th>内容</th></tr>
+<tr><td>使う人</td><td>作者本人。完成後はソースを公開し、誰でも使えるようにする。販売はしない</td></tr>
+<tr><td>切る物</td><td>薄い紙: 厚み 0.5 mm 以下、最大 1800 × 1200 mm。小さい型紙も多い。誤差の目標 ±0.3 mm<br>スポンジ: 厚み 20 mm 以下。分割しない。誤差の目標 ±1 mm</td></tr>
+<tr><td>受け持つ範囲</td><td>画像の取り込みから、DXF をカッティングプロッタの制御ソフトへ渡すまで。紙の型紙の分割も含む</td></tr>
+<tr><td>受け持たない範囲</td><td>プロッタの直接制御、カット圧・速度・刃の補正、立体の 3D 計測、材料への自動割り付け、日本語以外の画面</td></tr>
+</table></div>
+
+<h2 id="s2">2. 業務の流れ</h2>
+<h3>入力から出力まで</h3>
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 860 934" role="img" aria-label="写真、画像、PDFの4種類の入力が作業シートに集まり、外形認識、寸法合わせ、仕上げ、分割、点検を経てDXFになり、カッティングプロッタで試し切りと実測をしてから本番のカットに進み、分割した型紙は印でつなぐ流れ">
+<defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g text-anchor="middle">
+<text x="50" y="50">入力</text>
+<rect class="b" x="110" y="20" width="150" height="52"/><text x="185" y="42">写真</text><text class="s" x="185" y="61">カメラ・スマートフォン</text>
+<rect class="b" x="280" y="20" width="150" height="52"/><text x="355" y="42">画像・貼り付け</text><text class="s" x="355" y="61">画面キャプチャなど</text>
+<rect class="b" x="450" y="20" width="150" height="52"/><text x="525" y="42">PDF の中の画像</text><text class="s" x="525" y="61">スキャンも同じ</text>
+<rect class="b" x="620" y="20" width="150" height="52"/><text x="695" y="42">PDF の中の線・DXF</text><text class="s" x="695" y="61">CAD などの図面</text>
+
+<text x="50" y="148">補正</text>
+<rect class="b" x="110" y="118" width="150" height="52"/><text x="185" y="140">レンズ補正</text><text class="s" x="185" y="159">続けて傾き補正</text>
+<rect class="b" x="110" y="216" width="490" height="52"/><text x="355" y="238">切り抜いて、1 枚の作業シートに並べる</text><text class="s" x="355" y="257">画像は何枚でも。縮尺は画像ごとに持つ</text>
+<text x="50" y="246">配置</text>
+<rect class="b" x="110" y="314" width="490" height="52"/><text x="355" y="336">2値化 → 外形認識 → 線の手直し</text><text class="s" x="355" y="355">選んだ画像だけ、または全部まとめて</text>
+<text x="50" y="344">外形</text>
+<rect class="b" x="620" y="314" width="150" height="52"/><text x="695" y="336">要る線を選ぶ</text><text class="s" x="695" y="355">2値化は不要</text>
+
+<text x="50" y="442">寸法</text>
+<rect class="c" x="110" y="412" width="660" height="52"/><text x="440" y="434">実寸を mm で決める（全体・個別）</text><text class="s" x="440" y="453">決まるまで DXF は出せない</text>
+<text x="50" y="526">仕上げ</text>
+<rect class="b" x="110" y="496" width="660" height="52"/><text x="440" y="518">広げる・縮める、穴、名前と向きを決める</text><text class="s" x="440" y="537">寸法が決まった後に行う</text>
+<text x="50" y="610">分割</text>
+<rect class="b" x="110" y="580" width="660" height="52"/><text x="440" y="602">分ける位置と重ね幅を入れ、合わせ印を付ける</text><text class="s" x="440" y="621">1 枚で切るときは飛ばす</text>
+<text x="50" y="694">点検</text>
+<rect class="b" x="110" y="664" width="660" height="52"/><text x="440" y="686">線の切れ・重なり・短すぎる線・大きさを確かめる</text><text class="s" x="440" y="705">問題の場所を画面で示す</text>
+<text x="50" y="778">出力</text>
+<rect class="c" x="110" y="748" width="660" height="44"/><text x="440" y="775">DXF（実寸・mm）</text>
+
+<rect class="o" x="100" y="826" width="680" height="96"/>
+<text x="50" y="878">カット</text>
+<text class="s" x="440" y="845">ここから先はカッティングプロッタ側の作業</text>
+<rect class="b" x="110" y="858" width="190" height="50"/><text x="205" y="888">制御ソフトで読む（mm）</text>
+<rect class="b" x="345" y="858" width="190" height="50"/><text x="440" y="888">試し切りして実測</text>
+<rect class="b" x="580" y="858" width="190" height="50"/><text x="675" y="879">本番のカット</text><text class="s" x="675" y="897">分割したら印でつなぐ</text>
+</g>
+<g class="a" marker-end="url(#m)">
+<path marker-end="url(#m)" d="M185 72V116"/><path marker-end="url(#m)" d="M185 170V214"/><path marker-end="url(#m)" d="M355 72V214"/><path marker-end="url(#m)" d="M525 72V214"/><path marker-end="url(#m)" d="M695 72V312"/>
+<path marker-end="url(#m)" d="M355 268V312"/><path marker-end="url(#m)" d="M355 366V410"/><path marker-end="url(#m)" d="M695 366V410"/>
+<path marker-end="url(#m)" d="M440 464V494"/><path marker-end="url(#m)" d="M440 548V578"/><path marker-end="url(#m)" d="M440 632V662"/><path marker-end="url(#m)" d="M440 716V746"/><path marker-end="url(#m)" d="M205 792V856"/>
+<path marker-end="url(#m)" d="M300 883H343"/><path marker-end="url(#m)" d="M535 883H578"/>
+</g>
+<path class="r" marker-end="url(#m)" d="M440 908V929H825V438H772"/>
+<text class="s" x="818" y="600" text-anchor="middle" transform="rotate(-90 818 600)">寸法が合わないときは、実測値で直す</text>
+</svg>
+</div>
+<figcaption>どの入力も「寸法」で合流し、同じ手順で DXF になる。赤い枠は、間違えると材料を無駄にする場所。</figcaption>
+</figure>
+
+<h3>手順ごとの入力と出力</h3>
+<div class="scroll"><table>
+<tr><th>手順</th><th>入力</th><th>人がすること</th><th>ソフトがすること</th><th>出力</th></tr>
+<tr><td class="n">0 準備</td><td>格子を印刷した紙の写真</td><td>カメラごとに 1 回だけ撮って読み込む</td><td>レンズの歪みを計算して保存</td><td>レンズの設定</td></tr>
+<tr><td class="n">1 取り込み</td><td>写真・画像・貼り付け・PDF・DXF</td><td>ファイルやページを選ぶ</td><td>向きを直して表示。PDF は線か画像かを知らせる</td><td>画像、または線</td></tr>
+<tr><td class="n">2 補正</td><td>写真</td><td>レンズの設定と、基準の四隅を選ぶ</td><td>歪みと傾きを直す</td><td>真上から見た画像</td></tr>
+<tr><td class="n">3 配置</td><td>1 枚以上の画像</td><td>囲んで切り抜き、並べる</td><td>部品として作業シートに置く</td><td>部品の並び</td></tr>
+<tr><td class="n">4 外形</td><td>部品</td><td>しきい値を調整し、線を手直しする</td><td>2値化と外形認識</td><td>カット線</td></tr>
+<tr><td class="n">5 寸法</td><td>カット線</td><td>実寸を mm で入れる</td><td>全体または個別に縮尺を変える</td><td>実寸のカット線</td></tr>
+<tr><td class="n">6 仕上げ</td><td>実寸のカット線</td><td>広げる・縮める幅、穴を切るか、名前と向きを決める</td><td>線を滑らかにし、直線・直角・円にそろえる。幅を変えた線と、名前・向きの印を作る</td><td>完成したカット線</td></tr>
+<tr><td class="n">7 分割</td><td>完成したカット線</td><td>分ける位置、重ね幅、紙の大きさを入れる</td><td>分ける位置を提案し、合わせ印と番号を付ける</td><td>紙とカット範囲に収まる複数の片</td></tr>
+<tr><td class="n">8 点検・出力</td><td>完成したカット線</td><td>指摘された場所を直す</td><td>点検して DXF を書く</td><td>DXF（分割したら片ごと）</td></tr>
+<tr><td class="n">9 カット</td><td>DXF</td><td>単位を mm にして読み込み、試し切りを測る。分割した片は印を合わせてつなぐ</td><td>（プロッタ側）</td><td>型紙。実測値は手順 5 へ戻す</td></tr>
+</table></div>
+
+<h2 id="s3">3. 言葉の決まり</h2>
+<div class="scroll"><table>
+<tr><th>言葉</th><th>意味</th><th>DXF</th></tr>
+<tr><td class="n">作業シート</td><td>切り抜いた画像や線を並べる 1 枚の台。大きさは実寸の mm で決める</td><td>出ない</td></tr>
+<tr><td class="n">部品</td><td>切り抜いた画像と、それに付く線のまとまり。移動と個別の縮尺の単位</td><td>線だけ出る</td></tr>
+<tr><td class="n">選択枠</td><td>切り抜く場所や、認識する場所を示す囲み</td><td>出ない</td></tr>
+<tr><td class="n">外形線</td><td>認識した形、または手で書いた枠</td><td>選べる</td></tr>
+<tr><td class="n">片</td><td>大きい型紙を分割した 1 枚。1 回のカットで切れる大きさ</td><td>片ごとに出る</td></tr>
+<tr><td class="n">合わせ印</td><td>片をつなぐ位置を示す短い線。つなぎ目をはさんで両方の片に付く</td><td>出る</td></tr>
+<tr><td class="n">名札</td><td>型紙の名前、表と上の向き、片の番号。カット線とは別に扱う</td><td>選べる</td></tr>
+<tr><td class="n">カット線</td><td>実際に切る線。外形線そのもの、または広げた・縮めた線</td><td>出る</td></tr>
+</table></div>
+
+<h2 id="s4">4. 機能要件</h2>
+<p>「必須」は v1.0 に入れるもの、「次」は v1.0 の後です。「出所」の<b>依頼</b>は依頼と回答にあったもの、<b>提案</b>は後から加えて採用が決まったものです。<span class="new">新</span>は 0.2 版以降に増えた、または優先度が上がったものです。</p>
+
+<h3>4.1 取り込み</h3>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>IN-1</td><td>JPEG・PNG・BMP・TIFF を開く。まとめて選ぶ、ドラッグ&amp;ドロップもできる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>IN-2</td><td><span class="new">新</span> 画面キャプチャやコピーした画像を Ctrl+V で貼り付ける</td><td>必須</td><td>依頼</td></tr>
+<tr><td>IN-3</td><td>PDF を開き、ページを一覧から選ぶ</td><td>必須</td><td>依頼</td></tr>
+<tr><td>IN-4</td><td>PDF の中の線を、線のまま取り込む。図面の縮尺（1:2 など）を入れて実寸に直す</td><td>必須</td><td>依頼</td></tr>
+<tr><td>IN-5</td><td>PDF に埋め込まれた画像を、元の解像度のまま取り出す。ページ全体を画像にすることもできる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>IN-6</td><td>写真に記録された向きに合わせて表示する</td><td>必須</td><td>提案</td></tr>
+<tr><td>IN-7</td><td><span class="new">新</span> iPhone の HEIC を開く。開けない環境では JPEG での撮り方を案内する</td><td>次</td><td>依頼</td></tr>
+<tr><td>IN-8</td><td><span class="new">新</span> DXF を読み込む。直線・円弧・円・楕円・折れ線・自由曲線を扱い、読めない図形は種類と数を知らせる。単位の情報がないときは入力してもらう</td><td>必須</td><td>提案</td></tr>
+</table></div>
+
+<h3>4.2 画像の補正と 2値化</h3>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>ED-1</td><td><span class="new">新</span> <b>レンズ補正の準備:</b> 格子を印刷した紙の写真から、レンズの歪みを計算して名前付きで保存する。印刷用の格子もソフトから出せる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>ED-2</td><td><span class="new">新</span> <b>レンズ補正の適用:</b> 保存した設定を選ぶと、読み込んだ写真の歪みが直る。機種や倍率が設定と違うときは知らせる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>ED-3</td><td>傾き補正。大きさの分かる四角の四隅を選び、真上から見た形に直す</td><td>必須</td><td>提案</td></tr>
+<tr><td>ED-4</td><td>2値化。しきい値をスライダーと数値で変え、結果をその場で見る。自動と白黒反転もある</td><td>必須</td><td>依頼</td></tr>
+<tr><td>ED-5</td><td>照明のむらに合わせた 2値化、ごみ取り、小さな穴埋め</td><td>必須</td><td>提案</td></tr>
+<tr><td>ED-6</td><td>白黒画像をブラシで塗る・消す（影や反射の手直し）</td><td>必須</td><td>提案</td></tr>
+</table></div>
+<p>しきい値は画像ごとに持ちます。元の画像は書き換えないので、いつでも設定を変えてやり直せます。</p>
+
+<h3>4.3 切り抜きと配置</h3>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>LY-1</td><td>四角・多角形・フリーハンドで囲んで切り抜き、部品にする</td><td>必須</td><td>依頼</td></tr>
+<tr><td>LY-2</td><td><span class="new">新</span> 複数の画像から切り抜いた部品を、1 枚の作業シートに並べる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>LY-3</td><td>部品の移動と回転。マウスでも数値でもできる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>LY-4</td><td>複製と、端や中心をそろえる整列</td><td>必須</td><td>提案</td></tr>
+<tr><td>LY-5</td><td>作業シートにカットできる範囲を設定し、はみ出しを知らせる</td><td>必須</td><td>提案</td></tr>
+<tr><td>LY-6</td><td><span class="new">新</span> 部品を左右反転・上下反転する。元を残した反転の複製もできる</td><td>必須</td><td>提案</td></tr>
+<tr><td>LY-7</td><td><span class="new">新</span> 型紙に名札（名前、表と上の向き、片の番号）を付ける。位置と文字の高さは変えられる</td><td>必須</td><td>提案</td></tr>
+</table></div>
+
+<h3>4.4 外形認識と枠</h3>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>OL-1</td><td><span class="new">新</span> 選んだ部品だけ、または全部の部品をまとめて外形認識する</td><td>必須</td><td>依頼</td></tr>
+<tr><td>OL-2</td><td>初期値は外形だけ。切り替えると内側の穴もカット線にする。穴は 1 つずつ選べる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>OL-3</td><td><span class="new">新</span> 外形から○ mm 外側にカット線を作る。内側へ縮めることもできる。外形と穴で別の幅にでき、元の線は残し、幅は後から変えられる</td><td>必須</td><td>依頼（縮める側は提案）</td></tr>
+<tr><td>OL-4</td><td>OL-3 の角を、丸くするか、とがったままにするか選ぶ</td><td>必須</td><td>提案</td></tr>
+<tr><td>OL-5</td><td>枠を書く: 四角・円・多角形・折れ線</td><td>必須</td><td>依頼</td></tr>
+<tr><td>OL-6</td><td>線を滑らかにする。元の線からのずれの上限を mm で決める</td><td>必須</td><td>提案</td></tr>
+<tr><td>OL-7</td><td>点の移動・追加・削除</td><td>必須</td><td>提案</td></tr>
+<tr><td>OL-8</td><td>線画を 1 本の線として取り出す（二重線を防ぐ）</td><td>次</td><td>提案</td></tr>
+<tr><td>OL-9</td><td><span class="new">新</span> <b>形を整える:</b> ほぼまっすぐな辺を直線に、ほぼ直角の角を直角に、ほぼ丸い線を円にそろえる。元の線から動いてよい幅を mm で決め、動いた最大の幅を表示する</td><td>必須</td><td>提案</td></tr>
+<tr><td>OL-10</td><td><span class="new">新</span> 左右対称にそろえる。半分の形を反対側へ写す</td><td>次</td><td>提案</td></tr>
+<tr><td>OL-11</td><td><span class="new">新</span> スポンジの穴の縁に、指を掛ける半円のくぼみを付ける</td><td>次</td><td>提案</td></tr>
+<tr><td>OL-12</td><td><span class="new">新</span> 見つかった線や、PDF・DXF から取り込んだ線の中から、要る線をクリックや囲みで選ぶ</td><td>必須</td><td>提案</td></tr>
+<tr><td>OL-13</td><td><span class="new">新</span> 切り抜きに使った選択枠を、そのままカット線に変える</td><td>必須</td><td>提案</td></tr>
+</table></div>
+<p>OL-3・OL-6・OL-9 は mm で指定するので、縮尺を決めた後に使えます。決まる前は選べないようにし、理由を示します。広げて隣の部品と重なったときや、縮めて細い部分が消えたときは、点検で知らせます。</p>
+
+<h3>4.5 寸法入力</h3>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>SC-1</td><td><b>全体:</b> 2 点を選んで実寸を入れると、個別に決めた物を除き、画像も線もすべてが同じ倍率で変わる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>SC-2</td><td><b>個別:</b> 選んだ部品や枠だけ、幅・高さ、または 2 点間の実寸で変える</td><td>必須</td><td>依頼</td></tr>
+<tr><td>SC-3</td><td>縦横比は固定が初期値。外すと縦と横を別々に変えられる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>SC-4</td><td><span class="new">新</span> 縮尺は画像ごとに持つ。撮った距離の違う写真を並べても、それぞれ実寸にできる</td><td>必須</td><td>提案</td></tr>
+<tr><td>SC-5</td><td>傾き補正で基準の大きさを入れたら、その画像の縮尺も同時に決まる</td><td>必須</td><td>提案</td></tr>
+<tr><td>SC-6</td><td>選んだ物の幅・高さと、2 点間の距離を常に mm で表示する</td><td>必須</td><td>提案</td></tr>
+<tr><td>SC-7</td><td>個別に決めた部品には印を出す。全体の縮尺に戻すこともできる</td><td>必須</td><td>提案</td></tr>
+<tr><td>SC-8</td><td><span class="new">新</span> <b>画像の縮尺を 2 点で決める:</b> 画像を選び、画像の上の 2 点を選んで実寸を入れると、その画像の縮尺が変わる。その画像から取った線も一緒に変わり、ほかの画像は変わらない。点は後から動かせる</td><td>必須</td><td>依頼</td></tr>
+</table></div>
+<p>個別に決めた寸法（SC-2）と、2 点で決めた画像の縮尺（SC-8）は、後から全体の縮尺を変えても保ちます。変わらない物があるときは、その数を知らせます。2 点は、できるだけ離れた場所を選ぶほど正確になります。画面を拡大してから点を置けます。</p>
+
+<h3>4.6 分割とつなぎ合わせ</h3>
+<p>紙の型紙を分けて切り、つないで 1 枚にするための機能です。<b>スポンジは分割しません。</b><b>型紙の大きさに関係なく使えます。</b>カット範囲に収まる型紙でも、手持ちの紙が小さいときは分けられます。</p>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>SP-1</td><td><span class="new">新</span> <b>分ける位置を入力する。</b>端からの距離を数値で入れるか、画面の線をマウスで動かす。縦・横とも何本でも入れられる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>SP-2</td><td><span class="new">新</span> <b>重ね幅を入力する。</b>0 にすると、端どうしを合わせる「突き合わせ」になる。つなぎ目ごとに変えられる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>SP-3</td><td><span class="new">新</span> つなぎ目に合わせ印を付ける。1 つのつなぎ目に 2 か所以上。位置・数・長さは変えられる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>SP-4</td><td><span class="new">新</span> 紙の大きさを入力すると、紙とカット範囲の小さいほうに収まる位置と枚数を提案する</td><td>必須</td><td>提案</td></tr>
+<tr><td>SP-5</td><td><span class="new">新</span> 枚数を指定して等分する</td><td>必須</td><td>提案</td></tr>
+<tr><td>SP-6</td><td><span class="new">新</span> 片ごとに DXF を分けて保存し、ファイル名に番号を付ける（例: 型紙_1of2.dxf）</td><td>必須</td><td>提案</td></tr>
+<tr><td>SP-7</td><td><span class="new">新</span> つないだ後に測る場所と正しい寸法を、画面と保存できる一覧で示す</td><td>必須</td><td>提案</td></tr>
+<tr><td>SP-8</td><td><span class="new">新</span> 分割を解除して元の 1 枚に戻せる。元の形を直すと片にも反映する</td><td>必須</td><td>提案</td></tr>
+</table></div>
+<h4>入力する項目</h4>
+<div class="scroll"><table>
+<tr><th>項目</th><th>初期値</th><th>入力の決まり</th></tr>
+<tr><td>分ける位置</td><td>ソフトの提案</td><td>左端または下端からの距離。型紙の外の位置は受け付けない</td></tr>
+<tr><td>重ね幅</td><td>10 mm</td><td>0 以上。隣の分ける位置までの距離より小さくする。前回の値を覚える</td></tr>
+<tr><td>紙の大きさ</td><td>カット範囲と同じ</td><td>幅と高さ。A4・A3 などからも選べる</td></tr>
+<tr><td>合わせ印の長さ</td><td>5 mm</td><td>0.5 mm 以上</td></tr>
+</table></div>
+<ul>
+<li>分割は、使う人が選んだときだけ行う。カット範囲を超えても自動では分けず、知らせるだけにする</li>
+<li>単位は mm で表示する。「3cm」のように cm を付けて入れてもよい</li>
+<li>重ね幅は、分ける位置を中心に、両側の片へ半分ずつ足す。重ねる範囲の端と中心が分かるように印を付ける</li>
+<li>重ね幅・合わせ印・実測補正を含めた大きさが、紙とカット範囲に収まらないときは、片の番号と超えた長さを知らせる</li>
+<li>分割は、外側へ広げる処理の後に行う。つなぎ目は広げない</li>
+<li>提案する位置は、穴や細い部分、曲線のきつい所をできるだけ避ける</li>
+<li>合わせ印は専用のレイヤーに出す。切る・ペンで描く・使わないは、制御ソフト側で選ぶ</li>
+</ul>
+
+<h3>4.7 DXF 出力</h3>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>DX-1</td><td>カット線を実寸（1 単位 = 1 mm）の DXF で保存する。全部か、選んだ部品だけかを選べる</td><td>必須</td><td>依頼</td></tr>
+<tr><td>DX-2</td><td><span class="new">新</span> 形式は DXF 2000。単位 mm の情報も書き込む</td><td>必須</td><td>提案</td></tr>
+<tr><td>DX-3</td><td><span class="new">新</span> 使う図形は直線・円弧・円・閉じた折れ線だけ。自由曲線は円弧と直線に置き換える（ずれ 0.05 mm 以下）</td><td>必須</td><td>提案</td></tr>
+<tr><td>DX-4</td><td><span class="new">新</span> 短すぎる線を作らない。下限の初期値は 0.5 mm。残ったものは点検で知らせる</td><td>必須</td><td>提案</td></tr>
+<tr><td>DX-5</td><td>外形・穴・つなぎ目・合わせ印・名札をレイヤーで分ける</td><td>必須</td><td>提案</td></tr>
+<tr><td>DX-6</td><td>出力前の点検: 閉じていない線、重なり、交差、短すぎる線、紙とカット範囲からのはみ出し、つなぎ目の印の不足、縮尺の決め忘れ</td><td>必須</td><td>提案</td></tr>
+<tr><td>DX-7</td><td>寸法確認用の四角を、単独の DXF として出す。1 辺は 100・500・1000 mm から選ぶ。補正を掛けた四角かどうかをファイル名で示す</td><td>必須</td><td>提案</td></tr>
+<tr><td>DX-8</td><td><span class="new">新</span> <b>実測補正:</b> 試し切りの実測値を入れると、縦と横の倍率を補正して出力する。材料ごとに名前を付けて保存し、出力のときに選ぶ</td><td>必須</td><td>提案</td></tr>
+<tr><td>DX-9</td><td><span class="new">新</span> 実寸で紙に印刷し、切る前に実物に当てて形を確かめる。大きい型紙は用紙に分けて印刷する</td><td>次</td><td>提案</td></tr>
+</table></div>
+<p>DX-2〜DX-4 は、制御ソフトによって古い DXF や自由曲線を読めない場合、ごく短い線を読み飛ばす場合があるためです。</p>
+<p><b>名札は、初期値では DXF に出しません。</b>ペンのない機械では、文字の形に切れてしまうためです。出すときは文字を線に変え、短すぎる線ができる小さな文字は点検で知らせます。</p>
+<p><b>作る中で決めた解釈（1.3 版）:</b></p>
+<ul>
+<li>DX-4: 短い線を隣とまとめるとき、線が動く幅は、写真から取った線で 0.15 mm まで、図面や数値で書いた線で 0.05 mm まで。まとめきれない線は残し、点検で本数と場所を示す</li>
+<li>DX-5: つなぎ目を含む片の輪郭は、切れ目のない 1 本の閉じた線のまま <code>CUT_JOINT</code> レイヤーに入れる。外形の側とつなぎ目の側を別の線に分けると、線が閉じなくなるため</li>
+</ul>
+
+<h3>4.8 共通</h3>
+<div class="scroll"><table>
+<tr><th>ID</th><th>機能</th><th>優先度</th><th>出所</th></tr>
+<tr><td>CM-1</td><td>画面・説明・エラーをすべて日本語にする</td><td>必須</td><td>依頼</td></tr>
+<tr><td>CM-2</td><td>元に戻す・やり直し</td><td>必須</td><td>提案</td></tr>
+<tr><td>CM-3</td><td>作業を 1 つのファイルに保存し、続きから開く。元の画像も含める</td><td>必須</td><td>提案</td></tr>
+<tr><td>CM-4</td><td>自動保存。異常終了しても作業を戻せる</td><td>必須</td><td>提案</td></tr>
+<tr><td>CM-5</td><td>日本語のファイル名・フォルダ名を扱える</td><td>必須</td><td>提案</td></tr>
+<tr><td>CM-6</td><td><span class="new">新</span> <b>作業シートの拡大・縮小:</b> マウスホイールで、カーソルの位置を中心に拡大・縮小する。画面の移動、全体を表示、選んだ物に合わせる、倍率の表示もある。見え方だけが変わり、寸法と DXF は変わらない</td><td>必須</td><td>依頼</td></tr>
+<tr><td>CM-7</td><td><span class="new">新</span> 選んだ画像・部品・線・点を Delete キーで消す。元に戻せる</td><td>必須</td><td>提案</td></tr>
+<tr><td>CM-8</td><td><span class="new">新</span> 設定を覚える。カット範囲、紙の大きさ、重ね幅、しきい値などを次に開いたときも使う。初期値に戻すこともできる</td><td>必須</td><td>提案</td></tr>
+<tr><td>CM-9</td><td><span class="new">新</span> 「このソフトについて」の画面で、版と、使っている部品のライセンスを示す</td><td>必須</td><td>提案</td></tr>
+</table></div>
+
+<h2 id="s5">5. 寸法と精度</h2>
+<p>精度は、できる範囲で最善を目指します。下の数値は目標です。<b>機械や写真が原因で届かないときは、実測した誤差を記録し、不合格にはしません。</b>ソフトの計算の誤差（PDF の線と、数値で書いた図形）だけは必ず守ります。</p>
+<div class="warn"><p><b>1800 mm の型紙を写真 1 枚から ±0.3 mm で作るのは、現実的ではありません。</b>大きい型紙は PDF の線から作るか、実寸を数値で入れて合わせます。</p></div>
+<h3>入力ごとの目標</h3>
+<div class="scroll"><table>
+<tr><th>入力</th><th>DXF の誤差の目標</th><th>条件</th></tr>
+<tr><td>PDF の中の線</td><td class="n">±0.05 mm</td><td>1800 × 1200 mm まで。図面の縮尺が正しいこと</td></tr>
+<tr><td>手で書いた枠・寸法を入れた四角や円</td><td class="n">±0.05 mm</td><td>1800 × 1200 mm まで</td></tr>
+<tr><td>写真（薄い紙）</td><td class="n">±0.3 mm</td><td>A4 程度まで。レンズ補正と傾き補正を使う。試作で実測して範囲を決める</td></tr>
+<tr><td>写真（スポンジ）</td><td class="n">±1 mm</td><td>A4 程度まで。縮尺の基準をスポンジの上面と同じ高さに置く</td></tr>
+<tr><td>大きい物の写真</td><td class="n">保証しない</td><td>主な寸法を測り、数値で合わせる</td></tr>
+</table></div>
+<p>これは DXF までの目標です。切った物の誤差には、機械の精度と材料の伸び縮みが加わります。機械の誤差は<b>移動距離に比例して大きくなる</b>ことがあるため、DX-8 の実測補正で減らします。</p>
+<h3>分割した型紙の精度</h3>
+<ul>
+<li>DXF の上では、片を重ね幅のとおりに並べ直したときの寸法が元の型紙と ±0.05 mm 以内で一致する</li>
+<li>実物では、つなぐときの手作業のずれが加わる。つなぎ目 1 か所ごとに誤差が増えるので、分ける数は最小にする</li>
+<li>つないだ後に SP-7 の寸法を測り、合っていなければ貼り直す</li>
+</ul>
+<h3>写真の誤差が出る理由</h3>
+<div class="scroll"><table>
+<tr><th>原因</th><th>大きさの目安</th><th>対策</th></tr>
+<tr><td>画素の粗さ</td><td>幅 1800 mm を横 4000 画素で撮ると、1 画素が 0.45 mm。横 8000 画素でも 0.23 mm</td><td>小さく分けて撮る</td></tr>
+<tr><td>物の厚み</td><td>厚み 20 mm を 1500 mm の距離で撮ると、上面は約 1.4% 大きく写る。300 mm の物で約 4 mm</td><td>基準を上面と同じ高さに置く。<b>レンズ補正では直らない</b></td></tr>
+<tr><td>レンズの歪み</td><td>画面の端ほど大きい</td><td>レンズ補正。離れて中央に写す</td></tr>
+<tr><td>カメラの傾き</td><td>奥ほど小さく写る</td><td>傾き補正</td></tr>
+<tr><td>影・反射</td><td>輪郭そのものがずれる</td><td>無地で明るさの違う背景。影を出さない</td></tr>
+</table></div>
+<h3>レンズ補正の使い方の決まり</h3>
+<ul>
+<li>格子の紙は平らな板に貼り、画面の端まで入るように、角度を変えて 10 枚ほど撮る。1 枚でも計算できるが精度は落ちる</li>
+<li>設定は「カメラ・レンズ・倍率・画像の大きさ」の組ごとに作る。ズームを変えたら別の設定が要る</li>
+<li>計算後に残った歪みを数値で表示し、大きいときは撮り直しを勧める</li>
+<li>撮影情報がない貼り付け画像やスクリーンショットには、自動では適用しない</li>
+</ul>
+
+<h2 id="s6">6. 画面</h2>
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 860 470" role="img" aria-label="上に5つの手順、左に画像の一覧、中央に作業シート、右に選択中の設定、下に縮尺の状態を置いた画面の案">
+<rect class="b" x="10" y="10" width="840" height="450" style="fill:none"/>
+<rect class="b" x="10" y="10" width="840" height="46"/>
+<g text-anchor="middle"><text x="95" y="38">1 取り込み</text><text x="225" y="38">2 補正</text><text x="365" y="38">3 切り抜き・配置</text><text x="515" y="38" font-weight="700">4 外形・寸法</text><text x="665" y="38">5 点検・出力</text></g>
+<path d="M450 54H580" stroke="var(--cut)" stroke-width="4"/>
+<path class="a" d="M160 56V420M640 56V420M10 420H850"/>
+<text x="26" y="84" font-weight="700">画像</text>
+<rect class="b" x="26" y="98" width="118" height="66"/><text class="s" x="34" y="156">写真 1</text>
+<rect class="b" x="26" y="176" width="118" height="66"/><text class="s" x="34" y="234">写真 2</text>
+<rect class="b" x="26" y="254" width="118" height="66"/><text class="s" x="34" y="312">図面 1 ページ</text>
+<text class="s" x="26" y="350">＋ 追加・貼り付け</text>
+<text class="s" x="176" y="80">作業シート 1800 × 1200 mm</text>
+<rect x="176" y="92" width="448" height="299" fill="none" stroke="var(--sub)"/>
+<path d="M215 150h95q20 0 20 20v90q0 20-20 20h-95z" class="b"/><path d="M205 140h105q30 0 30 30v90q0 30-30 30h-105z" fill="none" stroke="var(--cut)" stroke-width="2"/>
+<circle cx="265" cy="215" r="22" class="a"/>
+<circle cx="490" cy="230" r="70" class="b"/><circle cx="490" cy="230" r="80" fill="none" stroke="var(--cut)" stroke-width="2"/>
+<text class="s" x="205" y="315">赤い線 = 切る線　細い線 = 元の外形</text>
+<text x="656" y="84" font-weight="700">部品 1</text>
+<text x="656" y="116">幅　 120.0 mm</text><text x="656" y="142">高さ 150.0 mm</text><text class="s" x="656" y="164">縦横比を固定: 入</text>
+<text x="656" y="202">しきい値 128</text><path class="a" d="M656 218H834"/><circle cx="745" cy="218" r="7" fill="currentColor"/>
+<text x="656" y="260">外側へ 5.0 mm</text><text x="656" y="288">内側の穴: 切らない</text>
+<rect x="656" y="316" width="178" height="40" fill="var(--cut)"/><text x="745" y="341" text-anchor="middle" style="fill:var(--bg)">外形を認識</text>
+<text class="s" x="656" y="378">選んだ部品 / 全部</text>
+<text x="26" y="446">縮尺: 決定済み</text><text class="s" x="176" y="446">次にすること: カット線を確かめて「点検・出力」へ</text>
+</svg>
+</div>
+<figcaption>画面の案。上の 5 つの手順を順に進め、いつでも前へ戻れる。縮尺が未決定の間は、左下に赤で示す。分割は「5 点検・出力」の中で行う。</figcaption>
+</figure>
+
+<h2 id="s7">7. 非機能要件</h2>
+<div class="scroll"><table>
+<tr><th>項目</th><th>要件（数値は提案）</th></tr>
+<tr><td>環境</td><td>Windows 11（64 bit）。インターネット接続なしで動く</td></tr>
+<tr><td>データの扱い</td><td>写真や図面を外部へ送らない</td></tr>
+<tr><td>配布</td><td>実行ファイル 1 つを置けば動く。管理者権限は要らない</td></tr>
+<tr><td>速さ</td><td>1200 万画素の写真で、しきい値の反応 0.3 秒以内、外形認識 3 秒以内</td></tr>
+<tr><td>規模</td><td>1 枚 5000 万画素、1 つの作業に画像 20 枚、作業シート 1800 × 1200 mm まで</td></tr>
+<tr><td>安全</td><td>開けないファイル（破損、パスワード付き PDF）は理由と次にすることを示し、作業中の内容を失わない</td></tr>
+<tr><td>公開</td><td>ソース・説明・サンプル画像に、特定の機種名、会社名、個人の情報、実際の業務の図面を含めない</td></tr>
+</table></div>
+
+<h2 id="s8">8. 受け入れの確認</h2>
+<div class="scroll"><table>
+<tr><th>ID</th><th>確認</th><th>合格</th></tr>
+<tr><td>T1</td><td>100 mm の四角と直径 50 mm の円の画像から DXF を作る</td><td>誤差 0.1 mm 以下</td></tr>
+<tr><td>T2</td><td>1800 × 1200 mm の図形を線で持つ PDF から DXF を作る</td><td>誤差 0.05 mm 以下。曲線がぎざつかない</td></tr>
+<tr><td>T3</td><td>歪みを付けた格子の画像でレンズ補正をする</td><td>格子の交点のずれが平均 0.5 画素以下</td></tr>
+<tr><td>T4</td><td>A4 用紙の上の薄いカードを斜めから撮り、DXF にする</td><td>目標: 実寸との差 0.3 mm 以下。実測値を記録する</td></tr>
+<tr><td>T5</td><td>縮尺の違う写真 3 枚を 1 枚のシートに並べ、まとめて外形認識する</td><td>3 つとも実寸になる</td></tr>
+<tr><td>T6</td><td>直径 50 mm の円を外側へ 5 mm 広げる</td><td>直径 60 mm。誤差 0.1 mm 以下</td></tr>
+<tr><td>T7</td><td>片方の部品だけ個別に寸法を変え、続けて全体の縮尺を変える</td><td>個別に決めた寸法が保たれる</td></tr>
+<tr><td>T8</td><td>縮尺を決めずに出力する。カット範囲を超えて出力する</td><td>どちらも知らせる。縮尺の決め忘れではファイルを作らない</td></tr>
+<tr><td>T9</td><td>画面キャプチャを貼り付ける</td><td>取り込める。レンズ補正は掛からない</td></tr>
+<tr><td>T10</td><td>細かい曲線を含む形を出力する</td><td>0.5 mm 未満の線がなく、図形が閉じている</td></tr>
+<tr><td>T11</td><td>日本語のファイル名で最初から最後まで通し、全画面を見る</td><td>文字化け・見切れ・英語の残りがない</td></tr>
+<tr><td>T12</td><td>1800 × 1200 mm の型紙を、カット範囲 1500 × 1200 mm、位置 900 mm、重ね幅 30 mm で分割する</td><td>幅 915 mm の片が 2 つできる。重ねて並べ直すと元の寸法と ±0.05 mm で一致する</td></tr>
+<tr><td>T13</td><td>つなぎ目が内側の穴を横切る型紙を分割する</td><td>どの片も閉じた線になり、並べ直すと穴が元の形に戻る</td></tr>
+<tr><td>T14</td><td>カット範囲に収まる 400 × 300 mm の型紙を、A4 の紙の大きさを入れて分割する。重ね幅は「1cm」と入れる</td><td>すべての片が A4 に収まり、重ね幅が 10 mm になる</td></tr>
+<tr><td>T15</td><td>分ける位置を型紙の外に、重ね幅を負の数にする</td><td>理由を示して受け付けない</td></tr>
+<tr><td>T16</td><td>左右で形の違う部品を反転する</td><td>寸法は同じで、左右だけが逆になる。名札の文字は裏返らない</td></tr>
+<tr><td>T17</td><td>辺が 0.2 mm 波打つ四角と円を、動いてよい幅 0.3 mm で整える</td><td>四角は 4 本の直線と 4 つの直角、円は 1 つの円になる。動いた幅が 0.3 mm 以下</td></tr>
+<tr><td>T18</td><td>直径 50 mm の穴を内側へ 1 mm 縮める</td><td>直径 48 mm。誤差 0.1 mm 以下</td></tr>
+<tr><td>T19</td><td>名札を付けて出力する。出さない設定でも出力する</td><td>名札は専用のレイヤーに入る。出さない設定では DXF に含まれない</td></tr>
+<tr><td>T20</td><td>このソフトで出した DXF を読み直す。単位がインチの DXF も読む</td><td>どちらも実寸で開き、誤差 0.05 mm 以下</td></tr>
+<tr><td>T21</td><td><b>制御ソフトで読み、実際に切って測る</b>（100 mm の四角と、実際に使う最大の大きさ）</td><td>欠けた線がなく、型紙として使える。誤差の目標は薄い紙 ±0.3 mm、スポンジ ±1 mm。実測値を記録する</td></tr>
+<tr><td>T22</td><td>2 枚の画像のうち 1 枚で、2 点を選んで 100 mm と入れる</td><td>その画像と、そこから取った線の 2 点間が 100 mm になる。もう 1 枚は変わらない</td></tr>
+<tr><td>T23</td><td>作業シートを最大と最小まで拡大・縮小してから DXF を出す</td><td>拡大・縮小の前と同じ DXF になる。細かい所に点を置ける</td></tr>
+<tr><td>T24</td><td>縮尺を決める前に、形を整えるを選ぼうとする</td><td>選べず、先に縮尺を決めるよう示す。縮尺を決めると選べる</td></tr>
+<tr><td>T25</td><td>画像 1 の縮尺を 2 点で決め、続けて全体の縮尺を変える</td><td>画像 1 の寸法は変わらず、変わらなかった数が示される</td></tr>
+<tr><td>T26</td><td>画像・部品・線・点をそれぞれ Delete キーで消し、元に戻す</td><td>消える前と同じ状態に戻る</td></tr>
+<tr><td>T27</td><td>カット範囲と材料ごとの補正を入れ、ソフトを開き直す</td><td>同じ値が残っている</td></tr>
+<tr><td>T28</td><td>PDF に埋め込まれた画像を取り出す。90 度回したページと、撮影の向きが記録された写真も読む</td><td>画像が元の画素数のまま取れる。回したページも実寸になる。写真は記録された向きで表示される</td></tr>
+<tr><td>T29</td><td>明るさにむらのある写真、小さなごみと穴、白黒の反転、ブラシでの塗り・消し</td><td>むらがあっても形が取れる。決めた大きさより小さいごみと穴だけが消える。塗った所と消した所が外形に反映される</td></tr>
+<tr><td>T30</td><td>四角・多角形・手書きで切り抜き、移動・回転・整列・複製・反転の複製をする</td><td>囲んだ所だけが部品になる。複製しても寸法は同じで、元の部品に重ならない</td></tr>
+<tr><td>T31</td><td>四角・円・多角形・折れ線を書き、点を足して動かす。線を囲んで選び、使わない線にする。切り抜いた枠をカット線にする</td><td>書いた形と寸法が一致する。使わない線は DXF に入らない</td></tr>
+<tr><td>T32</td><td>線を滑らかにする。広げた角を、丸い角ととがった角で切り替える</td><td>線が動いた幅は、決めた上限以下。とがった角は 110 mm の四角になる</td></tr>
+<tr><td>T33</td><td>縦横比の固定を外して幅だけを変え、「全体の縮尺に戻す」で戻す</td><td>幅だけが変わり、戻すと元の寸法になる</td></tr>
+<tr><td>T34</td><td>等分、つなぎ目ごとの合わせ印、番号の付いたファイル、つないだ後の寸法の一覧、分割の解除</td><td>印が両方の片の同じ場所に付く。元の形を直すと片も変わる。解除すると分ける前と同じ状態に戻る</td></tr>
+<tr><td>T35</td><td>閉じていない線、交差、重なり、2 度切り、縮めて消えた線を含む作業を点検する</td><td>どれも、場所と一緒に知らせる</td></tr>
+<tr><td>T36</td><td>材料の実測値から補正を作り、選んだ部品だけを出力する</td><td>実測が 99.5% なら、1 ÷ 0.995 倍で出る。選んだ部品だけが入る</td></tr>
+<tr><td>T37</td><td>作業を保存して開き直す。保存していない作業を、強制終了してから開き直す</td><td>元の画像も含めて同じ状態に戻る。強制終了では、最後の自動保存（30 秒ごと）まで戻る</td></tr>
+<tr><td>T38</td><td>1200 万画素の写真で、しきい値の変更・外形認識・広げる・点検・分割の時間を測る。同じ大きさの写真を 20 枚開く</td><td>しきい値 0.3 秒以内、外形認識 3 秒以内。20 枚でも操作できる</td></tr>
+</table></div>
+
+<h3>確かめた結果（2026-12-27、0.9.0）</h3>
+<div class="scroll"><table>
+<tr><th>確認</th><th>結果</th><th>方法</th></tr>
+<tr><td>T1〜T3、T5〜T10、T12〜T20、T22〜T36</td><td>合格</td><td>自動テスト（133 件）。書き出した DXF は、別のソフトでも誤りがないことを確かめた</td></tr>
+<tr><td>T11</td><td>合格</td><td>全画面を撮影して目で見た。日本語入力、ファイルのドラッグ、保存の小窓は、実際の窓でも確かめた</td></tr>
+<tr><td>T37</td><td>合格</td><td>自動テストと、実際に強制終了して開き直す確認</td></tr>
+<tr><td>T38</td><td>合格</td><td>配布用のビルドで測定。しきい値 0.03 秒、外形認識 0.13 秒、広げる 0.26 秒、点検 0.01 秒、4 枚に分割 0.03 秒。20 枚は約 3 秒で開き、メモリは約 1.4 GB</td></tr>
+<tr><td>T4</td><td><b>まだ</b></td><td>作った画像では合格。実際に撮った写真で測る必要がある</td></tr>
+<tr><td>T21</td><td><b>まだ</b></td><td>制御ソフトで読み、実際に切って測る必要がある</td></tr>
+</table></div>
+
+<h2 id="s9">9. 作る順番</h2>
+<ol>
+<li><b>画面の試作:</b> Slint で 5 項目（10 章）を確かめる。<b>済み（2026-12-27）</b></li>
+<li><b>一本通す:</b> 画像を開く → 画面の拡大・縮小 → 2値化 → 外形認識 → 2 点で縮尺を決める → DXF。ここで一度、実際に切る。<b>作った（2026-12-27）。</b>実際に切る確認が残る</li>
+<li><b>PDF・DXF と大きい型紙:</b> 線のままの取り込み、カット範囲、分割と合わせ印、実測補正。ここで大きい型紙を一度つなぐ。<b>作った（2026-12-27）。</b>実際に切る確認が残る</li>
+<li><b>並べる:</b> 複数の画像、貼り付け、切り抜き、反転、個別の縮尺。<b>済み（2026-12-27）</b></li>
+<li><b>仕上げる:</b> 広げる・縮める、穴、形を整える、枠を書く、点の手直し、名札、点検。<b>済み（2026-12-27）</b></li>
+<li><b>写真の精度:</b> レンズ補正、傾き補正、ブラシ。<b>作った（2026-12-27）。</b>実写での確認が残る</li>
+<li><b>公開の準備:</b> 自動保存、撮り方の手引き、説明、ライセンス表示。公開の前に確認を取る。<b>一部（2026-12-27）。</b>公開の確認が残る</li>
+</ol>
+
+<h2 id="s10">10. 技術とライセンス</h2>
+<p>言語は Rust、画面は <b>Slint</b> を採用します。</p>
+<div class="scroll"><table>
+<tr><th>この画面に要ること</th><th>Slint</th><th>Tauri 2</th></tr>
+<tr><td>大きい画像の表示</td><td>Rust のメモリからそのまま渡せる</td><td>画面側（WebView）へ受け渡す手間がある</td></tr>
+<tr><td>線や点を重ねて動かす</td><td>Rust で描いて画像として出す。つかむ判定は自作</td><td>画面側の Canvas で描く。こちらも自作部分が多い</td></tr>
+<tr><td>ボタン・表・スライダー</td><td>標準の部品でそろう</td><td>自由に作れる。見た目の自由度は上</td></tr>
+<tr><td>使う言語</td><td>Rust と、画面用の短い記述</td><td>Rust と TypeScript</td></tr>
+<tr><td>軽さ</td><td>WebView を使わず軽い</td><td>WebView2 の分だけメモリを使う</td></tr>
+</table></div>
+<p>試作で次の 5 項目を確かめ、すべて通りました（2026-12-27）。Tauri 2 には切り替えず、<b>Slint で進めます</b>。</p>
+<div class="scroll"><table>
+<tr><th>確かめたこと</th><th>結果</th></tr>
+<tr><td>1200 万画素の画像の拡大・縮小・移動が滑らか</td><td>操作してから画面に出るまで、95% が 20 ms 以内（60 Hz の画面で 1〜2 コマ）。窓を最大（2560 × 1440 の画面）にして測った。4800 万画素でも 22 ms 以内</td></tr>
+<tr><td>5000 点の線を重ねて、点を動かせる</td><td>95% が 20 ms 以内。動いた量は、マウスの移動量と一致</td></tr>
+<tr><td>日本語の表示と入力に問題がない</td><td>変換の候補が欄のすぐ下に出て、確定できる。旧字体や丸数字も欠けない</td></tr>
+<tr><td>エクスプローラーから画像をドラッグ&amp;ドロップできる</td><td>同じ形式でファイルを渡す確認用の窓から、日本語の名前の画像を落として読み込めた。Slint の標準機能には無いため、下の層の winit から受け取る</td></tr>
+<tr><td>画面キャプチャを Ctrl+V で貼り付けられる</td><td>貼り付けられた。文字の欄に入力している途中でも使える</td></tr>
+</table></div>
+<div class="scroll"><table>
+<tr><th>部分</th><th>候補</th><th>ライセンス</th></tr>
+<tr><td>このソフト</td><td>MIT を採用。短く、誰でも使いやすい</td><td>MIT</td></tr>
+<tr><td>画面</td><td>Slint</td><td>3 種類から選ぶ方式。無償の Royalty-free 版を選び、「Slint を使用」の表示を画面に入れる</td></tr>
+<tr><td>PDF</td><td>pdfium-render と PDFium</td><td>MIT / Apache-2.0 と BSD 系。同梱するので表示が要る</td></tr>
+<tr><td>2値化・輪郭</td><td>imageproc</td><td>MIT</td></tr>
+<tr><td>外側へ広げる</td><td>i_overlay または clipper2</td><td>MIT / Apache-2.0</td></tr>
+<tr><td>DXF</td><td>dxf。機能が足りなければ自前で書く</td><td>MIT</td></tr>
+<tr><td>レンズ補正</td><td>自前の計算を第一候補とし、試作で OpenCV と比べる</td><td>OpenCV は Apache-2.0</td></tr>
+<tr><td>HEIC</td><td>Windows の機能で開く方法を第一候補とする</td><td>復号の部品を同梱すると、動画圧縮の特許の確認が要る</td></tr>
+</table></div>
+<p>AGPL と GPL の部品は使いません。MIT で公開しやすくするためです。採用するときに、各部品のライセンスを原文で確かめます。</p>
+
+<h2 id="s11">11. 決定事項</h2>
+<h3>決まったこと（2026-12-27）</h3>
+<ul>
+<li>渡し先はカッティングプロッタの制御ソフト。DXF で渡す</li>
+<li>販売・配布事業はしない。完成後に、確認を取ってからソースを公開する</li>
+<li>PDF は、図面の線と埋め込み画像の両方に対応する。スキャンも画像として扱える</li>
+<li>初期値は外形だけを切る。穴も切れる。外側へ広げる・内側へ縮める機能を付ける</li>
+<li>個別の縮尺は縦横比の固定が初期値</li>
+<li>言語は Rust、画面は Slint（試作で確かめた）、ライセンスは MIT</li>
+<li>精度は、できる範囲で最善を目指す。機械や写真による誤差は記録し、不合格にしない</li>
+<li>紙の型紙は分割して合わせ印でつなげる。スポンジは分割しない。分ける位置と重ね幅は入力できる。v1.0 の必須機能とする</li>
+<li>0.3 版までの提案は、すべて採用する</li>
+<li>地図で見つけた不足 6 件（mm で指定する機能の順番、縮尺の優先順位、消す、設定の保存、確認用の四角の大きさ、このソフトについて）を加える</li>
+<li>左右反転、形を整える、内側へ縮める、名札、DXF の読み込みを v1.0 の必須に加える。実寸の印刷、左右対称、指掛けは v1.0 の後とする</li>
+</ul>
+<p>要件として決まっていないことは残っていません。</p>
+</main>
+</body>
+</html>

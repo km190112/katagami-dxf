@@ -1,0 +1,862 @@
+//! 写真・PDF・DXF から、実寸の型紙 DXF を作る。
+//!
+//! `katagami-dxf [ファイル…]`        開いて始める
+//! `katagami-dxf --shots <フォルダ>`  全部の画面を自分で操作して撮る (開発用)
+//! `katagami-dxf --speed`            大きい写真での速さを測る (開発用)
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod draw;
+mod editor;
+mod shots;
+mod state;
+
+use editor::{Button, Editor, Mods, SQUARES, Then};
+use katagami_core::geom::pt;
+use katagami_core::photo::{self, Lens, Shot};
+use katagami_core::store::{self, AutoSave, Settings};
+use katagami_core::{output, pdf};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
+    VecModel,
+};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+slint::include_modules!();
+
+const IMAGES: [&str; 6] = ["jpg", "jpeg", "png", "bmp", "tif", "tiff"];
+/// 自動保存の間隔
+const AUTOSAVE: Duration = Duration::from_secs(30);
+
+/// 別のスレッドで行う計算の結果。
+enum Done {
+    Lens(Box<Result<Lens, String>>),
+    AutoSave(u64, Result<(), String>),
+}
+
+struct Main {
+    ui: slint::Weak<MainWindow>,
+    ed: RefCell<Editor>,
+    queued: Cell<bool>,
+    /// 見せている PDF のページ
+    page: Cell<Option<(usize, usize)>>,
+    busy: RefCell<String>,
+    jobs: RefCell<Vec<Receiver<Done>>>,
+    auto: RefCell<AutoSave>,
+    auto_rev: Cell<u64>,
+    auto_busy: Cell<bool>,
+    settings: PathBuf,
+    /// 画面の撮影中は、設定と自動保存に触らない
+    quiet: bool,
+}
+
+type Shared = Rc<Main>;
+
+fn put<T: Clone + PartialEq + 'static>(old: ModelRc<T>, new: Vec<T>, set: impl FnOnce(ModelRc<T>)) {
+    if old.row_count() != new.len() {
+        set(ModelRc::new(VecModel::from(new)));
+        return;
+    }
+    // 行を作り直すと、入力中の欄が消える。変わった行だけ差し替える
+    for (i, v) in new.into_iter().enumerate() {
+        if old.row_data(i).as_ref() != Some(&v) {
+            old.set_row_data(i, v);
+        }
+    }
+}
+
+impl Main {
+    /// 続けて届いた操作を、1 回の描画にまとめる。
+    fn refresh(self: &Rc<Self>) {
+        if self.queued.replace(true) {
+            return;
+        }
+        let app = self.clone();
+        Timer::single_shot(Duration::ZERO, move || app.show());
+    }
+
+    fn show(&self) {
+        self.queued.set(false);
+        let Some(ui) = self.ui.upgrade() else { return };
+        let mut e = self.ed.borrow_mut();
+        let g = ui.global::<App>();
+        let l = state::lists(&mut e);
+        put(g.get_sources(), l.sources, |m| g.set_sources(m));
+        put(g.get_parts(), l.parts, |m| g.set_parts(m));
+        put(g.get_issues(), l.issues, |m| g.set_issues(m));
+        put(g.get_pages(), l.pages, |m| g.set_pages(m));
+        put(g.get_checks(), l.checks, |m| g.set_checks(m));
+        put(g.get_joints(), l.joints, |m| g.set_joints(m));
+        put(g.get_saved_lenses(), l.lenses[1..].to_vec(), |m| {
+            g.set_saved_lenses(m)
+        });
+        put(g.get_lenses(), l.lenses, |m| g.set_lenses(m));
+        put(g.get_materials(), l.materials, |m| g.set_materials(m));
+        let mut s = state::state(&mut e);
+        s.busy = self.busy.borrow().as_str().into();
+        g.set_s(s);
+
+        let page = e
+            .pdf
+            .as_ref()
+            .map(|p| (std::sync::Arc::as_ptr(&p.bytes) as usize, p.page));
+        if page != self.page.replace(page)
+            && let Some(p) = &e.pdf
+        {
+            // 一覧の横に出す見本。長い辺が 700 画素くらい
+            let long = p.pages.get(p.page).map_or(300.0, |x| x.w_mm.max(x.h_mm));
+            let image = pdf::render(&p.bytes, p.page, (700.0 / long * 25.4).clamp(5.0, 300.0));
+            g.set_page(image.map_or_else(
+                |_| Image::default(),
+                |(pic, _)| {
+                    Image::from_rgba8(SharedPixelBuffer::clone_from_slice(
+                        pic.px().as_flattened(),
+                        pic.w(),
+                        pic.h(),
+                    ))
+                },
+            ));
+        }
+
+        let (w, h) = e.size;
+        if w > 0 && h > 0 {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+            draw::draw(
+                &mut e,
+                buf.make_mut_bytes(),
+                w,
+                h,
+                ui.window().scale_factor() as f64,
+            );
+            g.set_canvas(Image::from_rgba8_premultiplied(buf));
+        }
+        if e.set_dirty {
+            e.set_dirty = false;
+            if !self.quiet
+                && let Err(t) = e.set.save(&self.settings)
+            {
+                e.warn(t);
+            }
+        }
+    }
+
+    /// 打っている途中の値を渡してから、操作に移る。
+    fn flush(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.global::<App>().invoke_flush();
+        }
+    }
+    fn focus(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.invoke_focus_canvas();
+            ui.global::<App>().set_typing(0);
+        }
+    }
+
+    fn dialog(&self, title: &str) -> rfd::FileDialog {
+        let mut d = rfd::FileDialog::new().set_title(title);
+        let folder = self.ed.borrow().set.folder.clone();
+        if folder.is_dir() {
+            d = d.set_directory(folder);
+        }
+        match self.ui.upgrade() {
+            Some(ui) => d.set_parent(&ui.window().window_handle()),
+            None => d,
+        }
+    }
+    fn keep_folder(&self, file: &Path) {
+        if let Some(dir) = file.parent() {
+            let mut e = self.ed.borrow_mut();
+            e.set.folder = dir.into();
+            e.set_dirty = true;
+        }
+    }
+
+    fn run(self: &Rc<Self>, cmd: Cmd, n: i32) {
+        self.flush();
+        self.focus();
+        let result = match cmd {
+            Cmd::OpenFiles => {
+                let all: Vec<&str> = IMAGES
+                    .into_iter()
+                    .chain(["pdf", "dxf", store::EXT])
+                    .collect();
+                let d = self
+                    .dialog("写真・PDF・DXF を開く")
+                    .add_filter("使えるファイル", &all)
+                    .add_filter("すべてのファイル", &["*"]);
+                d.pick_files().map_or(Ok(()), |f| self.open(&f))
+            }
+            Cmd::OpenWork => {
+                let d = self
+                    .dialog("保存した作業を開く")
+                    .add_filter("型紙DXF の作業", &[store::EXT]);
+                d.pick_file().map_or(Ok(()), |f| self.open(&[f]))
+            }
+            Cmd::Paste => self.paste(),
+            Cmd::Save => self.save(false).map(|_| ()),
+            Cmd::SaveAs => self.save(true).map(|_| ()),
+            Cmd::Export => self.export(),
+            Cmd::ChecksSave => self.save_checks(),
+            Cmd::SquareSave => self.save_square(),
+            Cmd::LensSheet => self.save_sheet(n),
+            Cmd::LensPhotos => self.lens(),
+            Cmd::AnswerSave => match self.save(false) {
+                Ok(true) => self.go_on(),
+                Ok(false) => Ok(()),
+                Err(e) => Err(e),
+            },
+            Cmd::AnswerDiscard => self.go_on(),
+            Cmd::RestoreOpen => self.restore(),
+            Cmd::RestoreDrop => {
+                let mut e = self.ed.borrow_mut();
+                // このソフトが自分で作った自動保存だけを消す
+                for f in std::mem::take(&mut e.left_over) {
+                    let _ = std::fs::remove_file(f);
+                }
+                e.close_dialog();
+                Ok(())
+            }
+            _ => {
+                self.ed.borrow_mut().run(cmd, n);
+                Ok(())
+            }
+        };
+        self.report(result);
+    }
+    fn report(self: &Rc<Self>, r: Result<(), String>) {
+        if let Err(t) = r {
+            self.ed.borrow_mut().warn(t);
+        }
+        self.refresh();
+    }
+
+    fn open(self: &Rc<Self>, files: &[PathBuf]) -> Result<(), String> {
+        let is_work = |f: &&PathBuf| {
+            f.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case(store::EXT))
+        };
+        if let Some(work) = files.iter().find(is_work) {
+            let mut e = self.ed.borrow_mut();
+            if e.dirty() {
+                e.then = Some(Then::Open(Some(work.clone())));
+                e.dialog = Dialog::Confirm;
+                return Ok(());
+            }
+            return e.open_work(work, false);
+        }
+        if let Some(f) = files.first() {
+            self.keep_folder(f);
+        }
+        let mut e = self.ed.borrow_mut();
+        let mut bad = Vec::new();
+        for f in files {
+            // PDF はページを選ぶ小窓が出るので、1 つずつ
+            if e.dialog != Dialog::None {
+                bad.push(format!(
+                    "「{}」は、小窓を閉じてから開いてください。",
+                    f.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            } else if let Err(t) = e.import(f) {
+                bad.push(t);
+            }
+        }
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(bad.join(" "))
+        }
+    }
+
+    fn paste(self: &Rc<Self>) -> Result<(), String> {
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|_| "クリップボードを使えませんでした。もう一度試してください。")?;
+        if let Ok(img) = cb.get_image() {
+            return self
+                .ed
+                .borrow_mut()
+                .paste(img.width as u32, img.height as u32, &img.bytes);
+        }
+        // エクスプローラーでコピーしたファイル
+        match cb.get().file_list() {
+            Ok(f) if !f.is_empty() => self.open(&f),
+            _ => Err(
+                "クリップボードに画像がありません。画面を切り取ってから貼り付けてください。".into(),
+            ),
+        }
+    }
+
+    /// 保存したら true。やめたら false。
+    fn save(&self, other: bool) -> Result<bool, String> {
+        let old = self.ed.borrow().path.clone().filter(|_| !other);
+        let file = match old {
+            Some(f) => f,
+            None => {
+                let name = format!("{}.{}", self.ed.borrow().base_name(), store::EXT);
+                let d = self
+                    .dialog("作業を保存")
+                    .add_filter("型紙DXF の作業", &[store::EXT])
+                    .set_file_name(name);
+                match d.save_file() {
+                    Some(f) => f.with_extension(store::EXT),
+                    None => return Ok(false),
+                }
+            }
+        };
+        self.ed.borrow_mut().save_to(&file)?;
+        self.keep_folder(&file);
+        Ok(true)
+    }
+    /// 確かめの小窓の後に、続きをする。
+    fn go_on(self: &Rc<Self>) -> Result<(), String> {
+        let then = {
+            let mut e = self.ed.borrow_mut();
+            e.dialog = Dialog::None;
+            e.then.take()
+        };
+        match then {
+            Some(Then::Open(Some(f))) => self.ed.borrow_mut().open_work(&f, false),
+            Some(Then::Open(None)) => self.restore(),
+            Some(Then::Quit) => {
+                self.finish();
+                slint::quit_event_loop().map_err(|e| e.to_string())
+            }
+            None => Ok(()),
+        }
+    }
+    fn restore(&self) -> Result<(), String> {
+        let mut e = self.ed.borrow_mut();
+        let Some(f) = e.left_over.last().cloned() else {
+            e.close_dialog();
+            return Ok(());
+        };
+        if e.dirty() {
+            e.then = Some(Then::Open(None));
+            e.dialog = Dialog::Confirm;
+            return Ok(());
+        }
+        let left = std::mem::take(&mut e.left_over);
+        let r = e.open_work(&f, true);
+        // 開けたものは、これからこの窓が自動保存する。残りは次に起動したときにまた訊く
+        if r.is_ok() {
+            drop(e);
+            self.save_backup(true);
+            let _ = std::fs::remove_file(&f);
+        } else {
+            e.left_over = left;
+            e.close_dialog();
+        }
+        r
+    }
+    fn finish(&self) {
+        if !self.quiet {
+            self.auto.borrow_mut().finish();
+        }
+    }
+
+    fn export(&self) -> Result<(), String> {
+        let name = {
+            let mut e = self.ed.borrow_mut();
+            if e.job().blocked() {
+                return Err("直していない問題があります。点検の結果を確かめてください。".into());
+            }
+            format!("{}.dxf", e.base_name())
+        };
+        let d = self
+            .dialog("DXF を保存")
+            .add_filter("DXF", &["dxf"])
+            .set_file_name(name);
+        let Some(file) = d.save_file() else {
+            return Ok(());
+        };
+        // 分割すると、選んだ名前とは別の名前になる。上書きの確認が出ないので、ここで訊く
+        let exists = {
+            let e = &mut self.ed.borrow_mut();
+            let base = file
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
+            let names = output::file_names(&e.job(), &base);
+            names
+                .into_iter()
+                .filter(|n| dir.join(n) != file.with_extension("dxf") && dir.join(n).exists())
+                .collect::<Vec<_>>()
+        };
+        if !exists.is_empty() {
+            let text = format!(
+                "次のファイルがもうあります。上書きしますか。\n\n{}",
+                exists.join("\n")
+            );
+            let ask = rfd::MessageDialog::new()
+                .set_title("上書きの確認")
+                .set_description(text)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                    "上書きする".into(),
+                    "やめる".into(),
+                ));
+            let ask = match self.ui.upgrade() {
+                Some(ui) => ask.set_parent(&ui.window().window_handle()),
+                None => ask,
+            };
+            if ask.show() != rfd::MessageDialogResult::Custom("上書きする".into()) {
+                return Ok(());
+            }
+        }
+        self.ed.borrow_mut().export_to(&file).map(|_| ())
+    }
+
+    fn write(
+        &self,
+        title: &str,
+        kind: &str,
+        ext: &str,
+        name: String,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let d = self
+            .dialog(title)
+            .add_filter(kind, &[ext])
+            .set_file_name(name);
+        let Some(file) = d.save_file() else {
+            return Ok(());
+        };
+        let file = file.with_extension(ext);
+        store::write_file(&file, bytes)?;
+        self.keep_folder(&file);
+        self.ed.borrow_mut().say(format!(
+            "「{}」を保存しました。",
+            file.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        Ok(())
+    }
+    fn save_checks(&self) -> Result<(), String> {
+        let (name, text) = {
+            let mut e = self.ed.borrow_mut();
+            (
+                format!("{}_つないだ後の寸法.csv", e.base_name()),
+                output::checks_csv(&e.job()),
+            )
+        };
+        self.write("測る場所の一覧を保存", "CSV", "csv", name, text.as_bytes())
+    }
+    fn save_square(&self) -> Result<(), String> {
+        let (name, text) = {
+            let e = self.ed.borrow();
+            let m = e.set.material();
+            output::test_square(SQUARES[e.square], e.square_adjust.then_some(&m))
+        };
+        self.write(
+            "寸法を確かめる四角を保存",
+            "DXF",
+            "dxf",
+            name,
+            text.as_bytes(),
+        )
+    }
+    fn save_sheet(&self, n: i32) -> Result<(), String> {
+        let (name, bytes) = if n == 1 {
+            (
+                "レンズ補正の格子_A3.pdf",
+                photo::grid_sheet(420.0, 297.0, 25.0),
+            )
+        } else {
+            (
+                "レンズ補正の格子_A4.pdf",
+                photo::grid_sheet(297.0, 210.0, 15.0),
+            )
+        };
+        self.write("格子を PDF で保存", "PDF", "pdf", name.into(), &bytes)
+    }
+
+    /// 格子の写真から、レンズの設定を作る。時間がかかるので別のスレッドで計算する。
+    fn lens(&self) -> Result<(), String> {
+        let name = self.ed.borrow().form(Field::LensName).trim().to_string();
+        if name.is_empty() {
+            self.ed.borrow_mut().lens_result =
+                Some(Err("先に、設定の名前を入れてください。".into()));
+            return Ok(());
+        }
+        let d = self.dialog("格子の写真を選ぶ").add_filter("写真", &IMAGES);
+        let Some(files) = d.pick_files() else {
+            return Ok(());
+        };
+        let (tx, rx) = channel();
+        *self.busy.borrow_mut() = format!("写真 {} 枚から計算しています…", files.len());
+        self.ed.borrow_mut().lens_result = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Lens(Box::new(calibrate(&name, &files))));
+        });
+        self.jobs.borrow_mut().push(rx);
+        Ok(())
+    }
+
+    /// 別のスレッドの結果を受け取る。
+    fn poll(self: &Rc<Self>) {
+        let mut done = Vec::new();
+        self.jobs.borrow_mut().retain(|rx| match rx.try_recv() {
+            Ok(d) => {
+                done.push(d);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => {
+                done.push(Done::Lens(Box::new(Err(
+                    "計算が途中で止まりました。写真を減らして、もう一度試してください。".into(),
+                ))));
+                false
+            }
+        });
+        for d in done {
+            match d {
+                Done::Lens(r) => {
+                    self.busy.borrow_mut().clear();
+                    self.auto_busy.set(false);
+                    let mut e = self.ed.borrow_mut();
+                    if let Ok(l) = &*r {
+                        e.set.put_lens(l.clone());
+                        e.set_dirty = true;
+                    }
+                    e.lens_result = Some(*r);
+                }
+                Done::AutoSave(rev, r) => {
+                    self.auto_busy.set(false);
+                    match r {
+                        Ok(()) => self.auto_rev.set(rev),
+                        Err(t) => self
+                            .ed
+                            .borrow_mut()
+                            .warn(format!("自動保存ができませんでした。{t}")),
+                    }
+                }
+            }
+            self.refresh();
+        }
+    }
+
+    /// 変わっていれば自動保存する。`now` なら、書き終わるまで待つ。
+    fn save_backup(&self, now: bool) {
+        let e = self.ed.borrow();
+        if self.quiet
+            || self.auto_busy.get()
+            || (!now && (!e.dirty() || e.rev == self.auto_rev.get() || e.dragging()))
+        {
+            return;
+        }
+        let (doc, file, rev) = (e.doc.clone(), self.auto.borrow().file(), e.rev);
+        let work = move || store::pack(&doc).and_then(|b| store::write_file(&file, &b));
+        if now {
+            if work().is_ok() {
+                self.auto_rev.set(rev);
+            }
+            return;
+        }
+        let (tx, rx) = channel();
+        self.auto_busy.set(true);
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::AutoSave(rev, work()));
+        });
+        self.jobs.borrow_mut().push(rx);
+    }
+
+    fn key(self: &Rc<Self>, text: &str, ctrl: bool, shift: bool) -> bool {
+        use slint::platform::Key;
+        let is = |k: Key| text == slint::SharedString::from(k).as_str();
+        let typing = self
+            .ui
+            .upgrade()
+            .is_some_and(|u| u.global::<App>().get_typing() > 0);
+        let cmd = match text {
+            "s" if ctrl => Cmd::Save,
+            "S" if ctrl => Cmd::SaveAs,
+            "o" if ctrl => Cmd::OpenFiles,
+            _ if is(Key::Escape) => Cmd::Cancel,
+            _ if typing || self.ed.borrow().dialog != Dialog::None => return false,
+            "z" if ctrl => Cmd::Undo,
+            "y" | "Z" if ctrl => Cmd::Redo,
+            "a" if ctrl => Cmd::SelectAll,
+            "d" if ctrl => Cmd::Duplicate,
+            "0" if ctrl => Cmd::Fit,
+            _ if is(Key::Delete) || is(Key::Backspace) => Cmd::Delete,
+            _ if is(Key::Return) => Cmd::Enter,
+            _ => {
+                let step = if shift { 10.0 } else { 1.0 };
+                let by = match () {
+                    _ if is(Key::LeftArrow) => pt(-step, 0.0),
+                    _ if is(Key::RightArrow) => pt(step, 0.0),
+                    _ if is(Key::UpArrow) => pt(0.0, -step),
+                    _ if is(Key::DownArrow) => pt(0.0, step),
+                    _ => return false,
+                };
+                self.ed.borrow_mut().nudge(by);
+                self.refresh();
+                return true;
+            }
+        };
+        self.run(cmd, 0);
+        true
+    }
+}
+
+fn calibrate(name: &str, files: &[PathBuf]) -> Result<Lens, String> {
+    let mut grids = Vec::new();
+    let mut first: Option<((u32, u32), Shot)> = None;
+    let mut skipped = Vec::new();
+    for f in files {
+        let label = f
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let bytes = std::fs::read(f).map_err(|_| format!("「{label}」を読めませんでした。"))?;
+        let (pic, shot) = photo::open(&bytes).map_err(|e| format!("「{label}」: {e}"))?;
+        let size = (pic.w(), pic.h());
+        match &first {
+            None => first = Some((size, shot.clone())),
+            Some((s, sh)) => {
+                if *s != size || sh.camera != shot.camera || sh.focal != shot.focal {
+                    return Err(format!(
+                        "「{label}」は、大きさ・向き・カメラ・倍率のどれかがほかの写真と違います。同じ条件の写真だけを選んでください。"
+                    ));
+                }
+            }
+        }
+        match photo::find_grid(&pic) {
+            Some(g) => grids.push(g),
+            None => skipped.push(label),
+        }
+    }
+    let (size, shot) = first.ok_or("写真を選んでください。")?;
+    let lens = photo::calibrate(name, &shot, size, &grids)?;
+    if skipped.len() * 2 > files.len() {
+        return Err(format!(
+            "{} 枚のうち {} 枚で格子が見つかりませんでした。格子の全体が、ぶれずに大きく写るように撮り直してください。",
+            files.len(),
+            skipped.len()
+        ));
+    }
+    Ok(lens)
+}
+
+fn connect(ui: &MainWindow, app: &Shared) {
+    let g = ui.global::<App>();
+    // 画面の論理ピクセルを、描画に使う物理ピクセルへ直す
+    let at = {
+        let ui = ui.as_weak();
+        move |x: f32, y: f32| {
+            let s = ui.upgrade().map_or(1.0, |u| u.window().scale_factor()) as f64;
+            pt(x as f64 * s, y as f64 * s)
+        }
+    };
+    g.on_run({
+        let app = app.clone();
+        move |c, n| app.run(c, n)
+    });
+    g.on_go({
+        let app = app.clone();
+        move |s| {
+            app.flush();
+            app.focus();
+            app.ed.borrow_mut().go(s);
+            if let Some(ui) = app.ui.upgrade() {
+                ui.set_panel_scroll(0.0);
+            }
+            app.refresh();
+        }
+    });
+    g.on_pick({
+        let app = app.clone();
+        move |t| {
+            app.flush();
+            app.focus();
+            app.ed.borrow_mut().pick(t);
+            app.refresh();
+        }
+    });
+    g.on_set({
+        let app = app.clone();
+        move |f, n, t| {
+            app.ed.borrow_mut().set(f, n, &t);
+            app.refresh();
+        }
+    });
+    g.on_resized({
+        let (app, at) = (app.clone(), at.clone());
+        move |w, h| {
+            let p = at(w, h);
+            app.ed
+                .borrow_mut()
+                .resize(p.x.round() as u32, p.y.round() as u32);
+            app.refresh();
+        }
+    });
+    g.on_down({
+        let (app, at) = (app.clone(), at.clone());
+        move |x, y, b, ctrl, shift| {
+            app.flush();
+            app.focus();
+            let b = if b == 0 { Button::Left } else { Button::Other };
+            app.ed.borrow_mut().down(at(x, y), b, Mods { ctrl, shift });
+            app.refresh();
+        }
+    });
+    g.on_moved({
+        let (app, at) = (app.clone(), at.clone());
+        move |x, y, shift| {
+            let mut e = app.ed.borrow_mut();
+            e.moved(at(x, y), shift);
+            // 何も書いていないときは、動かしただけで描き直さない
+            if e.dragging() || !matches!(e.tool, Tool::Select | Tool::Lines | Tool::Points) {
+                app.refresh();
+            }
+        }
+    });
+    g.on_up({
+        let (app, at) = (app.clone(), at.clone());
+        move |x, y| {
+            app.ed.borrow_mut().up(at(x, y));
+            app.refresh();
+        }
+    });
+    g.on_wheel({
+        let (app, at) = (app.clone(), at.clone());
+        move |x, y, d| {
+            app.ed.borrow_mut().wheel(at(x, y), d as f64);
+            app.refresh();
+        }
+    });
+    g.on_key({
+        let app = app.clone();
+        move |t, c, s| app.key(&t, c, s)
+    });
+    g.on_paste_key({
+        let app = app.clone();
+        move |typing| {
+            let has_text = || {
+                arboard::Clipboard::new()
+                    .is_ok_and(|mut c| c.get_text().is_ok_and(|t| !t.is_empty()))
+            };
+            if app.ed.borrow().dialog != Dialog::None || (typing && has_text()) {
+                return false;
+            }
+            app.run(Cmd::Paste, 0);
+            true
+        }
+    });
+    // Slint 1.19 の winit 側はファイルのドロップを処理しないので、下の層から受け取る
+    ui.window().on_winit_window_event({
+        let (app, dropped) = (app.clone(), Rc::new(RefCell::new(Vec::new())));
+        move |_, event| {
+            if let winit::event::WindowEvent::DroppedFile(path) = event {
+                // まとめて落とすと 1 つずつ届くので、そろうのを待って開く
+                dropped.borrow_mut().push(path.clone());
+                let (app, dropped) = (app.clone(), dropped.clone());
+                Timer::single_shot(Duration::from_millis(80), move || {
+                    let files = std::mem::take(&mut *dropped.borrow_mut());
+                    if !files.is_empty() {
+                        let r = app.open(&files);
+                        app.report(r);
+                    }
+                });
+            }
+            EventResult::Propagate
+        }
+    });
+    ui.window().on_close_requested({
+        let app = app.clone();
+        move || {
+            app.flush();
+            let mut e = app.ed.borrow_mut();
+            if e.dirty() && !e.doc.parts.is_empty() {
+                e.then = Some(Then::Quit);
+                e.dialog = Dialog::Confirm;
+                drop(e);
+                app.refresh();
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            drop(e);
+            app.finish();
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+}
+
+fn start(quiet: bool, dir: &Path) -> Result<(MainWindow, Shared), Box<dyn std::error::Error>> {
+    let ui = MainWindow::new()?;
+    let settings = dir.join("settings.json");
+    let (set, note) = Settings::load(&settings);
+    let (auto, left) = AutoSave::start(&dir.join("autosave"));
+    let mut ed = Editor::new(set);
+    if let Some(t) = note {
+        ed.warn(t);
+    }
+    if !left.is_empty() {
+        ed.left_over = left;
+        ed.dialog = Dialog::Restore;
+    }
+    let app: Shared = Rc::new(Main {
+        ui: ui.as_weak(),
+        ed: RefCell::new(ed),
+        queued: Cell::new(false),
+        page: Cell::new(None),
+        busy: RefCell::default(),
+        jobs: RefCell::default(),
+        auto: RefCell::new(auto),
+        auto_rev: Cell::new(0),
+        auto_busy: Cell::new(false),
+        settings,
+        quiet,
+    });
+    let g = ui.global::<App>();
+    g.set_version(env!("CARGO_PKG_VERSION").into());
+    // 全文は長いので、画面には一覧だけを出す
+    let notices = include_str!("../../../THIRD-PARTY-NOTICES.txt");
+    let list = notices.split("\n====").next().unwrap_or_default();
+    g.set_notices(
+        format!("{list}\nライセンスの全文は、同梱の THIRD-PARTY-NOTICES.txt にあります。").into(),
+    );
+    connect(&ui, &app);
+    app.refresh();
+    Ok((ui, app))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .select()?;
+    if args.first().is_some_and(|a| a == "--shots") {
+        let dir = PathBuf::from(
+            args.get(1)
+                .ok_or("--shots の後に保存先を指定してください")?,
+        );
+        return shots::run(&dir);
+    }
+    if args.first().is_some_and(|a| a == "--speed") {
+        shots::speed();
+        return Ok(());
+    }
+    let (ui, app) = start(false, &store::data_dir())?;
+    let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+    if !files.is_empty() {
+        let r = app.open(&files);
+        app.report(r);
+    }
+    let (poll, backup) = (Timer::default(), Timer::default());
+    poll.start(TimerMode::Repeated, Duration::from_millis(150), {
+        let app = app.clone();
+        move || app.poll()
+    });
+    backup.start(TimerMode::Repeated, AUTOSAVE, {
+        let app = app.clone();
+        move || app.save_backup(false)
+    });
+    ui.run()?;
+    Ok(())
+}

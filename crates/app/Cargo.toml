@@ -1,0 +1,20 @@
+[package]
+name = "katagami-dxf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "写真・PDF・DXF から、実寸の型紙 DXF を作る"
+
+[dependencies]
+katagami-core = { path = "../katagami-core" }
+slint = { version = "1.19.1", features = ["unstable-winit-030", "raw-window-handle-06"] }
+arboard = "3.7"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[build-dependencies]
+slint-build = "1.19.1"

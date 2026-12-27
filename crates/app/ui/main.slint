@@ -1,0 +1,244 @@
+import { ScrollView, Palette } from "std-widgets.slint";
+import { App, Cmd, Dialog, Field, Step, Tool, State, Item, JointRow } from "types.slint";
+import { Look, Note, Do, Row } from "parts.slint";
+import { ImportPanel, CorrectPanel, ArrangePanel, ShapePanel, OutputPanel } from "panels.slint";
+import { Dialogs } from "dialogs.slint";
+
+export { App, Cmd, Dialog, Field, Step, Tool, State, Item, JointRow }
+
+component StepTab inherits Rectangle {
+    in property <Step> step;
+    in property <string> text;
+    in property <int> no;
+    property <bool> on: App.s.step == root.step;
+    height: 40px;
+    min-width: t.preferred-width + 48px;
+    background: root.on ? Look.pale : touch.has-hover ? #eef1f5 : transparent;
+    border-radius: 6px;
+    accessible-role: tab;
+    accessible-label: root.text;
+    HorizontalLayout {
+        padding-left: 9px;
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: root.on ? Look.main : #c3cad5;
+                Text { text: root.no; color: white; font-size: 12px; font-weight: 700; }
+            }
+        }
+        t := Text { text: root.text; vertical-alignment: center; font-weight: root.on ? 700 : 400; color: Look.ink; }
+    }
+    touch := TouchArea { clicked => { App.go(root.step); } }
+}
+
+component Zoom inherits Rectangle {
+    in property <string> text;
+    in property <Cmd> cmd;
+    min-width: t.preferred-width + 16px;
+    height: 24px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Look.line;
+    background: touch.has-hover ? Look.pale : Look.card;
+    accessible-role: button;
+    accessible-label: root.text;
+    t := Text { text: root.text; font-size: 12px; color: Look.ink; }
+    touch := TouchArea { clicked => { App.run(root.cmd, 0); } }
+}
+
+export component MainWindow inherits Window {
+    title: App.s.title;
+    preferred-width: 1320px;
+    preferred-height: 840px;
+    min-width: 1080px;
+    min-height: 600px;
+    default-font-family: "Yu Gothic UI";
+    default-font-size: 13px;
+    background: Look.panel;
+
+    out property <length> canvas-width: canvas.width;
+    out property <length> canvas-height: canvas.height;
+    out property <length> canvas-x: canvas.absolute-position.x;
+    out property <length> canvas-y: canvas.absolute-position.y;
+    // 画面の撮影用。右の欄を下まで送る
+    in-out property <length> panel-scroll <=> panel.content-y;
+    out property <length> panel-hidden: max(0px, panel.content-height - panel.visible-height);
+
+    public function focus-canvas() { keys.focus(); }
+
+    init => { Palette.color-scheme = ColorScheme.light; }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        // 欄に入力中でも画像を貼れるよう、欄より先に受け取る。文字があれば欄に任せる
+        capture-key-pressed(event) => {
+            if (event.modifiers.control && event.text == "v" && App.paste-key(App.typing > 0)) {
+                return accept;
+            }
+            reject
+        }
+        key-pressed(event) => {
+            if (App.key(event.text, event.modifiers.control, event.modifiers.shift)) { accept } else { reject }
+        }
+
+        VerticalLayout {
+            Rectangle {
+                height: 52px;
+                background: Look.card;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 4px;
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 2px;
+                            StepTab { no: 1; text: "取り込み"; step: Step.import; }
+                            StepTab { no: 2; text: "補正"; step: Step.correct; }
+                            StepTab { no: 3; text: "切り抜き・配置"; step: Step.arrange; }
+                            StepTab { no: 4; text: "外形・寸法"; step: Step.shape; }
+                            StepTab { no: 5; text: "点検・出力"; step: Step.output; }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Do { text: "元に戻す"; cmd: Cmd.undo; enabled: App.s.can-undo; }
+                            Do { text: "やり直す"; cmd: Cmd.redo; enabled: App.s.can-redo; }
+                            Do { text: "保存"; cmd: Cmd.save; }
+                            Do { text: "別名で保存"; cmd: Cmd.save-as; }
+                            Do { text: "情報"; cmd: Cmd.about; }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Look.line; }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                Rectangle {
+                    width: 196px;
+                    background: Look.card;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        Text { text: "画像"; font-weight: 700; color: Look.ink; }
+                        ScrollView {
+                            vertical-stretch: 2;
+                            VerticalLayout {
+                                alignment: start;
+                                if App.sources.length == 0: Note { text: "まだありません"; }
+                                for i in App.sources: Row { item: i; clicked => { App.run(Cmd.select-source, i.id); } }
+                            }
+                        }
+                        for i in App.sources: VerticalLayout {
+                            if i.selected: HorizontalLayout {
+                                spacing: 4px;
+                                Do { text: "もう 1 つ置く"; cmd: Cmd.place-source; n: i.id; }
+                                Do { text: "消す"; cmd: Cmd.delete-source; n: i.id; }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Look.line; }
+                        Text { text: "部品"; font-weight: 700; color: Look.ink; }
+                        ScrollView {
+                            vertical-stretch: 3;
+                            VerticalLayout {
+                                alignment: start;
+                                if App.parts.length == 0: Note { text: "まだありません"; }
+                                for i in App.parts: Row { item: i; clicked => { App.run(Cmd.select-part, i.id); } }
+                            }
+                        }
+                        Do { text: "＋ ファイルを追加"; cmd: Cmd.open-files; }
+                    }
+                    Rectangle { x: parent.width - 1px; width: 1px; background: Look.line; }
+                }
+
+                canvas := Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+                    background: #e2e6ec;
+                    changed width => { App.resized(self.width, self.height); }
+                    changed height => { App.resized(self.width, self.height); }
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: App.canvas;
+                        image-fit: fill;
+                        image-rendering: pixelated;
+                    }
+                    TouchArea {
+                        mouse-cursor: App.s.tool == Tool.select ? default : crosshair;
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down) {
+                                App.down(self.mouse-x, self.mouse-y, e.button == PointerEventButton.left ? 0 : 1, e.modifiers.control, e.modifiers.shift);
+                            } else if (e.kind == PointerEventKind.move) {
+                                App.moved(self.mouse-x, self.mouse-y, e.modifiers.shift);
+                            } else {
+                                App.up(self.mouse-x, self.mouse-y);
+                            }
+                        }
+                        scroll-event(e) => {
+                            App.wheel(self.mouse-x, self.mouse-y, e.delta-y);
+                            accept
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 304px;
+                    background: Look.card;
+                    Rectangle { x: 0; width: 1px; background: Look.line; }
+                    panel := ScrollView {
+                        x: 1px;
+                        width: parent.width - 1px;
+                        height: 100%;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            padding: 12px;
+                            alignment: start;
+                            if App.s.step == Step.import: ImportPanel { }
+                            if App.s.step == Step.correct: CorrectPanel { }
+                            if App.s.step == Step.arrange: ArrangePanel { }
+                            if App.s.step == Step.shape: ShapePanel { }
+                            if App.s.step == Step.output: OutputPanel { }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 58px;
+                background: Look.card;
+                Rectangle { y: 0; height: 1px; background: Look.line; }
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    HorizontalLayout {
+                        spacing: 14px;
+                        Text { text: App.s.scale-text; color: App.s.scale-ok ? Look.good : Look.bad; font-weight: 700; vertical-alignment: center; }
+                        Text { text: "次にすること: " + App.s.hint; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; color: Look.ink; }
+                        Text { text: App.s.size-text; vertical-alignment: center; color: Look.ink; }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: App.s.message; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; color: App.s.alert ? Look.bad : Look.soft; }
+                        Text { text: App.s.zoom; vertical-alignment: center; color: Look.soft; font-size: 12px; }
+                        Zoom { text: "−"; cmd: Cmd.zoom-out; }
+                        Zoom { text: "＋"; cmd: Cmd.zoom-in; }
+                        Zoom { text: "全体"; cmd: Cmd.fit; }
+                        Zoom { text: "選んだ物"; cmd: Cmd.fit-selected; }
+                    }
+                }
+            }
+        }
+        if App.s.dialog != Dialog.none: Dialogs { }
+    }
+}

@@ -1,0 +1,252 @@
+// 画面の共通部品。
+import { LineEdit, ComboBox } from "std-widgets.slint";
+import { App, Cmd, Field, Item, Tool } from "types.slint";
+
+export global Look {
+    out property <color> ink: #1f2733;
+    out property <color> soft: #5b6675;
+    out property <color> line: #d5dae2;
+    out property <color> panel: #f7f8fa;
+    out property <color> card: #ffffff;
+    out property <color> main: #1d5fd1;
+    out property <color> pale: #e4edfc;
+    out property <color> bad: #c62828;
+    out property <color> good: #1e7d45;
+}
+
+export component Note inherits Text {
+    color: Look.soft;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+export component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 7px;
+    padding-top: 4px;
+    Rectangle { height: 1px; background: Look.line; }
+    Text { text: root.title; font-weight: 700; font-size: 14px; color: Look.ink; }
+    @children
+}
+
+// 欄に打った値は App.pending に置き、確定か、ほかの操作の直前に Rust へ渡す
+export component Entry inherits HorizontalLayout {
+    in property <string> value;
+    in property <Field> field;
+    in property <int> no;
+    in property <bool> enabled: true;
+    in property <bool> number: true;
+    in property <string> hint;
+    in property <length> box: 92px;
+    function commit() {
+        App.flush();
+        edit.text = root.value;
+    }
+    changed value => { edit.text = self.value; }
+    edit := LineEdit {
+        min-width: root.box;
+        max-width: root.number ? root.box : 10000px;
+        height: 30px;
+        text: root.value;
+        enabled: root.enabled;
+        placeholder-text: root.hint;
+        horizontal-alignment: root.number ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        edited(t) => {
+            App.pending = true;
+            App.pending-field = root.field;
+            App.pending-row = root.no;
+            App.pending-text = t;
+        }
+        accepted => { root.commit(); }
+        changed has-focus => {
+            if (self.has-focus) {
+                App.typing += 1;
+                self.select-all();
+            } else {
+                App.typing = max(0, App.typing - 1);
+                root.commit();
+            }
+        }
+    }
+}
+
+export component Num inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> unit: "mm";
+    in property <string> value;
+    in property <Field> field;
+    in property <int> no;
+    in property <bool> enabled: true;
+    spacing: 6px;
+    Text { text: root.label; vertical-alignment: center; horizontal-stretch: 1; color: root.enabled ? Look.ink : Look.soft; overflow: elide; }
+    Entry { value: root.value; field: root.field; no: root.no; enabled: root.enabled; }
+    Text { text: root.unit; width: 32px; vertical-alignment: center; color: Look.soft; font-size: 12px; }
+}
+
+export component Do inherits Rectangle {
+    in property <Cmd> cmd;
+    in property <int> n;
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    height: 32px;
+    min-width: label.preferred-width + 16px;
+    horizontal-stretch: 1;
+    border-radius: 5px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: focus.has-focus ? Look.main : Look.line;
+    opacity: root.enabled ? 1 : 0.45;
+    background: root.primary ? (touch.pressed ? #164ba6 : touch.has-hover ? #2f6fe0 : Look.main)
+        : touch.pressed ? #d3e0f8 : touch.has-hover ? Look.pale : Look.card;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { touch.clicked(); }
+    label := Text { text: root.text; color: root.primary ? white : Look.ink; }
+    // Tab キーでも選べ、Enter か Space で押せる
+    focus := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == Key.Space) {
+                App.run(root.cmd, root.n);
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { App.run(root.cmd, root.n); } }
+}
+
+export component Pick inherits Rectangle {
+    in property <Tool> tool;
+    in property <string> text;
+    in property <bool> enabled: true;
+    property <bool> on: App.s.tool == root.tool;
+    height: 32px;
+    min-width: label.preferred-width + 14px;
+    horizontal-stretch: 1;
+    border-radius: 5px;
+    border-width: 1px;
+    opacity: root.enabled ? 1 : 0.45;
+    border-color: root.on ? Look.main : Look.line;
+    background: root.on ? Look.main : touch.has-hover ? Look.pale : Look.card;
+    accessible-role: button;
+    accessible-label: root.text;
+    label := Text { text: root.text; color: root.on ? white : Look.ink; }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { App.pick(root.on ? Tool.select : root.tool); }
+    }
+}
+
+export component Check inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> on;
+    in property <Cmd> cmd;
+    in property <bool> enabled: true;
+    height: max(26px, label.preferred-height);
+    spacing: 8px;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checked: root.on;
+    VerticalLayout {
+        alignment: center;
+        width: 18px;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.on ? Look.main : #98a2b0;
+            background: root.on ? Look.main : Look.card;
+            if root.on: Path {
+                width: 11px;
+                height: 9px;
+                viewbox-width: 11;
+                viewbox-height: 9;
+                stroke: white;
+                stroke-width: 2px;
+                commands: "M 1 4.5 L 4 7.5 L 10 1";
+            }
+        }
+    }
+    Rectangle {
+        horizontal-stretch: 1;
+        label := Text { width: 100%; text: root.text; vertical-alignment: center; color: Look.ink; wrap: word-wrap; }
+        TouchArea {
+            x: -26px;
+            width: parent.width + 26px;
+            enabled: root.enabled;
+            clicked => { App.run(root.cmd, 0); }
+        }
+    }
+}
+
+export component Choose inherits HorizontalLayout {
+    in property <[string]> model;
+    in property <int> index;
+    in property <Cmd> cmd;
+    changed index => { box.current-index = self.index; }
+    changed model => { box.current-index = self.index; }
+    box := ComboBox {
+        height: 32px;
+        model: root.model;
+        current-index: root.index;
+        selected => {
+            App.run(root.cmd, self.current-index);
+            self.current-index = root.index;
+        }
+    }
+}
+
+export component Slide inherits Rectangle {
+    in property <float> value;
+    in property <Field> field;
+    property <length> span: self.width - 18px;
+    property <length> at: 9px + root.span * (min(255, max(1, root.value)) - 1) / 254;
+    height: 30px;
+    min-width: 120px;
+    horizontal-stretch: 1;
+    accessible-role: slider;
+    accessible-value: root.value;
+    Rectangle { x: 9px; width: root.span; height: 4px; border-radius: 2px; background: Look.line; }
+    Rectangle { x: 9px; width: root.at - 9px; height: 4px; border-radius: 2px; background: Look.main; }
+    Rectangle {
+        x: root.at - 8px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: Look.main;
+        border-width: 3px;
+        border-color: white;
+        drop-shadow-blur: 3px;
+        drop-shadow-color: #00000060;
+    }
+    touch := TouchArea {
+        function put() { App.set(root.field, 0, round(1 + 254 * min(1, max(0, (self.mouse-x - 9px) / root.span)))); }
+        changed pressed => { if (self.pressed) { self.put(); } }
+        moved => { self.put(); }
+        scroll-event(e) => { reject }
+    }
+}
+
+export component Row inherits Rectangle {
+    in property <Item> item;
+    callback clicked();
+    height: 42px;
+    border-radius: 5px;
+    background: root.item.selected ? Look.pale : touch.has-hover ? #eef1f5 : transparent;
+    accessible-role: list-item;
+    accessible-label: root.item.name;
+    touch := TouchArea { clicked => { root.clicked(); } }
+    if root.item.selected: Rectangle { x: 0; width: 3px; border-radius: 1px; background: Look.main; }
+    VerticalLayout {
+        padding-left: 9px;
+        padding-right: 4px;
+        alignment: center;
+        Text { text: root.item.name; overflow: elide; color: Look.ink; }
+        Text { text: root.item.note; overflow: elide; font-size: 11px; color: root.item.alert ? Look.bad : Look.soft; }
+    }
+}

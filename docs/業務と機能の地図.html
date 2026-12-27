@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>型紙DXF作成ソフト 業務と機能の地図</title>
+<style>
+:root{--bg:#f7f8f8;--panel:#fff;--ink:#1d2628;--sub:#566367;--line:#d3dadc;--cut:#c2331f;--fill:#e9eff0;--mark:#fbeae6;--ok:#1d6b45;--okbg:#dff0e6;--mid:#7a5200;--midbg:#f8ebcd;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#141a1c;--panel:#1c2427;--ink:#e6ecee;--sub:#a3b0b4;--line:#38454a;--cut:#ff8a73;--fill:#263135;--mark:#3a2521;--ok:#8fdcb1;--okbg:#1d3a2b;--mid:#f0c673;--midbg:#3d3118;color-scheme:dark}}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 "BIZ UDPGothic","Yu Gothic UI","Hiragino Sans","Noto Sans JP",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:40px 20px 80px}
+h1{font-size:30px;line-height:1.35;margin:0 0 8px}
+h2{font-size:22px;line-height:1.4;margin:56px 0 12px;padding-top:14px;border-top:2px solid var(--ink)}
+h3{font-size:17px;margin:32px 0 4px}
+p{max-width:46em;margin:0 0 14px}
+a{color:inherit;text-underline-offset:3px}
+.sub{color:var(--sub);font-size:14px}
+nav{display:flex;flex-wrap:wrap;gap:4px 18px;margin:18px 0 0;font-size:15px}
+.scroll{overflow-x:auto;margin:0 0 16px;border:1px solid var(--line);background:var(--panel)}
+table{border-collapse:collapse;width:100%;min-width:680px;font-size:14.5px;line-height:1.6}
+th,td{text-align:left;vertical-align:top;padding:8px 12px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{background:var(--fill);white-space:nowrap}
+td:first-child{white-space:nowrap}
+.n{white-space:nowrap;font-variant-numeric:tabular-nums}
+.pill{display:inline-block;padding:0 8px;font-size:13px;white-space:nowrap;border:1px solid var(--sub);color:var(--sub)}
+.pill.done{background:var(--okbg);color:var(--ok);border-color:var(--ok)}
+.pill.part{background:var(--midbg);color:var(--mid);border-color:var(--mid)}
+.pill.next{border-style:dashed}
+.flow{display:grid;grid-template-columns:repeat(auto-fill,minmax(188px,1fr));gap:12px 22px;list-style:none;margin:8px 0 16px;padding:0;counter-reset:s}
+.flow li{counter-increment:s;position:relative;background:var(--panel);border:1px solid var(--line);padding:10px 12px;font-size:14px;line-height:1.55}
+.flow li:not(:last-child)::after{content:"";position:absolute;right:-16px;top:18px;border:6px solid transparent;border-left:9px solid var(--ink);border-right:0}
+.flow b{display:block;font-size:15px}
+.flow b::before{content:counter(s) ". "}
+.flow .scr{display:block;color:var(--sub);font-size:13px;margin-bottom:4px}
+.flow .f{display:block;padding-left:14px;text-indent:-14px}
+.flow .f::before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;border:1px solid var(--sub)}
+.flow .f.done::before{background:var(--ok);border-color:var(--ok)}
+.flow .f.part::before{background:var(--mid);border-color:var(--mid)}
+.flow .out{background:var(--fill)}
+.ctl{display:flex;flex-wrap:wrap;gap:10px 18px;margin:0 0 12px;align-items:center;font-size:15px}
+select{font:inherit;padding:5px 8px;background:var(--panel);color:var(--ink);border:1px solid var(--sub)}
+figure{margin:0 0 16px}
+figure .scroll{padding:16px;margin-bottom:8px}
+figcaption{color:var(--sub);font-size:14px}
+svg{display:block;width:100%;min-width:760px;height:auto;color:var(--ink)}
+svg text{font-size:14px;fill:currentColor}
+svg .s{font-size:12px;fill:var(--sub)}
+svg .b{fill:var(--fill);stroke:currentColor;stroke-width:1.2}
+svg .c{fill:var(--mark);stroke:var(--cut);stroke-width:1.6}
+svg .o{fill:none;stroke:var(--sub);stroke-dasharray:5 4}
+svg .a{fill:none;stroke:currentColor;stroke-width:1.4}
+svg .r{fill:none;stroke:var(--cut);stroke-width:1.4;stroke-dasharray:5 4}
+@media (max-width:600px){h1{font-size:25px}main{padding-top:24px}.flow li:not(:last-child)::after{right:auto;left:18px;top:auto;bottom:-11px;border:6px solid transparent;border-top:9px solid var(--ink);border-bottom:0}.flow{gap:14px}}
+</style>
+</head>
+<body>
+<main>
+<h1>型紙DXF作成ソフト 業務と機能の地図</h1>
+<p>誰が、どの画面で、どの機能を使って、写真や図面を型紙にするか。どこまでできたかも、この 1 枚で見ます。</p>
+<p class="sub">元にした文書: <a href="要件定義.html">要件定義 1.3 版</a>。食い違ったときは要件定義が正です。</p>
+<nav><a href="#p">進み具合</a><a href="#a">使う人と道具</a><a href="#l">型紙の一生</a><a href="#f">業務の流れ</a><a href="#g">画面</a><a href="#k">機能の一覧</a><a href="#w">洗い出し</a><a href="#c">構成</a></nav>
+
+<h2 id="p">進み具合</h2>
+<p id="sum"></p>
+<div class="scroll"><table id="stage"></table></div>
+<p>状態の見方: <span class="pill done">済み</span> 確認まで終わった　<span class="pill part">一部</span> 動くが残りがある　<span class="pill">未着手</span>　<span class="pill next">v1.0 の後</span></p>
+<h3>更新の記録</h3>
+<div class="scroll"><table>
+<tr><th>日付</th><th>変わったこと</th></tr>
+<tr><td>2026-12-27</td><td>段階 2〜7 の機能をすべて作った（0.9.0）。自動テスト 133 件、全画面の撮影、実際の窓での操作、強制終了からの復旧、速さの測定に合格。M7 の受け入れの確認を 11 件（T28〜T38）書き足した。「一部」の 4 件は、実写（T4）か実際のカット（T21）の確認が残る</td></tr>
+<tr><td>2026-12-27</td><td>段階 1「画面の試作」が終わり。確かめる 5 項目がすべて通ったので、画面は Slint で進める（結果は要件定義の 10 章）。機能の一覧はまだどれも未着手</td></tr>
+<tr><td>2026-12-27</td><td>不足 M1〜M6 を要件定義 1.2 版に反映。機能が 3 件増えた（CM-7・CM-8・CM-9）</td></tr>
+<tr><td>2026-12-27</td><td>地図を作成。要件定義 1.1 版の全機能を割り当てた。コードはまだない</td></tr>
+</table></div>
+
+<h2 id="a">使う人と道具</h2>
+<div class="scroll"><table>
+<tr><th>人・道具</th><th>役目</th><th>使う場面</th></tr>
+<tr><td>型紙を作る人</td><td>取り込みから DXF 出力まで。今は切る人と同じ</td><td>すべての画面</td></tr>
+<tr><td>切る人</td><td>DXF を制御ソフトで読み、切って測る。片をつなぐ</td><td>ソフトの外。実測値を持ち帰る</td></tr>
+<tr><td>公開後の利用者</td><td>自分の機械に合わせて使う</td><td>カット範囲の設定から始める</td></tr>
+<tr><td>カメラ・スマートフォン</td><td>物と、格子を印刷した紙を撮る</td><td>F1・F3・F5</td></tr>
+<tr><td>制御ソフトとカッティングプロッタ</td><td>DXF を読んで切る。圧・速度・刃はこちらで決める</td><td>F1〜F4 の最後、F6</td></tr>
+<tr><td>定規・ノギス</td><td>実寸を測る</td><td>縮尺を決めるとき、試し切りの後</td></tr>
+</table></div>
+
+<h2 id="l">型紙の一生</h2>
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 920 330" role="img" aria-label="型紙が切り抜き、外形あり、実寸決定、仕上げ済み、分割済み、点検合格、DXF出力済み、カット済みへ進み、直したときや実測が合わないときに戻る状態の図">
+<defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g text-anchor="middle">
+<rect class="b" x="20" y="40" width="190" height="62"/><text x="115" y="66">部品になった</text><text class="s" x="115" y="87">切り抜く・線を選ぶ</text>
+<rect class="b" x="250" y="40" width="190" height="62"/><text x="345" y="66">外形がある</text><text class="s" x="345" y="87">外形認識・枠を書く</text>
+<rect class="c" x="480" y="40" width="190" height="62"/><text x="575" y="66">実寸が決まった</text><text class="s" x="575" y="87">2 点・幅・高さを入れる</text>
+<rect class="b" x="710" y="40" width="190" height="62"/><text x="805" y="66">仕上がった</text><text class="s" x="805" y="87">広げる・縮める・名札</text>
+<rect class="b" x="710" y="190" width="190" height="62"/><text x="805" y="216">分割した</text><text class="s" x="805" y="237">紙だけ。しなくてもよい</text>
+<rect class="b" x="480" y="190" width="190" height="62"/><text x="575" y="216">点検に通った</text><text class="s" x="575" y="237">出力の直前に毎回行う</text>
+<rect class="c" x="250" y="190" width="190" height="62"/><text x="345" y="216">DXF になった</text><text class="s" x="345" y="237">実寸・mm</text>
+<rect class="b" x="20" y="190" width="190" height="62"/><text x="115" y="216">切って測った</text><text class="s" x="115" y="237">ソフトの外</text>
+</g>
+<g><path class="a" marker-end="url(#m)" d="M210 71H248"/><path class="a" marker-end="url(#m)" d="M440 71H478"/><path class="a" marker-end="url(#m)" d="M670 71H708"/><path class="a" marker-end="url(#m)" d="M825 102V188"/><path class="a" marker-end="url(#m)" d="M710 221H672"/><path class="a" marker-end="url(#m)" d="M480 221H442"/><path class="a" marker-end="url(#m)" d="M250 221H212"/><path class="a" marker-end="url(#m)" d="M750 102V146H620V188"/></g>
+<text class="s" x="685" y="139" text-anchor="middle">分割しない</text>
+<path class="r" marker-end="url(#m)" d="M530 190V146H345V104"/><text class="s" x="438" y="139" text-anchor="middle">問題があれば直す</text>
+<path class="r" marker-end="url(#m)" d="M115 252V292H345V254"/><text class="s" x="230" y="312" text-anchor="middle">寸法が合わなければ、実測補正をして出し直す</text>
+</svg>
+</div>
+<figcaption>実寸が決まるまで、その先へは進めない。赤い枠は、間違えると材料を無駄にする状態。</figcaption>
+</figure>
+
+<h2 id="f">業務の流れ</h2>
+<p>四角の印は機能の状態です。灰色の手順はソフトの外で行います。</p>
+<div id="flows"></div>
+
+<h2 id="g">画面</h2>
+<p>1 つの窓の中を、G1〜G5 の順に進みます。D は必要なときだけ開く小さな画面です。</p>
+<div class="scroll"><table id="screens"></table></div>
+
+<h2 id="k">機能の一覧</h2>
+<div class="ctl"><label>段階 <select id="fs"></select></label><label>状態 <select id="ft"><option value="">すべて</option><option value="done">済み</option><option value="part">一部</option><option value="todo">未着手</option><option value="next">v1.0 の後</option></select></label><label>確認 <select id="fc"><option value="">すべて</option><option value="no">受け入れの確認がないもの</option></select></label><span id="cnt" class="sub" role="status"></span></div>
+<div class="scroll"><table id="funcs"></table></div>
+<p class="sub">「確認」は、要件定義の 8 章で直接確かめる項目の番号です。</p>
+
+<h2 id="w">洗い出し</h2>
+<p>機能を画面と流れに当てはめて見つけたものです。</p>
+<h3>足りないもの</h3>
+<div class="scroll"><table>
+<tr><th>番号</th><th>見つかったこと</th><th>提案</th></tr>
+<tr><td>M1</td><td><b>縮尺が決まる前に、mm で指定する機能がある。</b>滑らかにする（OL-6）と形を整える（OL-9）は、動いてよい幅を mm で決めるが、流れでは寸法より前にある</td><td>この 2 つは、縮尺を決めた後に使えるようにする<br><b>→ 決定（2026-12-27）</b> 要件 OL-6・OL-9 に反映</td></tr>
+<tr><td>M2</td><td><b>縮尺の優先順位が決まっていない。</b>画像ごとに 2 点で縮尺を決めた（SC-8）後、全体の縮尺（SC-1）を変えると、その画像も変わるのか</td><td>2 点で決めた画像は変えない。個別に決めた部品と同じ扱いにする<br><b>→ 決定（2026-12-27）</b> 要件 SC-8 に反映</td></tr>
+<tr><td>M3</td><td><b>画像・部品・線を消す機能がない</b></td><td>選んで Delete キーで消す。元に戻せる<br><b>→ 決定（2026-12-27）</b> 要件 CM-7 に反映</td></tr>
+<tr><td>M4</td><td><b>設定を覚えておく機能がない。</b>カット範囲、実測補正、しきい値などを毎回入れることになる</td><td>次に開いたときも残す。実測補正は材料ごとに名前を付けて保存する<br><b>→ 決定（2026-12-27）</b> 要件 CM-8・DX-8 に反映</td></tr>
+<tr><td>M5</td><td><b>確認用の四角が小さすぎる。</b>100 mm の四角（DX-7）では、0.1% の誤差は 0.1 mm にしかならず、手では測りにくい</td><td>大きさを選べるようにする（100・500・1000 mm）。補正を掛けた四角かどうかも示す<br><b>→ 決定（2026-12-27）</b> 要件 DX-7 に反映</td></tr>
+<tr><td>M6</td><td><b>「このソフトについて」の画面がない。</b>使う部品のライセンス表示を載せる場所が要る</td><td>D6 として加える<br><b>→ 決定（2026-12-27）</b> 要件 CM-9 に反映</td></tr>
+<tr><td>M7</td><td><b>受け入れの確認がない必須機能が <span id="nt"></span> 件ある。</b>合わせ印、実測補正、作業の保存など</td><td>作る段階に入るとき、その段階の分を書き足す<br><b>→ 済み（2026-12-27）</b> T28〜T38 を要件定義 1.3 版に書き足した</td></tr>
+</table></div>
+<h3>重なっているもの</h3>
+<div class="scroll"><table>
+<tr><th>番号</th><th>見つかったこと</th><th>提案</th></tr>
+<tr><td>S1</td><td>枚数で等分する（SP-5）は、位置の提案（SP-4）と近い</td><td>残す。同じ画面の中の切り替えにして、画面を増やさない</td></tr>
+<tr><td>S2</td><td>滑らかにする（OL-6）と形を整える（OL-9）は、どちらも線のゆがみを減らす</td><td>両方残す。曲線は OL-6、直線と円は OL-9 と説明を添え、1 か所に並べる</td></tr>
+</table></div>
+<h3>決めてほしいこと</h3>
+<div class="scroll"><table>
+<tr><th>番号</th><th>質問</th><th>推奨</th></tr>
+<tr><td>Q1</td><td>M1〜M6 の提案を、要件定義に入れるか</td><td>すべて入れる。M7 は各段階で書き足す<br><b>→ 決定（2026-12-27）</b> 推奨どおり</td></tr>
+</table></div>
+
+<h2 id="c">構成</h2>
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 920 400" role="img" aria-label="パソコンの中で画面と処理の本体を分け、写真やPDFを読み込んでDXFを書き出し、制御ソフトを経てプロッタへ渡す構成図">
+<g text-anchor="middle">
+<rect class="b" x="20" y="50" width="150" height="50"/><text x="95" y="80">カメラの写真</text>
+<rect class="b" x="20" y="125" width="150" height="50"/><text x="95" y="155">PDF・DXF・画像</text>
+<rect class="b" x="20" y="200" width="150" height="50"/><text x="95" y="230">画面キャプチャ</text>
+<rect class="o" x="215" y="20" width="470" height="360"/><text x="450" y="42">パソコン（Windows 11、ネット接続は不要）</text>
+<rect class="b" x="235" y="60" width="430" height="60"/><text x="450" y="85">画面（Slint）</text><text class="s" x="450" y="106">表示、マウス、拡大・縮小、日本語</text>
+<rect class="o" x="235" y="155" width="430" height="135"/><text x="450" y="177">処理の本体（Rust。画面とは切り離す）</text>
+<rect class="b" x="250" y="195" width="92" height="76"/><text x="296" y="227">取り込み</text><text class="s" x="296" y="248">PDFium</text>
+<rect class="b" x="353" y="195" width="92" height="76"/><text x="399" y="227">画像処理</text><text class="s" x="399" y="248">補正・2値化</text>
+<rect class="b" x="456" y="195" width="92" height="76"/><text x="502" y="227">図形</text><text class="s" x="502" y="248">外形・分割</text>
+<rect class="b" x="559" y="195" width="92" height="76"/><text x="605" y="227">DXF</text><text class="s" x="605" y="248">点検・読み書き</text>
+<rect class="b" x="235" y="320" width="205" height="46"/><text x="337" y="348">作業ファイル</text>
+<rect class="b" x="460" y="320" width="205" height="46"/><text x="562" y="348">設定（レンズ・機械）</text>
+<rect class="c" x="740" y="125" width="160" height="50"/><text x="820" y="155">DXF ファイル</text>
+<rect class="b" x="740" y="215" width="160" height="50"/><text x="820" y="245">制御ソフト</text>
+<rect class="b" x="740" y="305" width="160" height="50"/><text x="820" y="335">カッティングプロッタ</text>
+</g>
+<g><path class="a" marker-end="url(#m)" d="M170 75H192V222H248"/><path class="a" d="M170 150H192"/><path class="a" d="M170 225H192V222"/><path class="a" marker-start="url(#m)" marker-end="url(#m)" d="M450 122V153"/><path class="a" marker-start="url(#m)" marker-end="url(#m)" d="M337 292V318"/><path class="a" marker-start="url(#m)" marker-end="url(#m)" d="M562 292V318"/><path class="a" marker-end="url(#m)" d="M651 233H712V150H738"/><path class="a" marker-end="url(#m)" d="M820 175V213"/><path class="a" marker-end="url(#m)" d="M820 265V303"/></g>
+</svg>
+</div>
+<figcaption>構成の案。処理の本体を画面から切り離すので、画面の部品を替えても作り直しにならず、本体だけで自動の確認ができる。</figcaption>
+</figure>
+</main>
+
+<script>
+// 進み具合を変えるときは F の最後の値だけを直す: todo / part / done / next。集計と印はここから作る
+const STAGES=[["要件定義と地図","done"],["画面の試作","done"],["一本通す"],["PDF・DXF と大きい型紙","part"],["並べる"],["仕上げる"],["写真の精度"],["公開の準備","part"]];
+const STAGE_DONE=["要件定義とこの地図がそろう","Slint で 5 項目を確かめる","写真 1 枚から DXF を作り、実際に切れる","大きい型紙を分けて切り、つなげる","複数の画像を 1 枚に並べ、それぞれ実寸にできる","広げる・整える・点検が使える","斜めの写真からも実寸を取れる","手引きとライセンス表示がそろい、公開の確認を取る"];
+// [番号, 名前, 画面, 段階(0=v1.0の後), 確認, 状態]
+const F=[
+["IN-1","画像を開く","G1",2,"T1","done"],["IN-2","貼り付ける","G1",4,"T9","done"],["IN-3","PDF のページを選ぶ","D1",3,"T2","done"],["IN-4","PDF の線を取り込む","D1",3,"T2","done"],["IN-5","PDF の画像を取り出す","D1",3,"T28","done"],["IN-6","写真の向きを合わせる","G1",2,"T28","done"],["IN-7","HEIC を開く","G1",0,"","next"],["IN-8","DXF を読み込む","G1",3,"T20","done"],
+["ED-1","レンズ補正の準備","D2",6,"T3","done"],["ED-2","レンズ補正を掛ける","G2",6,"T3","done"],["ED-3","傾き補正","G2",6,"T4","part"],["ED-4","2値化・しきい値","G4",2,"T1","done"],["ED-5","照明むら・ごみ取り・穴埋め","G4",6,"T29","done"],["ED-6","ブラシで手直し","G4",6,"T29","done"],
+["LY-1","囲んで切り抜く","G3",4,"T30","done"],["LY-2","複数の画像を並べる","G3",4,"T5","done"],["LY-3","移動・回転","G3",4,"T30","done"],["LY-4","複製・整列","G3",4,"T30","done"],["LY-5","カット範囲とはみ出し","D5",3,"T8","done"],["LY-6","左右・上下の反転","G3",4,"T16","done"],["LY-7","名札を付ける","G4",5,"T16・T19","done"],
+["OL-1","外形認識（個別・全部）","G4",2,"T1・T5","done"],["OL-2","内側の穴を切る","G4",5,"T13","done"],["OL-3","広げる・縮める","G4",5,"T6・T18","done"],["OL-4","角の丸め方を選ぶ","G4",5,"T32","done"],["OL-5","枠を書く","G4",5,"T31","done"],["OL-6","滑らかにする","G4",5,"T32","done"],["OL-7","点を動かす・足す・消す","G4",5,"T31","done"],["OL-8","線画を 1 本の線で取る","G4",0,"","next"],["OL-9","形を整える","G4",5,"T17・T24","done"],["OL-10","左右対称にそろえる","G4",0,"","next"],["OL-11","スポンジの指掛け","G4",0,"","next"],["OL-12","要る線を選ぶ","G4",3,"T31","done"],["OL-13","選択枠をカット線にする","G3",4,"T31","done"],
+["SC-1","全体の縮尺","G4",2,"T7","done"],["SC-2","個別の縮尺","G4",4,"T7","done"],["SC-3","縦横比の固定・解除","G4",4,"T33","done"],["SC-4","縮尺を画像ごとに持つ","G4",4,"T5","done"],["SC-5","傾き補正で縮尺も決める","G2",6,"T4","part"],["SC-6","寸法を常に表示","G4",2,"T33","done"],["SC-7","個別の印・全体に戻す","G4",4,"T33","done"],["SC-8","2 点で画像の縮尺を決める","G4",2,"T22・T25","done"],
+["SP-1","分ける位置を入れる","D3",3,"T12・T13・T15","done"],["SP-2","重ね幅を入れる","D3",3,"T12・T14・T15","done"],["SP-3","合わせ印を付ける","D3",3,"T34","done"],["SP-4","紙の大きさから位置を提案","D3",3,"T14","done"],["SP-5","枚数で等分","D3",3,"T34","done"],["SP-6","片ごとに DXF を保存","D3",3,"T34","done"],["SP-7","つないだ後の寸法一覧","D3",3,"T34","done"],["SP-8","分割の解除と反映","D3",3,"T34","done"],
+["DX-1","DXF を保存","G5",2,"T1","done"],["DX-2","DXF 2000・mm","G5",2,"T21","part"],["DX-3","直線・円弧・円に置き換え","G5",2,"T10","done"],["DX-4","短すぎる線を作らない","G5",2,"T10","done"],["DX-5","レイヤーで分ける","G5",3,"T19","done"],["DX-6","出力前の点検","G5",5,"T8・T35","done"],["DX-7","確認用の四角","G5",2,"T21","part"],["DX-8","実測補正","D4",3,"T27・T36","done"],["DX-9","実寸で印刷","G5",0,"","next"],
+["CM-1","日本語の画面","共通",2,"T11","done"],["CM-2","元に戻す・やり直し","共通",2,"T30","done"],["CM-3","作業の保存と再開","共通",4,"T37","done"],["CM-4","自動保存と復旧","共通",7,"T37","done"],["CM-5","日本語のファイル名","共通",2,"T11","done"],["CM-6","作業シートの拡大・縮小","共通",2,"T23","done"],["CM-7","選んだ物を消す","共通",4,"T26","done"],["CM-8","設定を覚える","D5",3,"T27","done"],["CM-9","このソフトについて","D6",7,"T11","done"]];
+const SCREENS=[["G1","取り込み","始めに開く","画像や図面を入れる"],["G2","補正","写真を選ぶ","歪みと傾きを直す"],["G3","切り抜き・配置","作業シート","囲んで切り抜き、並べる"],["G4","外形・寸法","作業シート","外形を取り、実寸を決めて仕上げる"],["G5","点検・出力","作業シート","問題を直し、DXF を出す"],["D1","PDF のページを選ぶ","G1 で PDF を開く","ページと、線か画像かを選ぶ"],["D2","レンズ補正の準備","G2","格子の写真からレンズの設定を作る"],["D3","分割の設定","G5。紙だけ","位置・重ね幅・印を決める"],["D4","実測補正","G5","測った値を入れる"],["D5","機械の設定","メニュー","カット範囲を決め、設定を残す"],["D6","このソフトについて","メニュー","版とライセンスを見る"],["共通","どの画面でも使うもの","—","保存、元に戻す、拡大・縮小"]];
+const OUT="ソフトの外";
+const FLOWS=[
+["F1","写真から型紙を作る",[["撮る",OUT,[],"基準の大きさが分かる物と一緒に撮る"],["開く","G1",["IN-1","IN-6"]],["歪みと傾きを直す","G2",["ED-2","ED-3","SC-5"]],["切り抜く","G3",["LY-1"]],["外形を取る","G4",["ED-4","ED-5","ED-6","OL-1","OL-7"]],["実寸を決める","G4",["SC-1","SC-6","SC-8"]],["仕上げる","G4",["OL-2","OL-3","OL-4","OL-6","OL-9","LY-7"]],["点検して出す","G5",["DX-1","DX-2","DX-3","DX-4","DX-5","DX-6"]],["切る",OUT,[],"制御ソフトで単位を mm にして読む"]]],
+["F2","図面の PDF・DXF から型紙を作る",[["開く","G1・D1",["IN-3","IN-4","IN-5","IN-8"]],["要る線を選ぶ","G4",["OL-12"]],["実寸を確かめる","G4",["SC-1","SC-6"]],["仕上げる","G4",["OL-3","OL-5","LY-7"]],["点検して出す","G5",["DX-1","DX-6"]],["切る",OUT,[],"F1 と同じ"]]],
+["F3","複数の画像を 1 枚に並べる",[["まとめて入れる","G1",["IN-1","IN-2"]],["切り抜いて並べる","G3",["LY-1","LY-2","LY-3","LY-4","LY-6","OL-13"]],["外形を取る","G4",["OL-1"]],["画像や部品ごとに実寸を決める","G4",["SC-4","SC-8","SC-2","SC-3","SC-7"]],["点検して出す","G5",["DX-1","DX-6"]]]],
+["F4","大きい紙の型紙を分けて、つなぐ",[["カット範囲を決める","D5",["LY-5","CM-8"]],["型紙を仕上げる","G4",[],"F1 か F2 で作る"],["分ける","D3",["SP-1","SP-2","SP-4","SP-5","SP-8"]],["印を付ける","D3",["SP-3"]],["片ごとに出す","G5",["SP-6","DX-6"]],["切ってつなぐ",OUT,[],"印を合わせ、重ねて貼る"],["寸法を確かめる",OUT,["SP-7"]]]],
+["F5","レンズ補正の準備（カメラごとに 1 回）",[["格子を印刷して板に貼る","D2",["ED-1"]],["角度を変えて撮る",OUT,[],"10 枚ほど"],["読み込んで計算する","D2",["ED-1"]],["写真に掛ける","G2",["ED-2"]]]],
+["F6","試し切りで寸法を合わせる",[["確認用の四角を出す","G5",["DX-7"]],["切って測る",OUT,[],"縦と横を別々に測る"],["測った値を入れる","D4",["DX-8"]],["もう一度出して切る","G5",["DX-1"]]]]];
+const L={todo:"未着手",part:"一部",done:"済み",next:"v1.0 の後"},$=i=>document.getElementById(i),by=Object.fromEntries(F.map(f=>[f[0],f]));
+const pill=s=>`<span class="pill ${s}">${L[s]}</span>`;
+const roll=a=>{a=a.filter(f=>f[5]!="next");return !a.length?null:a.every(f=>f[5]=="done")?"done":a.every(f=>f[5]=="todo")?"todo":"part"};
+const must=F.filter(f=>f[5]!="next"),dn=must.filter(f=>f[5]=="done").length,pt=must.filter(f=>f[5]=="part").length;
+$("sum").innerHTML=`<b>v1.0 の機能はすべて作り終えました（0.9.0）。残りは、実際の写真で測る確認（T4）と、実際に切って測る確認（T21）、公開です。</b>v1.0 の必須 ${must.length} 件のうち、済み ${dn} 件、一部 ${pt} 件、未着手 ${must.length-dn-pt} 件です。このほか、v1.0 の後に回したものが ${F.length-must.length} 件あります。`;
+$("stage").innerHTML="<tr><th>段階</th><th>ここまでできたら終わり</th><th>機能</th><th>状態</th></tr>"+STAGES.map((s,i)=>{const a=F.filter(f=>f[3]==i&&i);const d=a.filter(f=>f[5]=="done").length;return `<tr><td>${i} ${s[0]}</td><td>${STAGE_DONE[i]}</td><td class="n">${a.length?d+" / "+a.length:"—"}</td><td>${pill(s[1]||roll(a))}</td></tr>`}).join("");
+$("flows").innerHTML=FLOWS.map(([c,t,st])=>`<h3>${c} ${t}</h3><ol class="flow">`+st.map(([n,g,ids,note])=>`<li class="${g==OUT?"out":""}"><b>${n}</b><span class="scr">${g}</span>${note||""}${ids.map(i=>`<span class="f ${by[i][5]}">${by[i][1]}<span class="n">（${i}）</span></span>`).join("")}</li>`).join("")+"</ol>").join("");
+const inFlow=i=>FLOWS.filter(f=>f[2].some(s=>s[2].includes(i))).map(f=>f[0]).join("・");
+$("screens").innerHTML="<tr><th>画面</th><th>名前</th><th>開き方</th><th>すること</th><th>機能</th><th>状態</th></tr>"+SCREENS.map(([c,n,o,d])=>{const a=F.filter(f=>f[2]==c);return `<tr><td>${c}</td><td>${n}</td><td>${o}</td><td>${d}</td><td>${a.map(f=>f[0]).join("、")||"—"}</td><td>${pill(roll(a)||"todo")}</td></tr>`}).join("");
+$("nt").textContent=must.filter(f=>!f[4]).length;
+$("fs").innerHTML='<option value="">すべて</option>'+STAGES.map((s,i)=>i>1?`<option value="${i}">${i} ${s[0]}</option>`:"").join("")+'<option value="0">v1.0 の後</option>';
+function draw(){const s=$("fs").value,t=$("ft").value,c=$("fc").value;const a=F.filter(f=>(s===""||f[3]==s)&&(!t||f[5]==t)&&(!c||(!f[4]&&f[5]!="next")));$("cnt").textContent=a.length+" 件";$("funcs").innerHTML="<tr><th>番号</th><th>機能</th><th>画面</th><th>流れ</th><th>段階</th><th>確認</th><th>状態</th></tr>"+(a.map(f=>`<tr><td>${f[0]}</td><td>${f[1]}</td><td>${f[2]}</td><td>${f[2]=="共通"?"すべて":inFlow(f[0])||"—"}</td><td>${f[3]?f[3]+" "+STAGES[f[3]][0]:"—"}</td><td>${f[4]||"なし"}</td><td>${pill(f[5])}</td></tr>`).join("")||'<tr><td colspan="7">当てはまる機能はありません。条件を「すべて」に戻してください。</td></tr>')}
+["fs","ft","fc"].forEach(i=>$(i).onchange=draw);draw();
+</script>
+</body>
+</html>
