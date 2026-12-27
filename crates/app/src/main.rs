@@ -10,6 +10,7 @@ mod editor;
 mod shots;
 mod state;
 mod trash;
+mod update;
 
 use editor::{BUSY, Button, Editor, Mods, SQUARES, Then, recog_allows};
 use katagami_core::geom::pt;
@@ -22,6 +23,8 @@ use slint::{
     VecModel,
 };
 use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
@@ -37,6 +40,7 @@ const AUTOSAVE: Duration = Duration::from_secs(30);
 enum Done {
     Lens(Box<Result<Lens, String>>),
     AutoSave(u64, Result<(), String>),
+    Update(Option<update::Version>),
 }
 
 /// クリップボードの中身が変わるたびに増える番号。
@@ -240,6 +244,12 @@ impl Main {
             Cmd::ChecksSave => self.save_checks(),
             Cmd::SquareSave => self.save_square(),
             Cmd::LensSheet => self.save_sheet(n),
+            Cmd::Github => self.open_page(update::REPO),
+            Cmd::UpdatePage => self.open_update_page(),
+            Cmd::UpdateCheck => {
+                self.check_update();
+                Ok(())
+            }
             Cmd::LensPhotos => self.lens(),
             Cmd::AnswerSave => match self.save(false) {
                 Ok(true) => self.go_on(),
@@ -519,14 +529,7 @@ impl Main {
     fn open_patterns(&self) -> Result<(), String> {
         let dir = self.ed.borrow_mut().pattern_folder()?;
         if !self.quiet {
-            use std::os::windows::process::CommandExt;
-            // 名前だけで呼ぶと、ソフトの横に置かれた explorer.exe が先に動く
-            let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-            std::process::Command::new(Path::new(&windows).join("explorer.exe"))
-                // 「,」は explorer の区切りなので、引用符で囲む。パスに引用符は入らない
-                .raw_arg(format!("\"{}\"", dir.display()))
-                .spawn()
-                .map_err(|_| "フォルダを開けませんでした。")?;
+            explorer(&dir).map_err(|_| "フォルダを開けませんでした。")?;
         }
         Ok(())
     }
@@ -544,11 +547,36 @@ impl Main {
         }
         let dir = self.settings.parent().ok_or("場所が分かりません。")?;
         std::fs::create_dir_all(dir).map_err(|_| "フォルダを作れませんでした。")?;
-        std::process::Command::new("explorer")
-            .arg(dir)
-            .spawn()
-            .map_err(|_| "フォルダを開けませんでした。")?;
+        explorer(dir).map_err(|_| "フォルダを開けませんでした。")?;
         Ok(())
+    }
+
+    /// 既定のブラウザで開く。
+    fn open_page(&self, url: &str) -> Result<(), String> {
+        if !self.quiet {
+            explorer(url).map_err(|_| "ページを開けませんでした。")?;
+        }
+        Ok(())
+    }
+
+    fn open_update_page(&self) -> Result<(), String> {
+        let found = self.ed.borrow().update;
+        match found {
+            update::Check::Newer(v) => self.open_page(&v.page()),
+            _ => Ok(()),
+        }
+    }
+
+    /// 通信で画面が固まらないように、別のスレッドで訊く。
+    fn check_update(&self) {
+        if self.quiet || !self.ed.borrow_mut().update.start() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Update(update::latest()));
+        });
+        self.jobs.borrow_mut().push(rx);
     }
 
     fn export_pdf(&self) -> Result<(), String> {
@@ -680,6 +708,7 @@ impl Main {
         });
         for d in done {
             match d {
+                Done::Update(v) => self.ed.borrow_mut().update.finish(v),
                 Done::Lens(r) => {
                     self.busy.borrow_mut().clear();
                     self.auto_busy.set(false);
@@ -770,6 +799,18 @@ impl Main {
         self.run(cmd, 0);
         true
     }
+}
+
+/// エクスプローラーでフォルダやページを開く。
+fn explorer(target: impl AsRef<OsStr>) -> std::io::Result<()> {
+    // 「,」は explorer の区切りなので、引用符で囲む。パスと URL に引用符は入らない
+    let mut arg = OsString::from("\"");
+    arg.push(target);
+    arg.push("\"");
+    std::process::Command::new(update::windows_dir().join("explorer.exe"))
+        .raw_arg(arg)
+        .spawn()
+        .map(|_| ())
 }
 
 fn calibrate(name: &str, files: &[PathBuf]) -> Result<Lens, String> {

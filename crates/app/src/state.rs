@@ -1,6 +1,7 @@
 //! 編集の中身を、画面に出す言葉と数に直す。
 
 use crate::editor::{Editor, Pending, SQUARES, Then, paper_name};
+use crate::update::Check;
 use crate::{Dialog, Field, Item, JointRow, Out, PatternRow, State, Step, Tool};
 use katagami_core::doc::{LineKind, ScaleBy};
 use katagami_core::geom::Rect;
@@ -799,6 +800,11 @@ pub fn state(e: &mut Editor) -> State {
                 e.left_over.len()
             )
             .into();
+        }
+        Dialog::About => {
+            s.update_text = e.update.text().into();
+            s.update_busy = e.update == Check::Busy;
+            s.update_newer = matches!(e.update, Check::Newer(_));
         }
         _ => {}
     }

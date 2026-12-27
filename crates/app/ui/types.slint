@@ -25,6 +25,7 @@ export enum Cmd {
     silhouette, recognize, recog-prev, recog-next, recog-apply, recog-replace, recog-keep,
     recog-quit, recog-discard,
     fit, fit-selected, zoom-in, zoom-out, close-dialog, about,
+    github, update-check, update-page,
     select-source, select-part, place-source, delete-source,
     // 取り込み
     pdf-page, pdf-lines, pdf-images, pdf-whole, pdf-real, dxf-unit,
@@ -261,6 +262,9 @@ export struct State {
     pdf-real: bool,
     lens-name: string,
     lens-result: string,
+    update-text: string,
+    update-busy: bool,
+    update-newer: bool,
     dialog-text: string,
 }
 

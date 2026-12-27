@@ -3,6 +3,7 @@
 
 use crate::editor::Editor;
 use crate::editor::{Button, Mods, Then};
+use crate::update::{Check, Version};
 use crate::{Cmd, Dialog, Field, MainWindow, Shared, Step, Tool, start};
 use katagami_core::geom::{Affine, Pt, Rect, pt};
 use katagami_core::output;
@@ -314,6 +315,14 @@ fn scenes() -> Vec<(&'static str, Run)> {
     );
     add("24_小窓_機械", Box::new(|e| e.run(Cmd::MachineDialog, 0)));
     add("25_小窓_情報", Box::new(|e| e.run(Cmd::About, 0)));
+    add(
+        "25b_小窓_情報_新しい版",
+        Box::new(|e| {
+            e.run(Cmd::About, 0);
+            // 通信はしないで、見つかったことにする
+            e.update = Check::Newer(Version::parse("999.0.0").expect("版"));
+        }),
+    );
     add("26_小窓_確かめ", Box::new(|e| e.dialog = Dialog::Confirm));
     add(
         "27_小窓_復旧",

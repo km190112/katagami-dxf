@@ -12,8 +12,6 @@ slint = { version = "1.19.1", features = ["unstable-winit-030", "raw-window-hand
 arboard = "3.7"
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
-
-[dev-dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [build-dependencies]

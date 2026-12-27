@@ -247,12 +247,23 @@ component AboutDialog inherits Card {
             spacing: 6px;
             Text { text: "型紙DXF " + App.version; font-size: 15px; font-weight: 600; }
             Note { text: "写真・PDF・DXF から、実寸の型紙 DXF を作ります。ライセンスは MIT です。無保証です。切る前に、必ず寸法を確かめてください。"; }
-            Note { text: "写真や図面を、外部へ送ることはありません。"; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Do { text: "GitHub のページを開く"; cmd: Cmd.github; }
+                Do { text: "最新版を確かめる"; enabled: !App.s.update-busy; cmd: Cmd.update-check; }
+            }
+            if App.s.update-text != "": Text { text: App.s.update-text; wrap: word-wrap; }
+            if App.s.update-newer: HorizontalLayout {
+                alignment: start;
+                Do { text: "ダウンロードのページを開く"; primary: true; cmd: Cmd.update-page; }
+            }
+            Note { text: "「最新版を確かめる」を押したときだけ、GitHub に接続します。写真や図面を、外部へ送ることはありません。"; }
         }
         AboutSlint { width: 190px; }
     }
     Text { text: "使っている部品とライセンス"; font-weight: 600; }
-    TextEdit { height: 230px; read-only: true; text: App.notices; font-size: 12px; }
+    TextEdit { min-height: 100px; preferred-height: 230px; read-only: true; text: App.notices; font-size: 12px; }
 }
 
 component ConfirmDialog inherits Card {

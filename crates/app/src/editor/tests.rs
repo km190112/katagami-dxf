@@ -1869,6 +1869,21 @@ fn 紙を重ねた細工の作業でも_点検の行は増えすぎない() {
 }
 
 #[test]
+fn 情報の小窓を開き直すと_確かめた結果は消える() {
+    let mut e = editor();
+    e.run(Cmd::About, 0);
+    e.update = update::Check::Latest;
+    e.run(Cmd::CloseDialog, 0);
+    e.run(Cmd::About, 0);
+    assert_eq!(e.update, update::Check::Idle);
+    // 確かめている途中なら残し、二度目は問い合わせない
+    assert!(e.update.start());
+    e.run(Cmd::CloseDialog, 0);
+    e.run(Cmd::About, 0);
+    assert!(!e.update.start());
+}
+
+#[test]
 fn 小窓が開いている間は_後ろの形を変える操作が効かない() {
     // Tab キーで後ろのボタンへ移ると、小窓が開いていても押せる
     let (mut e, _) = ready();

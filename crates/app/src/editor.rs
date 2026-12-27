@@ -1,6 +1,6 @@
 //! 編集の中身。画面の部品には触れないので、テストから直接動かせる。
 
-use crate::{Cmd, Dialog, Field, Out, Step, Tool};
+use crate::{Cmd, Dialog, Field, Out, Step, Tool, update};
 
 mod config;
 mod paper;
@@ -264,6 +264,8 @@ pub struct Editor {
     pub pdf: Option<PdfOpen>,
     pub waiting_dxf: Option<(String, Vec<u8>)>,
     pub lens_result: Option<Result<Lens, String>>,
+    /// 最新版の確かめ
+    pub update: update::Check,
 
     pub source: Option<Id>,
     pub parts: Vec<Id>,
@@ -362,6 +364,7 @@ impl Editor {
             pdf: None,
             waiting_dxf: None,
             lens_result: None,
+            update: Default::default(),
             source: None,
             parts: vec![],
             lines: vec![],
@@ -2268,7 +2271,10 @@ impl Editor {
                 }
             }
             Cmd::CloseDialog => self.close_dialog(),
-            Cmd::About => self.dialog = Dialog::About,
+            Cmd::About => {
+                self.dialog = Dialog::About;
+                self.update.reopen();
+            }
             Cmd::SelectSource => {
                 let was = (self.in_image(), self.image_id());
                 self.source = Some(id);
@@ -2747,7 +2753,10 @@ impl Editor {
             | Cmd::RecogNext
             | Cmd::RecogApply
             | Cmd::RecogQuit
-            | Cmd::RecogDiscard => {}
+            | Cmd::RecogDiscard
+            | Cmd::Github
+            | Cmd::UpdateCheck
+            | Cmd::UpdatePage => {}
         }
         Ok(())
     }
