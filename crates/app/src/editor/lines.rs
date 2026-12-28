@@ -14,6 +14,8 @@ pub struct LineBox {
     pub rect: Rect,
     /// 元の単位 → 作業シート
     pub to_sheet: Affine,
+    /// 文字の枠。縦横の比を保つので、角のつまみだけを出す
+    pub corners_only: bool,
 }
 
 impl LineBox {
@@ -26,19 +28,23 @@ impl LineBox {
     pub fn corners(&self) -> [Pt; 4] {
         self.rect.corners().map(|c| self.to_sheet.apply(c))
     }
-    /// 8 個のつまみ。幅か高さがない向きには出さない
+    /// つまみ。幅か高さがない向きには出さない
     pub fn handles(&self) -> impl Iterator<Item = (i8, i8, Pt)> + '_ {
         let (w, h) = (self.rect.w(), self.rect.h());
+        let corners = self.corners_only;
         [-1i8, 0, 1]
             .into_iter()
             .flat_map(|hy| [-1i8, 0, 1].map(|hx| (hx, hy)))
             .filter(move |&(hx, hy)| {
-                (hx, hy) != (0, 0) && (hx == 0 || w > 1e-9) && (hy == 0 || h > 1e-9)
+                (hx, hy) != (0, 0)
+                    && (!corners || hx != 0 && hy != 0)
+                    && (hx == 0 || w > 1e-9)
+                    && (hy == 0 || h > 1e-9)
             })
             .map(|(hx, hy)| (hx, hy, self.at(hx, hy)))
     }
     /// `q` でつかめるつまみ。枠の内側は 4 分の 1 までにして、小さい枠でも真ん中で動かせるようにする
-    fn handle_at(&self, q: Pt, near: f64) -> Option<(i8, i8, Pt)> {
+    pub(super) fn handle_at(&self, q: Pt, near: f64) -> Option<(i8, i8, Pt)> {
         let c = self.rect.center();
         let o = self.to_sheet.apply(c);
         // 画面の向きでの、枠の軸の向きと長さ
@@ -103,7 +109,21 @@ fn crosses(points: &[Pt], closed: bool, r: &Rect) -> bool {
 
 impl Editor {
     pub fn line_box(&self) -> Option<LineBox> {
-        if self.tool != Tool::Lines || self.lines.is_empty() || self.in_image() || self.printing() {
+        if self.in_image() || self.printing() {
+            return None;
+        }
+        // 文字を 1 つだけ選んでいれば、文字全体の枠
+        if let Some(t) = self.text()
+            && self.step != Step::Output
+            && (self.tool == Tool::Select || self.tool == Tool::Lines && self.lines.is_empty())
+        {
+            return Some(LineBox {
+                rect: self.doc.extent(t)?,
+                to_sheet: self.doc.to_sheet(t),
+                corners_only: true,
+            });
+        }
+        if self.tool != Tool::Lines || self.lines.is_empty() {
             return None;
         }
         let p = self.part()?;
@@ -117,6 +137,7 @@ impl Editor {
         Some(LineBox {
             rect,
             to_sheet: self.doc.to_sheet(p),
+            corners_only: false,
         })
     }
 
@@ -146,6 +167,20 @@ impl Editor {
 
     pub(super) fn down_lines(&mut self, q: Pt, near: f64, mods: Mods) {
         let add = mods.ctrl || mods.shift;
+        if self.grab_corner(q, near) {
+            return;
+        }
+        // 文字は丸ごと選んで動かす
+        let on_text = self
+            .doc
+            .parts
+            .iter()
+            .any(|p| p.text.is_some() && self.doc.hit(p, q, near));
+        if on_text {
+            self.lines.clear();
+            self.points.clear();
+            return self.down_select(q, near, mods);
+        }
         let frame = self.line_box();
         // つまみは、Shift を押しながらでもつかめる
         if let Some(b) = frame
@@ -303,6 +338,9 @@ impl Editor {
 
     /// 大きさを変えている間の、幅と高さ。縮尺が決まっていなければ None。
     pub fn sizing(&self) -> Option<(f64, f64)> {
+        if let Drag::Grow { part, on: true, .. } = self.drag {
+            return self.doc.frame_size(self.doc.part(part)?);
+        }
         let Drag::Size {
             part,
             rect,
@@ -350,7 +388,9 @@ impl Editor {
         let mut found = Vec::new();
         for id in ids {
             let cuts = self.cuts(id);
-            let Some(p) = self.doc.part(id) else { continue };
+            let Some(p) = self.doc.part(id).filter(|p| !p.is_print_text()) else {
+                continue;
+            };
             let hit = |path: &Path, m: &Affine| {
                 let Some(b) = path.bounds() else { return false };
                 Rect::of(b.corners().map(|c| m.apply(c))).is_some_and(|b| r.touches(&b))
@@ -425,7 +465,7 @@ impl Editor {
             .doc
             .parts
             .iter()
-            .filter(|p| picked.is_empty() || picked.contains(&p.id))
+            .filter(|p| !p.is_print_text() && (picked.is_empty() || picked.contains(&p.id)))
             .flat_map(|p| p.lines.iter().map(|l| (p.id, l.id)))
             .collect();
         if list.is_empty() {

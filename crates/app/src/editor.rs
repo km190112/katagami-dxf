@@ -10,6 +10,7 @@ mod pattern;
 mod recognize;
 pub use recognize::{BUSY, Recog, recog_allows};
 mod sizes;
+mod texts;
 use katagami_core::cut::{self, Joint, Split};
 use katagami_core::doc::{
     Clip, CutLine, Doc, Finish, Id, Image, Label, Line, LineKind, Part, ScaleBy,
@@ -19,6 +20,7 @@ use katagami_core::output::{self, Job, Options};
 use katagami_core::photo::{Lens, Tilt, order_corners};
 use katagami_core::raster::{Binarize, Field as Bits, Picture, Stroke};
 use katagami_core::store::{self, Settings};
+use katagami_core::text::{self, Text, TextKind};
 use katagami_core::view::View;
 use katagami_core::{dxf, fit, input, pdf, photo};
 pub use paper::{PrintView, paper_name};
@@ -37,6 +39,7 @@ fn changes_shapes(cmd: Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Delete
+            | Cmd::TextPut
             | Cmd::PlaceSource
             | Cmd::DeleteSource
             | Cmd::Auto
@@ -82,7 +85,6 @@ fn changes_shapes(cmd: Cmd) -> bool {
             | Cmd::Tidy
             | Cmd::PutRect
             | Cmd::PutCircle
-            | Cmd::Label
             | Cmd::LabelDirection
             | Cmd::LabelOutput
     )
@@ -182,6 +184,18 @@ enum Drag {
         off: Pt,
         start: lines::Held,
         k: Pt,
+        on: bool,
+    },
+    /// 文字の大きさを、角のつまみで変える
+    Grow {
+        part: Id,
+        /// 動かさない角と、つかんだ角 (シートの上)
+        anchor: Pt,
+        corner: Pt,
+        off: Pt,
+        /// 始めの中心と高さ
+        pos: Pt,
+        height: f64,
         on: bool,
     },
     /// 「囲んで消す」の四角と、掛かっている線
@@ -497,7 +511,12 @@ impl Editor {
         let before = self.doc.clone();
         self.merge = None;
         // 保存できない作業になる操作は、その場で断る。後で保存のときに困らないようにする
-        match f(&mut self.doc).and_then(|v| self.doc.check().map(|_| v)) {
+        let done = f(&mut self.doc).and_then(|v| {
+            // 文字の部品を合わせるのは、ここと、引いている間の `moved` だけ
+            self.doc.follow(&before);
+            self.doc.check().map(|_| v)
+        });
+        match done {
             Ok(v) => {
                 self.remember(before);
                 Some(v)
@@ -536,6 +555,7 @@ impl Editor {
                 | Drag::Joint { .. }
                 | Drag::Lines { .. }
                 | Drag::Size { .. }
+                | Drag::Grow { .. }
                 | Drag::Sweep { .. }
         ) {
             self.drag = Drag::None;
@@ -567,6 +587,7 @@ impl Editor {
         if same {
             let before = self.doc.clone();
             f(&mut self.doc);
+            self.doc.follow(&before);
             if let Err(e) = self.doc.check() {
                 self.doc = before;
                 self.warn(e);
@@ -1236,7 +1257,8 @@ impl Editor {
             .doc
             .parts
             .iter()
-            .find(|p| p.lines.iter().any(|l| l.on))
+            .find(|p| p.text.is_none() && p.lines.iter().any(|l| l.on))
+            .or(self.doc.parts.iter().find(|p| p.text.is_none()))
             .or(self.doc.parts.first());
         first
             .and_then(|p| self.doc.source(p.source))
@@ -1465,6 +1487,9 @@ impl Editor {
             self.drag = Drag::Joint { x, i, on: false };
             return;
         }
+        if !fixed && self.grab_corner(q, near) {
+            return;
+        }
         if let Some(h) = self.handle()
             && h.dist(q) <= near * 1.3
             && let Some(p) = self.part()
@@ -1484,9 +1509,11 @@ impl Editor {
             .rev()
             .filter(|p| self.doc.hit(p, q, near))
             .collect();
+        // 文字は手前にある物として扱う
         let hit = hits
             .iter()
-            .find(|p| !p.origin)
+            .find(|p| p.text.is_some())
+            .or_else(|| hits.iter().find(|p| !p.origin))
             .or(hits.first())
             .map(|p| p.id);
         match hit {
@@ -1671,6 +1698,7 @@ impl Editor {
             | Drag::Sheet { on: false, .. }
             | Drag::Lines { on: false, .. }
             | Drag::Size { on: false, .. }
+            | Drag::Grow { on: false, .. }
             | Drag::Blank
                 if still => {}
             Drag::None => {}
@@ -1847,10 +1875,43 @@ impl Editor {
                     on: true,
                 };
             }
+            Drag::Grow {
+                part,
+                anchor,
+                corner,
+                off,
+                pos,
+                height,
+                on,
+            } => {
+                self.begin(on);
+                self.grow(part, (anchor, corner), q + off, pos, height);
+                self.drag = Drag::Grow {
+                    part,
+                    anchor,
+                    corner,
+                    off,
+                    pos,
+                    height,
+                    on: true,
+                };
+            }
             Drag::Sweep { from, .. } => {
                 let hit = Arc::new(self.lines_in(Rect::new(from, q)));
                 self.drag = Drag::Sweep { from, hit };
             }
+        }
+        if matches!(
+            self.drag,
+            Drag::Move { on: true, .. }
+                | Drag::Vertex { on: true, .. }
+                | Drag::Rotate { on: true, .. }
+                | Drag::Lines { on: true, .. }
+                | Drag::Size { on: true, .. }
+        ) && let Some(before) = self.undo.last()
+        {
+            // 引き始める前と比べる
+            self.doc.follow(before);
         }
     }
 
@@ -1935,6 +1996,7 @@ impl Editor {
                 let ok = |b: Rect| r.contains_rect(&b);
                 p.lines
                     .iter()
+                    .filter(|_| p.text.is_none())
                     .filter(|l| l.path.transform(&m, 0.05).bounds().is_some_and(ok))
                     .map(|l| l.id)
                     .collect()
@@ -1991,6 +2053,10 @@ impl Editor {
     /// いちばん近い線。選んでいる部品を先に見る。
     fn line_at(&self, q: Pt, near: f64) -> Option<(Id, Id)> {
         let find = |p: &Part| {
+            // 印字の文字の線は直さない。「線を選ぶ」では、文字は丸ごと扱う
+            if p.is_print_text() || self.tool == Tool::Lines && p.text.is_some() {
+                return None;
+            }
             let u = self.doc.to_sheet(p).inverse()?.apply(q);
             let (sx, sy) = self.doc.scale_of(p);
             let k = sx.min(sy);
@@ -2051,7 +2117,8 @@ impl Editor {
     }
     /// 回転のつまみの場所 (シートの上)。
     pub fn handle(&self) -> Option<Pt> {
-        if self.tool != Tool::Select
+        let tool = self.tool == Tool::Select || self.tool == Tool::Lines && self.text().is_some();
+        if !tool
             || self.parts.len() != 1
             || self.step == Step::Output
             || self.in_image()
@@ -2165,18 +2232,9 @@ impl Editor {
             return;
         };
         // 部品の上に書いた線は、その部品の線にする
-        let own = self
-            .part()
-            .filter(|p| self.doc.hit(p, at, 0.0))
-            .map(|p| p.id);
-        let hit = own.or_else(|| {
-            self.doc
-                .parts
-                .iter()
-                .rev()
-                .find(|p| self.doc.hit(p, at, 0.0))
-                .map(|p| p.id)
-        });
+        let on = |p: &Part| p.text.is_none() && self.doc.hit(p, at, 0.0);
+        let own = self.part().filter(|p| on(p)).map(|p| p.id);
+        let hit = own.or_else(|| self.doc.parts.iter().rev().find(|p| on(p)).map(|p| p.id));
         match hit {
             Some(id) => {
                 if let Some(line) =
@@ -2247,6 +2305,30 @@ impl Editor {
     fn each_part(&mut self, f: impl Fn(&mut Part)) {
         self.each(|d, id| {
             f(d.part_mut(id).ok_or("部品がありません。")?);
+            Ok(())
+        });
+    }
+    /// 名札を付ける・外す。出力の画面でも効く。
+    fn set_labels(&mut self, ids: &[Id], on: bool) {
+        let height = self.set.label_height;
+        let wrong = |p: &&Part| ids.contains(&p.id) && p.label.is_some() != on;
+        if !self.doc.parts.iter().any(|p| wrong(&p)) {
+            return;
+        }
+        self.edit(|d| {
+            for p in d.parts.iter_mut().filter(|p| ids.contains(&p.id)) {
+                if !on {
+                    p.label = None;
+                } else if p.label.is_none() {
+                    p.label = Some(Label {
+                        text: p.name.clone(),
+                        height,
+                        at: pt(0.0, 0.0),
+                        direction: true,
+                        output: false,
+                    });
+                }
+            }
             Ok(())
         });
     }
@@ -2369,9 +2451,11 @@ impl Editor {
         }
         // Tab キーで後ろのボタンへ移ると、小窓が開いていても押せる。形を変える操作は効かせない
         if self.dialog != Dialog::None
-            && (matches!(cmd, Cmd::Undo | Cmd::Redo)
-                || changes_shapes(cmd)
-                    && !matches!(cmd, Cmd::PatternOverwrite | Cmd::PatternRemoveYes))
+            && (matches!(
+                cmd,
+                Cmd::Undo | Cmd::Redo | Cmd::Label | Cmd::LabelAll | Cmd::LabelNone
+            ) || changes_shapes(cmd)
+                && !matches!(cmd, Cmd::PatternOverwrite | Cmd::PatternRemoveYes))
         {
             return Ok(());
         }
@@ -2422,7 +2506,9 @@ impl Editor {
             | Cmd::PatternReload => self.pattern_command(cmd, n)?,
             Cmd::SelectAll => {
                 self.let_go();
-                if matches!(self.tool, Tool::Lines | Tool::Points | Tool::AddPoint) {
+                if matches!(self.tool, Tool::Lines | Tool::Points | Tool::AddPoint)
+                    && !(self.tool == Tool::Lines && self.text().is_some())
+                {
                     self.points.clear();
                     self.lines = self
                         .part()
@@ -2595,23 +2681,33 @@ impl Editor {
                 }
             }
 
+            Cmd::TextPut => self.put_new_text()?,
+            Cmd::TextNext => self.next_text(),
             Cmd::Duplicate | Cmd::FlipCopy => {
                 let ids = self.parts.clone();
                 if ids.is_empty() {
                     return Err("先に部品を選んでください。".into());
                 }
                 let new = self.edit(|d| {
-                    let copy = |id: &Id| {
-                        let n = d.duplicate(*id)?;
-                        if cmd == Cmd::FlipCopy
-                            && let Some(p) = d.part_mut(n)
-                        {
-                            flip(p, true);
-                            p.name += "（反転）";
-                        }
-                        Some(n)
+                    // 一緒に選んだ部品に載せた文字は、その部品と一緒に写る
+                    let carried = |id: &&Id| {
+                        let host = d.part(**id).and_then(Part::host);
+                        !host.is_some_and(|h| ids.contains(&h))
                     };
-                    Ok(ids.iter().filter_map(copy).collect::<Vec<_>>())
+                    let own: Vec<Id> = ids.iter().filter(carried).copied().collect();
+                    let mut new: Vec<Id> = own.iter().filter_map(|id| d.duplicate(*id)).collect();
+                    if cmd == Cmd::FlipCopy {
+                        let placed = d.clone();
+                        for n in &new {
+                            if let Some(p) = d.part_mut(*n) {
+                                flip(p, true);
+                                p.name += "（反転）";
+                            }
+                        }
+                        d.follow(&placed);
+                    }
+                    new.retain(|n| d.part(*n).is_some());
+                    Ok(new)
                 });
                 if let Some(new) = new {
                     self.parts = new;
@@ -2654,6 +2750,10 @@ impl Editor {
             Cmd::Holes => {
                 self.each(|d, id| {
                     let p = d.part_mut(id).ok_or("部品がありません。")?;
+                    // 文字の内側の線は、いつも切る
+                    if p.text.is_some() {
+                        return Ok(());
+                    }
                     p.finish.holes = !p.finish.holes;
                     let on = p.finish.holes;
                     Arc::make_mut(&mut p.lines)
@@ -2722,20 +2822,27 @@ impl Editor {
                 let d = self.size_of(Field::ShapeD, "直径")?;
                 self.new_shape(Path::circle(pt(0.0, 0.0), d / 2.0), false);
             }
+            // 番号は押した行の部品。選んでいる中の 1 つなら、選んでいる全部を同じにする
             Cmd::Label => {
-                let height = self.set.label_height;
-                self.each_part(|p| {
-                    p.label = match p.label.take() {
-                        Some(_) => None,
-                        None => Some(Label {
-                            text: p.name.clone(),
-                            height,
-                            at: pt(0.0, 0.0),
-                            direction: true,
-                            output: false,
-                        }),
-                    }
-                });
+                let row = if id == 0 { self.part_id()? } else { id };
+                let part = self.doc.part(row).ok_or("部品がありません。")?;
+                let on = part.label.is_none();
+                let ids = if self.parts.contains(&row) {
+                    self.parts.clone()
+                } else {
+                    vec![row]
+                };
+                self.set_labels(&ids, on);
+            }
+            Cmd::LabelAll | Cmd::LabelNone => {
+                // 名札は文字の部品には付けない。外すときは全部
+                let on = cmd == Cmd::LabelAll;
+                let parts = self.doc.parts.iter();
+                let ids: Vec<Id> = parts
+                    .filter(|p| !on || p.text.is_none())
+                    .map(|p| p.id)
+                    .collect();
+                self.set_labels(&ids, on);
             }
             Cmd::LabelDirection => self.each_part(|p| {
                 if let Some(l) = &mut p.label {
@@ -2799,15 +2906,15 @@ impl Editor {
                 Ok(())
             }),
             Cmd::PrintKind
+            | Cmd::PrintFacing
             | Cmd::PrintPreset
-            | Cmd::RollAdd
-            | Cmd::RollRemove
             | Cmd::PrintArrange
             | Cmd::PrintTarget
             | Cmd::PrintPicture
             | Cmd::PrintOutline
             | Cmd::PrintCut
             | Cmd::PrintLabel
+            | Cmd::PrintText
             | Cmd::PrintNumber
             | Cmd::PrintFrame
             | Cmd::PrintCross
@@ -2909,7 +3016,6 @@ impl Editor {
                         material: std::mem::take(&mut s.material),
                         lenses: std::mem::take(&mut s.lenses),
                         sizes: std::mem::take(&mut s.sizes),
-                        rolls: std::mem::take(&mut s.rolls),
                         folder: std::mem::take(&mut s.folder),
                         ranges: std::mem::take(&mut s.ranges),
                         range_default: std::mem::take(&mut s.range_default),
@@ -2938,6 +3044,7 @@ impl Editor {
             | Cmd::LensSheet
             | Cmd::Export
             | Cmd::PrintSave
+            | Cmd::PrintNow
             | Cmd::SquareSave
             | Cmd::ChecksSave
             | Cmd::AnswerSave
@@ -3205,6 +3312,8 @@ impl Editor {
         } else {
             vec![self.part_id()?]
         };
+        let cut = |id: &Id| !self.doc.part(*id).is_some_and(Part::is_print_text);
+        let ids: Vec<Id> = ids.into_iter().filter(cut).collect();
         if ids.is_empty() {
             return Err("先に部品か線を選んでください。".into());
         }
@@ -3334,7 +3443,6 @@ impl Editor {
             | Field::PrintMargin
             | Field::CustomW
             | Field::CustomH
-            | Field::RollW
             | Field::PaperX
             | Field::PaperY => self.print_field(f, text)?,
             Field::Threshold if self.recog.is_some() => {
@@ -3362,6 +3470,7 @@ impl Editor {
                 self.put(f, text);
             }
             _ if self.recog.is_some() => return Err(BUSY.into()),
+            Field::TextBody | Field::TextHeight => self.set_text_field(f, text)?,
             Field::Threshold => {
                 let v = input::number(text)?.round().clamp(1.0, 255.0) as u8;
                 let id = self.image_id().ok_or("先に画像を選んでください。")?;
@@ -3406,13 +3515,20 @@ impl Editor {
                 self.each_part(|p| p.rot = tidy_angle(v));
             }
             Field::Name => {
-                let id = self.part_id()?;
+                // 番号は一覧の行の部品。0 なら選んでいる部品
+                let id = match n {
+                    0 => self.part_id()?,
+                    n => n as Id,
+                };
                 let name = text.trim().to_string();
-                if name.is_empty() {
-                    return Err("名前を入れてください。".into());
+                let old = &self.doc.part(id).ok_or("部品がありません。")?.name;
+                // 空にしたら、元の名前のまま
+                if name.is_empty() || name == *old {
+                    return Ok(());
                 }
                 self.edit(|d| {
                     let p = d.part_mut(id).ok_or("部品がありません。")?;
+                    // 空の名札は名前を使うので、そのままでよい
                     if let Some(l) = p.label.as_mut().filter(|l| l.text == p.name) {
                         l.text = name.clone();
                     }
@@ -3653,7 +3769,8 @@ impl Editor {
         }
         let mut ids = self.parts.clone();
         ids.retain(|id| !self.pinned(*id));
-        if !ids.is_empty() && !self.in_image() && self.tool == Tool::Select {
+        let tool = self.tool == Tool::Select || self.tool == Tool::Lines && self.text().is_some();
+        if !ids.is_empty() && !self.in_image() && tool {
             self.edit_run(Field::PosX, |d| {
                 for id in &ids {
                     if let Some(p) = d.part_mut(*id) {

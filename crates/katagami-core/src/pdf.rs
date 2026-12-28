@@ -226,6 +226,60 @@ pub fn render(bytes: &[u8], page: usize, dpi: f64) -> Result<(Picture, f64), Str
     })
 }
 
+/// ページを `dpi` の画像にして、`most` (幅、高さの画素数) までの区切りに分けて順に渡す。
+/// `each` には、区切りの左上の画素の位置と画像が入る。大きい紙でもメモリを使いすぎない。
+pub fn tiles(
+    bytes: &[u8],
+    page: usize,
+    dpi: f64,
+    most: (u16, u16),
+    mut each: impl FnMut((u32, u32), Picture) -> Result<(), String>,
+) -> Result<(), String> {
+    guard(|| {
+        let pdf = load(bytes)?;
+        let p = pdf.pages().get(page).ok_or("そのページはありません。")?;
+        let (w, h) = p.render_dimensions();
+        let k = dpi / 72.0 * user_unit(p);
+        let (w, h) = ((w as f64 * k).ceil() as u32, (h as f64 * k).ceil() as u32);
+        let cache = hayro::RenderCache::new();
+        let base = Affine::scale(k) * p.initial_transform(true).to_kurbo();
+        for y in (0..h).step_by(most.1.max(1) as usize) {
+            for x in (0..w).step_by(most.0.max(1) as usize) {
+                let size = (
+                    (w - x).min(most.0.max(1) as u32) as u16,
+                    (h - y).min(most.1.max(1) as u32) as u16,
+                );
+                let mut ctx = hayro::vello_cpu::RenderContext::new(size.0, size.1);
+                hayro::render_into(
+                    p,
+                    &cache,
+                    &InterpreterSettings::default(),
+                    &hayro::RenderSettings::default(),
+                    &mut ctx,
+                    Affine::translate((-(x as f64), -(y as f64))) * base,
+                );
+                ctx.flush();
+                let mut pix = hayro::vello_cpu::Pixmap::new(size.0, size.1);
+                ctx.render_with(
+                    &mut pix,
+                    &mut hayro::vello_cpu::Resources::default(),
+                    hayro::vello_cpu::RasterizerSettings {
+                        target_init: hayro::vello_cpu::TargetInit::Clear(
+                            hayro::vello_cpu::color::palette::css::WHITE,
+                        ),
+                        ..Default::default()
+                    },
+                );
+                let px = pix.data().iter().map(|c| [c.r, c.g, c.b, 255]).collect();
+                let pic = Picture::new(size.0 as u32, size.1 as u32, px)
+                    .ok_or("ページを画像にできませんでした。")?;
+                each((x, y), pic)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn scan(pdf: &Pdf, page: &Page<'_>, want_images: bool) -> Scan {
     let k = MM_PER_PT * user_unit(page);
     let base = Affine::scale(k) * page.initial_transform(true).to_kurbo();
@@ -485,8 +539,7 @@ pub fn write_page(w: f64, h: f64, fills: &[Rect], lines: &[(Pt, Pt)]) -> Vec<u8>
 }
 
 /// 目次。印刷ソフトに、拡大・縮小しないように伝える。
-pub(crate) const CATALOG: &str =
-    "<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>";
+pub(crate) const CATALOG: &str = "<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None /PickTrayByPDFSize true >> >>";
 
 /// 中身を番号順に並べて PDF にする。1 つめが目次。
 pub(crate) fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
@@ -661,6 +714,38 @@ mod tests {
         let f = pdf(400.0, 300.0, "/UserUnit 2", b);
         assert!((lines(&f, 0).unwrap().paths[0].0.bounds().unwrap().w() - 50.8).abs() < 1e-3);
         assert!((pages(&f).unwrap()[0].w_mm - 800.0 * MM_PER_PT).abs() < 1e-3);
+    }
+
+    #[test]
+    fn 区切って画像にしても_ページ全体の画像と同じ() {
+        let box_ = Rect::new(pt(10.0, 10.0), pt(60.0, 40.0));
+        let f = write_page(100.0, 70.0, &[box_], &[(pt(0.0, 0.0), pt(100.0, 70.0))]);
+        let (whole, _) = render(&f, 0, 100.0).unwrap();
+        let mut got = vec![[0u8; 4]; (whole.w() * whole.h()) as usize];
+        let mut n = 0;
+        tiles(&f, 0, 100.0, (150, 90), |(x, y), pic| {
+            n += 1;
+            assert!(pic.w() <= 150 && pic.h() <= 90);
+            for row in 0..pic.h() {
+                for col in 0..pic.w() {
+                    let (tx, ty) = (x + col, y + row);
+                    if tx < whole.w() && ty < whole.h() {
+                        got[(ty * whole.w() + tx) as usize] =
+                            pic.px()[(row * pic.w() + col) as usize];
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(n > 1);
+        let off = whole
+            .px()
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 8)
+            .count();
+        assert!(off * 1000 < got.len(), "{off} 画素違う");
     }
 
     #[test]

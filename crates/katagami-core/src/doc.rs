@@ -7,6 +7,7 @@ use crate::geom::{Affine, Path, Pt, Rect, in_polygon, pt};
 use crate::photo::{Lens, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, Shot, TOO_MANY, Tilt, correct_tilt};
 use crate::print::Print;
 use crate::raster::{Binarize, Field, Picture};
+use crate::text::{self, Text, TextKind};
 use crate::view::Canvas;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -230,6 +231,9 @@ pub struct Part {
     /// この部品だけの認識の設定。なければ画像の設定を使う
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<Arc<Binarize>>,
+    /// 文字の部品。線はこの中身から作る
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<Text>,
 }
 
 impl Part {
@@ -247,6 +251,27 @@ impl Part {
     pub fn line(&self, id: Id) -> Option<&Line> {
         self.lines.iter().find(|l| l.id == id)
     }
+    /// 印字する文字か。カット線ではない
+    pub fn is_print_text(&self) -> bool {
+        self.text
+            .as_ref()
+            .is_some_and(|t| t.kind == TextKind::Print)
+    }
+    /// 文字を載せた部品
+    pub fn host(&self) -> Option<Id> {
+        self.text.as_ref()?.host
+    }
+}
+
+/// 一覧に出す、文字の部品の名前
+fn text_name(body: &str) -> String {
+    body.trim().chars().take(20).collect()
+}
+
+/// -180 度より大きく、180 度までにする
+fn turned(a: f64) -> f64 {
+    let a = ((a * 1000.0).round() / 1000.0).rem_euclid(360.0);
+    if a > 180.0 { a - 360.0 } else { a }
 }
 
 /// 広げる・縮めるまで済ませた線。
@@ -347,8 +372,12 @@ impl Clip {
         self.1 = true;
         self
     }
+    /// 写した部品の数。一緒に写した、載せてある文字は数えない
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.iter().filter(|c| !self.carried(&c.0)).count()
+    }
+    fn carried(&self, p: &Part) -> bool {
+        p.host().is_some_and(|h| self.0.iter().any(|c| c.0.id == h))
     }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -521,7 +550,10 @@ impl Doc {
 
     /// 重ならないように、左下から並べ直す。
     pub fn arrange(&mut self) {
-        let mut all = std::mem::take(&mut self.parts);
+        // 載せた文字は、部品と一緒に動くので並べない
+        let (texts, mut all): (Vec<Part>, Vec<Part>) = std::mem::take(&mut self.parts)
+            .into_iter()
+            .partition(|p| p.host().is_some());
         // 大きい物から置く。切り抜き済みの元の画像は最後
         all.sort_by(|a, b| {
             let h = |p: &Part| self.bounds(p).map_or(0.0, |b| b.h());
@@ -534,6 +566,7 @@ impl Doc {
             }
             self.parts.push(p);
         }
+        self.parts.extend(texts);
     }
 
     fn put(&mut self, mut p: Part) -> Id {
@@ -565,6 +598,7 @@ impl Doc {
             label: None,
             split: None,
             bin: None,
+            text: None,
         }
     }
 
@@ -717,6 +751,17 @@ impl Doc {
                     .all(|k| ok(k.radius) && k.points.iter().all(|q| at(*q)))
         };
         self.print.check()?;
+        for p in &self.parts {
+            let Some(t) = &p.text else { continue };
+            text::check(&t.body, t.height)?;
+            let on = |h| {
+                self.part(h)
+                    .is_some_and(|h| h.id != p.id && h.text.is_none())
+            };
+            if !t.host.is_none_or(on) {
+                return Err("文字を載せた部品がありません。".into());
+            }
+        }
         if self.parts.iter().any(|p| p.crop.len() > MAX_CROP) {
             return Err(TOO_FINE.into());
         }
@@ -788,6 +833,105 @@ impl Doc {
             name,
             size.map_or(pt(0.0, 0.0), |b| b.center()),
         ))
+    }
+
+    /// 文字の部品を、中心を `at` (シートの上) にして置く。
+    pub fn add_text(&mut self, text: Text, at: Pt) -> Result<Id, String> {
+        let shapes = text::shapes(&text.body, text.height)?;
+        let source = self.new_id();
+        self.sources.push(Source {
+            id: source,
+            name: "文字".into(),
+            mm: 1.0,
+            by: ScaleBy::Known,
+            image: None,
+        });
+        let mut p = Doc::blank_part(source, text_name(&text.body), pt(0.0, 0.0));
+        p.id = self.new_id();
+        p.pos = at;
+        p.lines = Arc::new(self.text_lines(text.kind, shapes));
+        p.text = Some(text);
+        let id = p.id;
+        self.parts.push(p);
+        Ok(id)
+    }
+
+    fn text_lines(&mut self, kind: TextKind, shapes: Vec<(Path, bool)>) -> Vec<Line> {
+        shapes
+            .into_iter()
+            .map(|(path, hole)| Line {
+                id: self.new_id(),
+                path,
+                kind: if hole {
+                    LineKind::Hole
+                } else {
+                    LineKind::Outer
+                },
+                on: kind == TextKind::Cut,
+                traced: false,
+                edited: false,
+            })
+            .collect()
+    }
+
+    /// 文字の部品の、文字と高さを変える。中心の場所と向きは変えない。
+    pub fn set_text(&mut self, part: Id, body: &str, height: f64) -> Result<(), String> {
+        const NOT_TEXT: &str = "文字の部品を選んでください。";
+        let p = self.part(part).ok_or(NOT_TEXT)?;
+        let old = p.text.clone().ok_or(NOT_TEXT)?;
+        if old.body == body && old.height == height {
+            return Ok(());
+        }
+        let lines = text::shapes(body, height)?;
+        let lines = Arc::new(self.text_lines(old.kind, lines));
+        let p = self.part_mut(part).expect("ある");
+        // 名前を付け替えていなければ、名前も文字に合わせる
+        if p.name == text_name(&old.body) {
+            p.name = text_name(body);
+        }
+        p.lines = lines;
+        p.own = None;
+        p.split = None;
+        p.text = Some(Text {
+            body: body.into(),
+            height,
+            ..old
+        });
+        Ok(())
+    }
+
+    /// 編集の前 (`before`) と比べて、文字の部品を合わせる。
+    /// 線を手で直した文字は、ふつうの部品にする。部品を動かした・回した・反転した分は、載せた文字にも掛ける。
+    /// 文字も一緒に選んで動かしていても、位置は部品から決めるので、二重には動かない。
+    pub fn follow(&mut self, before: &Doc) {
+        for i in 0..self.parts.len() {
+            let p = &self.parts[i];
+            let (Some(t), Some(old)) = (&p.text, before.part(p.id)) else {
+                continue;
+            };
+            let Some(was) = &old.text else { continue };
+            if was == t && !Arc::ptr_eq(&old.lines, &p.lines) && old.lines != p.lines {
+                self.parts[i].text = None;
+                continue;
+            }
+            let Some(host) = t.host else { continue };
+            let (Some(a), Some(b)) = (before.part(host), self.part(host)) else {
+                continue;
+            };
+            if (a.pos, a.rot, a.flip_x, a.flip_y) == (b.pos, b.rot, b.flip_x, b.flip_y) {
+                continue;
+            }
+            let Some(back) = a.placement().inverse() else {
+                continue;
+            };
+            let pos = b.placement().apply(back.apply(old.pos));
+            // 反転では位置だけを映し、文字は裏返さない。鏡に映すと、傾きの向きは逆になる
+            let mirrored = (a.flip_x ^ a.flip_y) != (b.flip_x ^ b.flip_y);
+            let tilt = old.rot - a.rot;
+            let rot = turned(b.rot + if mirrored { -tilt } else { tilt });
+            let p = &mut self.parts[i];
+            (p.pos, p.rot) = (pos, rot);
+        }
     }
 
     /// 線の集まりを 1 つの部品としてシートに置く。長さは mm、下が y の正。`at` があればその場所に置く。
@@ -1121,7 +1265,7 @@ impl Doc {
             if p.own.is_none() && ids.contains(&(p.source, true)) {
                 // シートの左下を動かさない
                 p.pos = pt(p.pos.x * k, h - (h - p.pos.y) * k);
-            } else {
+            } else if p.text.is_none() {
                 kept += 1;
             }
         }
@@ -1164,6 +1308,11 @@ impl Doc {
             })
         };
         let (mut kw, mut kh) = (k(w, now_w), k(h, now_h));
+        // 文字は縦横の比を保ち、高さを変える
+        if let Some(t) = &p.text {
+            let (body, height) = (t.body.clone(), t.height * kw.or(kh).unwrap_or(1.0));
+            return self.set_text(part, &body, height);
+        }
         if lock {
             let k = kw.or(kh);
             (kw, kh) = (k, k);
@@ -1183,6 +1332,10 @@ impl Doc {
             return Err("離れた 2 点を選び、0 より大きい長さを入れてください。".into());
         }
         let p = self.part(part).ok_or("部品がありません。")?;
+        if let Some(t) = &p.text {
+            let (body, height) = (t.body.clone(), t.height * mm / now);
+            return self.set_text(part, &body, height);
+        }
         let (sx, sy) = self.scale_of(p);
         self.part_mut(part).expect("ある").own = Some((sx * mm / now, sy * mm / now));
         Ok(())
@@ -1191,7 +1344,10 @@ impl Doc {
     /// 個別の縮尺をやめて、全体の縮尺に戻す。
     pub fn follow_global(&mut self, part: Id) {
         let (mm, ratio) = (self.global_mm, self.global_ratio);
-        let Some(p) = self.part_mut(part) else { return };
+        // 文字の大きさは、高さで決まる
+        let Some(p) = self.part_mut(part).filter(|p| p.text.is_none()) else {
+            return;
+        };
         let source = p.source;
         if p.own.take().is_some() {
             return;
@@ -1206,39 +1362,101 @@ impl Doc {
     pub fn reset_source(&mut self, source: Id) {
         let first = self.parts.iter().position(|p| p.source == source);
         let pos = first.map(|i| self.parts[i].pos);
+        let gone: Vec<Id> = self
+            .parts
+            .iter()
+            .filter(|p| p.source == source)
+            .map(|p| p.id)
+            .collect();
         self.parts.retain(|p| p.source != source);
         let id = self.place_whole(source);
         if let (Some(pos), Some(p)) = (pos, self.part_mut(id)) {
             p.pos = pos;
         }
+        // 文字は置き直した画像に載せ替える
+        for t in self.parts.iter_mut().filter_map(|p| p.text.as_mut()) {
+            if t.host.is_some_and(|h| gone.contains(&h)) {
+                t.host = Some(id);
+            }
+        }
     }
 
     pub fn remove_source(&mut self, source: Id) {
-        self.parts.retain(|p| p.source != source);
+        self.drop_parts(|p| p.source == source);
         self.sources.retain(|s| s.id != source);
     }
 
     /// 図面の元は、部品がなくなったら一緒に消す。画像は一覧に残し、もう一度置けるようにする。
     pub fn remove_part(&mut self, part: Id) {
-        let source = self.part(part).map(|p| p.source);
-        self.parts.retain(|p| p.id != part);
+        self.drop_parts(|p| p.id == part);
+    }
+
+    /// 部品を消す。載せた文字も一緒に消す。
+    fn drop_parts(&mut self, gone: impl Fn(&Part) -> bool) {
+        let (ids, sources): (Vec<Id>, Vec<Id>) = self
+            .parts
+            .iter()
+            .filter(|p| gone(p))
+            .map(|p| (p.id, p.source))
+            .unzip();
+        let mut orphan = sources;
+        self.parts.retain(|p| {
+            let carried = p.host().is_some_and(|h| ids.contains(&h));
+            if carried {
+                orphan.push(p.source);
+            }
+            !carried && !ids.contains(&p.id)
+        });
         self.sources.retain(|s| {
-            s.image.is_some() || Some(s.id) != source || self.parts.iter().any(|p| p.source == s.id)
+            s.image.is_some()
+                || !orphan.contains(&s.id)
+                || self.parts.iter().any(|p| p.source == s.id)
         });
     }
 
     pub fn duplicate(&mut self, part: Id) -> Option<Id> {
         let p = self.part(part)?.clone();
-        Some(self.put_copy(p))
+        let carried: Vec<Part> = self
+            .parts
+            .iter()
+            .filter(|t| t.host() == Some(part))
+            .cloned()
+            .collect();
+        let from = p.pos;
+        let new = self.put_copy(p);
+        let by = self.part(new)?.pos - from;
+        for t in carried {
+            self.carry(t, new, by);
+        }
+        Some(new)
     }
 
     /// 写した部品を置く。線は番号で選ぶので、線の番号も新しくする。
     fn put_copy(&mut self, mut p: Part) -> Id {
+        self.renew(&mut p);
+        self.put(p)
+    }
+
+    fn renew(&mut self, p: &mut Part) {
         p.origin = false;
+        // 部品と一緒でない文字は、どこにも載せない
+        if let Some(t) = &mut p.text {
+            t.host = None;
+        }
         for l in Arc::make_mut(&mut p.lines) {
             l.id = self.new_id();
         }
-        self.put(p)
+    }
+
+    /// 写した部品に、載せていた文字の写しを同じ位置で載せる。
+    fn carry(&mut self, mut t: Part, host: Id, by: Pt) {
+        self.renew(&mut t);
+        if let Some(text) = &mut t.text {
+            text.host = Some(host);
+        }
+        t.id = self.new_id();
+        t.pos = t.pos + by;
+        self.parts.push(t);
     }
 
     /// 部品を、画像や寸法と一緒に写し取る。
@@ -1249,14 +1467,25 @@ impl Doc {
             let decided = self.source_decided(p.source);
             Some((p, s, decided))
         };
-        Clip(parts.iter().filter_map(one).collect(), false)
+        // 載せた文字も一緒に写す
+        let carried = self
+            .parts
+            .iter()
+            .filter(|t| !parts.contains(&t.id) && t.host().is_some_and(|h| parts.contains(&h)))
+            .map(|t| t.id);
+        let all: Vec<Id> = parts.iter().copied().chain(carried).collect();
+        Clip(all.iter().filter_map(one).collect(), false)
     }
 
     /// 写し取った部品を置く。元の画像がこの作業にあれば使い、なければ画像も足す。
     pub fn paste(&mut self, clip: &Clip) -> Result<Vec<Id>, String> {
         let mut added: Vec<(Id, Id)> = Vec::new();
         let mut out = Vec::new();
-        for (p, source, decided) in &clip.0 {
+        // (元の番号、置いた番号、動いた幅)。載せた文字は、部品を置いた後で載せる
+        let mut placed: Vec<(Id, Id, Pt)> = Vec::new();
+        let (carried, own): (Vec<_>, Vec<_>) = clip.0.iter().partition(|c| clip.carried(&c.0));
+        for (p, source, decided) in own.into_iter().chain(carried) {
+            let from = p.id;
             let mut p = p.clone();
             let here = self.source(p.source);
             p.source = match source {
@@ -1285,7 +1514,20 @@ impl Doc {
                     }
                 },
             };
-            out.push(self.put_copy(p));
+            match p
+                .host()
+                .and_then(|h| placed.iter().find(|x| x.0 == h))
+                .copied()
+            {
+                Some((_, host, by)) => self.carry(p, host, by),
+                None => {
+                    let was = p.pos;
+                    let id = self.put_copy(p);
+                    let now = self.part(id).map_or(was, |p| p.pos);
+                    placed.push((from, id, now - was));
+                    out.push(id);
+                }
+            }
         }
         // 同じ画像へ貼っても、部品の持つ跡は増えることがある
         self.brush_fits()?;
@@ -1489,6 +1731,12 @@ impl Doc {
         let Some(u) = self.to_sheet(p).inverse().map(|m| m.apply(at)) else {
             return false;
         };
+        // 文字は、画の間を押してもつかめる
+        if p.text.is_some() {
+            let (sx, sy) = self.scale_of(p);
+            let reach = near / sx.min(sy).max(1e-12);
+            return self.extent(p).is_some_and(|b| b.grow(reach).contains(u));
+        }
         if let Some(pic) = self.picture(p) {
             let inside = if p.crop.is_empty() {
                 pic.bounds().contains(u)

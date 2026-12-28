@@ -111,11 +111,6 @@ component PlacePanel inherits VerticalLayout {
     spacing: 10px;
     Section {
         title: App.s.part-count > 1 ? "部品 " + App.s.part-count + " 個" : "選んでいる部品";
-        if App.s.part-count == 1: HorizontalLayout {
-            spacing: 6px;
-            Text { text: "名前"; vertical-alignment: center; }
-            Entry { horizontal-stretch: 1; number: false; value: App.s.name; field: Field.name; }
-        }
         if App.s.part-count == 1: VerticalLayout {
             spacing: 7px;
             Num { label: "左端の位置"; value: App.s.pos-x; field: Field.pos-x; }
@@ -196,6 +191,21 @@ component SizePanel inherits VerticalLayout {
     }
 }
 
+// 文字の部品を置く欄。文字の部品を選んでいる間は、その文字と高さを直す
+component TextPanel inherits Section {
+    in property <string> note;
+    Entry { number: false; value: App.s.text-body; field: Field.text-body; hint: "文字（1 行）"; }
+    HorizontalLayout {
+        spacing: 6px;
+        Text { text: "高さ"; vertical-alignment: center; }
+        Entry { box: 60px; value: App.s.text-height; field: Field.text-height; }
+        Text { text: "mm"; vertical-alignment: center; color: Look.soft; font-size: 12px; }
+        if !App.s.text-selected: Do { text: "文字を置く"; cmd: Cmd.text-put; }
+        if App.s.text-selected: Do { text: "別の文字"; cmd: Cmd.text-next; }
+    }
+    Note { text: root.note; }
+}
+
 export component ArrangePanel inherits VerticalLayout {
     spacing: 10px;
     Section {
@@ -208,6 +218,7 @@ export component ArrangePanel inherits VerticalLayout {
         }
         Note { text: "画像の上を囲むと、その中が新しい部品になります。"; }
     }
+    TextPanel { title: "文字を入れる（印刷用）"; note: "黒い文字で刷ります。DXF には出ません。"; }
     if App.s.part-count == 0: Note { text: "部品を選ぶと、位置や向きを変えられます。"; }
     if App.s.part-count > 0: PlacePanel { }
     SizePanel { }
@@ -254,6 +265,7 @@ export component ShapePanel inherits VerticalLayout {
         Check { text: "内側の穴もカット線にする"; on: App.s.holes; cmd: Cmd.holes; enabled: App.s.part-count > 0; }
         if App.s.is-crop: Do { text: "切り抜いた枠をカット線にする"; cmd: Cmd.frame-to-line; }
     }
+    TextPanel { title: "文字を入れる（カット線）"; note: "文字の形に切り抜きます。"; }
     Section {
         title: "線を直す";
         HorizontalLayout {
@@ -365,18 +377,15 @@ export component ShapePanel inherits VerticalLayout {
         }
         Note { text: "このフォルダのファイルを渡すと、ほかの人も同じパターンを使えます。もらったファイルはこのフォルダに入れてください。"; }
     }
-    if App.s.part-count > 0: Section {
-        title: "名札";
-        Check { text: "名札を付ける"; on: App.s.label; cmd: Cmd.label; }
-        if App.s.label: VerticalLayout {
-            spacing: 7px;
-            Entry { number: false; value: App.s.label-text; field: Field.label-text; hint: "名前"; }
-            Num { label: "文字の高さ"; value: App.s.label-height; field: Field.label-height; }
-            Num { label: "中心から右へ"; value: App.s.label-x; field: Field.label-x; }
-            Num { label: "中心から上へ"; value: App.s.label-y; field: Field.label-y; }
-            Check { text: "表と、上の向きも書く"; on: App.s.label-direction; cmd: Cmd.label-direction; }
-            Check { text: "DXF にも出す（文字も切れるので注意）"; on: App.s.label-output; cmd: Cmd.label-output; }
-        }
+    // 付ける・外すは、左の一覧のチェックで行う
+    if App.s.part-count > 0 && App.s.label: Section {
+        title: "名札の設定";
+        Entry { number: false; value: App.s.label-text; field: Field.label-text; hint: "名前"; }
+        Num { label: "文字の高さ"; value: App.s.label-height; field: Field.label-height; }
+        Num { label: "中心から右へ"; value: App.s.label-x; field: Field.label-x; }
+        Num { label: "中心から上へ"; value: App.s.label-y; field: Field.label-y; }
+        Check { text: "表と、上の向きも書く"; on: App.s.label-direction; cmd: Cmd.label-direction; }
+        Check { text: "DXF にも出す（文字も切れるので注意）"; on: App.s.label-output; cmd: Cmd.label-output; }
     }
     SizePanel { }
 }
@@ -405,21 +414,13 @@ component PrintPanel inherits VerticalLayout {
     Section {
         title: "紙";
         Choose { model: App.print-kinds; index: App.s.print-kind; cmd: Cmd.print-kind; }
-        if App.s.print-roll: VerticalLayout {
-            spacing: 7px;
-            Num { label: "ロールの幅"; value: App.s.roll-w; field: Field.roll-w; }
-            HorizontalLayout {
-                spacing: 4px;
-                Entry { number: false; value: App.s.roll-name; field: Field.roll-name; hint: "登録の名前（空でもよい）"; }
-                Do { text: "この幅を登録"; cmd: Cmd.roll-add; horizontal-stretch: 0; }
-            }
-            if App.s.roll-registered: Do { text: "登録を消す"; cmd: Cmd.roll-remove; }
-        }
-        if App.s.print-custom: VerticalLayout {
+        if App.s.print-kind >= 3: VerticalLayout {
             spacing: 7px;
             Num { label: "紙の幅"; value: App.s.custom-w; field: Field.custom-w; }
             Num { label: "紙の高さ"; value: App.s.custom-h; field: Field.custom-h; }
         }
+        Text { text: "向き"; }
+        Choose { model: ["横", "縦", "自動（枚数の少ない方）"]; index: App.s.print-facing; cmd: Cmd.print-facing; }
         Num { label: "となりと重ねる幅"; value: App.s.print-overlap; field: Field.print-overlap; }
         Num { label: "刷れない端の余白"; value: App.s.print-margin; field: Field.print-margin; }
         Do { text: "最適な並びにする"; primary: true; cmd: Cmd.print-arrange; }
@@ -462,6 +463,7 @@ component PrintPanel inherits VerticalLayout {
         Check { text: "元の外形（広げる前）"; on: App.s.print-outline; cmd: Cmd.print-outline; }
         Check { text: "カット線"; on: App.s.print-cut; cmd: Cmd.print-cut; }
         Check { text: "名札"; on: App.s.print-label; cmd: Cmd.print-label; }
+        Check { text: "文字"; on: App.s.print-text; cmd: Cmd.print-text; }
     }
     Section {
         title: "紙に刷る印";
@@ -472,11 +474,13 @@ component PrintPanel inherits VerticalLayout {
         Note { text: "番号を外しても、画面の番号は消えません。"; }
     }
     Section {
-        title: "PDF を保存";
+        title: "印刷・PDF の保存";
         Text { text: "材料の実測補正"; }
         Choose { model: App.materials; index: App.s.print-material; cmd: Cmd.print-material; }
         if App.s.print-material > 0: Note { text: App.s.print-material-info; }
-        Do { text: "PDF を保存…"; primary: true; height: 38px; cmd: Cmd.print-save; enabled: !App.s.blocked; }
+        Do { text: "印刷…"; primary: true; height: 38px; cmd: Cmd.print-now; enabled: !App.s.blocked; }
+        if App.s.busy != "": Text { text: App.s.busy; wrap: word-wrap; color: Look.main; }
+        Do { text: "PDF を保存…"; height: 38px; cmd: Cmd.print-save; enabled: !App.s.blocked; }
         Do { text: "この PDF の設定を初期値にする"; cmd: Cmd.keep-pdf; }
     }
 }

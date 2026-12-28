@@ -13,8 +13,6 @@ pub enum Pending {
     Delete(PathBuf),
     /// 同じ名前の紙の大きさを上書きする
     Size(katagami_core::store::PaperSize),
-    /// 同じ名前のロールの幅を上書きする
-    Roll(katagami_core::store::RollWidth),
     /// 設定画面の登録の上書き。`from` は直していた登録の番号
     Entry {
         from: Option<usize>,

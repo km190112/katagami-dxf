@@ -17,4 +17,5 @@ pub mod photo;
 pub mod print;
 pub mod raster;
 pub mod store;
+pub mod text;
 pub mod view;

@@ -7,6 +7,7 @@ use crate::fit::{deviation, drop_short};
 use crate::geom::{Affine, Path, Pt, Rect, pt};
 use crate::label::Font;
 use crate::store::Material;
+use crate::text::{self, TextKind};
 use std::sync::OnceLock;
 
 /// 短い線をまとめるときに許すずれ (mm)。図面や数値で書いた線は、寸法の目標 ±0.05 mm を守る
@@ -97,6 +98,26 @@ fn region_of(lines: &[(Layer, Path)]) -> Region {
     Region::new(lines.iter().map(|(l, p)| (p, *l == Layer::Hole)))
 }
 
+/// `inner` の形が、丸ごと `outer` の中にあるか。
+fn covered(inner: &Region, outer: &Region) -> bool {
+    inner.overlap(outer) >= inner.area() - 0.1
+}
+
+fn is_cut_text(p: &Part) -> bool {
+    p.text.as_ref().is_some_and(|t| t.kind == TextKind::Cut)
+}
+
+/// 載せた切る文字のうち、丸ごと部品の中にあるもの。分割するときは、部品の穴として一緒に分ける。
+fn carried<'a>(doc: &'a Doc, p: &Part) -> Vec<(&'a Part, Vec<(Layer, Path)>)> {
+    let own = region_of(&final_lines(doc, p));
+    doc.parts
+        .iter()
+        .filter(|t| t.host() == Some(p.id) && is_cut_text(t))
+        .map(|t| (t, final_lines(doc, t)))
+        .filter(|(_, lines)| covered(&region_of(lines), &own))
+        .collect()
+}
+
 /// 部品を分割した結果 (上が y の正)。分割していなければ None。
 pub fn pieces(
     doc: &Doc,
@@ -105,7 +126,15 @@ pub fn pieces(
     scale: (f64, f64),
 ) -> Option<Result<Pieces, String>> {
     let s = p.split.as_ref()?;
-    Some(split(&region_of(&final_lines(doc, p)), s, range, scale))
+    let mut lines = final_lines(doc, p);
+    for (_, text) in carried(doc, p) {
+        // 文字の外側は穴、内側は落ちる島になる
+        lines.extend(text.into_iter().map(|(l, path)| match l {
+            Layer::Hole => (Layer::Outer, path),
+            _ => (Layer::Hole, path),
+        }));
+    }
+    Some(split(&region_of(&lines), s, range, scale))
 }
 
 /// 名札の線 (上が y の正)。戻り値の 2 つめは、フォントに無い文字。
@@ -118,7 +147,13 @@ pub fn label_lines(
     let (Some(l), Some(f)) = (&p.label, font()) else {
         return (vec![], String::new());
     };
-    let mut rows = vec![l.text.clone()];
+    // 空なら、部品の名前を書く
+    let text = if l.text.trim().is_empty() {
+        &p.name
+    } else {
+        &l.text
+    };
+    let mut rows = vec![text.clone()];
     if let Some((i, n)) = piece {
         rows.push(format!("{i}/{n}"));
     }
@@ -127,7 +162,15 @@ pub fn label_lines(
     }
     rows.retain(|r| !r.trim().is_empty());
     // 部品を反転しても、文字は裏返さない
-    let c = center.unwrap_or_else(|| flip(doc.sheet.1).apply(p.pos + l.at));
+    let c = center.unwrap_or_else(|| {
+        // 外形の中心。外形が無ければ、画像 (切り抜いた範囲) の中心
+        let of = doc
+            .outline_box(p)
+            .or_else(|| doc.picture_box(p))
+            .or_else(|| doc.extent(p));
+        let middle = of.map_or(p.pos, |b| doc.to_sheet(p).apply(b.center()));
+        flip(doc.sheet.1).apply(middle + l.at)
+    });
     let step = l.height * 1.4;
     let top = c.y + step * (rows.len() as f64 - 1.0) / 2.0 - l.height * 0.4;
     let (mut out, mut missing) = (vec![], String::new());
@@ -140,22 +183,28 @@ pub fn label_lines(
     (out, missing)
 }
 
+/// 名札の下に敷く四角。写真の上でも読めるようにする。
+pub fn label_back(lines: &[Path]) -> Option<Path> {
+    let b = lines.iter().filter_map(Path::bounds).reduce(Rect::union)?;
+    Some(Path::rect(b.grow(1.0)))
+}
+
 /// 点検して、書き出す中身を作る。
 pub fn prepare(doc: &Doc, o: &Options) -> Job {
     let mut job = Job::default();
     let up = flip(doc.sheet.1);
     let down = |p: Pt| up.apply(p); // 同じ反転をもう一度掛けると元に戻る
     let mut add = |level, text: String, at: Option<Pt>| job.issues.push(Issue { level, text, at });
-    let parts: Vec<&Part> = doc
+    // 選んだ部品に載せた文字も、一緒に出す
+    let wanted = |p: &Part| {
+        o.parts.is_empty()
+            || o.parts.contains(&p.id)
+            || p.host().is_some_and(|h| o.parts.contains(&h))
+    };
+    let mut parts: Vec<&Part> = doc
         .parts
         .iter()
-        .filter(|p| {
-            if o.parts.is_empty() {
-                true
-            } else {
-                o.parts.contains(&p.id)
-            }
-        })
+        .filter(|p| wanted(p))
         .filter(|p| p.lines.iter().any(|l| l.on))
         .collect();
     if parts.is_empty() {
@@ -167,12 +216,8 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
         return job;
     }
     // 認識し忘れた部品が、黙って抜けないようにする
-    for p in doc
-        .parts
-        .iter()
-        .filter(|p| o.parts.is_empty() || o.parts.contains(&p.id))
-    {
-        if !p.origin && !p.lines.iter().any(|l| l.on) {
+    for p in doc.parts.iter().filter(|p| wanted(p)) {
+        if !p.origin && !p.is_print_text() && !p.lines.iter().any(|l| l.on) {
             add(
                 Level::Warn,
                 format!("「{}」にはカット線がないので、DXF に入りません。", p.name),
@@ -194,6 +239,35 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
         }
         return job;
     }
+    let hollow: Vec<(String, Pt)> = parts
+        .iter()
+        .filter(|p| is_cut_text(p))
+        .filter_map(|p| Some((text::hollow(&p.text.as_ref()?.body), p.pos)))
+        .filter(|h| !h.0.is_empty())
+        .collect();
+    let mut chars = String::new();
+    for c in hollow.iter().flat_map(|h| h.0.chars()) {
+        if !chars.contains(c) {
+            chars.push(c);
+        }
+    }
+    if let Some((_, at)) = hollow.first() {
+        let list: Vec<String> = chars.chars().map(String::from).collect();
+        let list = list.join("・");
+        add(
+            Level::Warn,
+            format!("文字「{list}」の内側は、切ると落ちます。"),
+            Some(*at),
+        );
+    }
+    // 分割する部品の中の文字は、部品の片に含めるので、単独では出さない
+    let fused: Vec<Id> = parts
+        .iter()
+        .filter(|p| p.split.is_some())
+        .flat_map(|p| carried(doc, p))
+        .map(|t| t.0.id)
+        .collect();
+    parts.retain(|p| !fused.contains(&p.id));
     let scale = (o.material.x, o.material.y);
     let adjust = Affine::scale(scale.0, scale.1);
     let range = Rect::new(pt(0.0, 0.0), pt(o.range.0, o.range.1));
@@ -214,7 +288,10 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
         let region = region_of(&lines);
         if let Some(b) = region.bounds() {
             for (q, r, rb) in &regions {
-                if b.touches(rb) {
+                // 型紙の中に収まる切る文字は、重ねて置くのが正しい
+                let inside =
+                    is_cut_text(p) && covered(&region, r) || is_cut_text(q) && covered(r, &region);
+                if b.touches(rb) && !inside {
                     let a = region.overlap(r);
                     if a > 0.01 {
                         add(
@@ -299,7 +376,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
                         &mut shapes,
                         o.min_len,
                         limit,
-                        &who,
+                        (&who, false),
                         &|q| down(back.apply(q)),
                         &mut add,
                     );
@@ -336,7 +413,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
                     &mut shapes,
                     o.min_len,
                     limit,
-                    &format!("「{}」", p.name),
+                    (&format!("「{}」", p.name), p.text.is_some()),
                     &down,
                     &mut add,
                 );
@@ -391,7 +468,7 @@ fn no_short(
     shapes: &mut [(Layer, Path)],
     min: f64,
     limit: f64,
-    who: &str,
+    (who, text): (&str, bool),
     down: &dyn Fn(Pt) -> Pt,
     add: &mut dyn FnMut(Level, String, Option<Pt>),
 ) {
@@ -426,8 +503,13 @@ fn no_short(
         }
     }
     if cut.0 > 0 {
+        let how = if text {
+            "文字を大きくしてください。"
+        } else {
+            "「線を滑らかにする」か、点の手直しで減らせます。"
+        };
         let text = format!(
-            "{who}に、{min:.1} mm より短い線が {} 本残っています。制御ソフトが読み飛ばすことがあります。「線を滑らかにする」か、点の手直しで減らせます。",
+            "{who}に、{min:.1} mm より短い線が {} 本残っています。制御ソフトが読み飛ばすことがあります。{how}",
             cut.0
         );
         add(Level::Warn, text, cut.1.map(down));
@@ -683,6 +765,7 @@ mod tests {
     use crate::cut::Split;
     use crate::doc::Label;
     use crate::doc::tests::photo;
+    use crate::text::{Text, TextKind};
     use std::sync::Arc;
 
     fn opt() -> Options {
@@ -702,6 +785,92 @@ mod tests {
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// 300 × 200 mm の型紙の上に、高さ 80 mm の文字を置く。
+    fn lettered(body: &str, kind: TextKind, host: bool, x: f64) -> (Doc, u32, u32) {
+        let mut d = Doc::default();
+        let p = d
+            .add_lines("板", vec![rect(0.0, 0.0, 300.0, 200.0)], true)
+            .unwrap();
+        let text = Text {
+            body: body.into(),
+            height: 80.0,
+            kind,
+            host: host.then_some(p),
+        };
+        let t = d.add_text(text, pt(x, 100.0)).unwrap();
+        (d, p, t)
+    }
+
+    #[test]
+    fn 切る文字は_dxf_に出て_内側のある文字は_1_件で知らせる() {
+        for host in [true, false] {
+            let (d, ..) = lettered("口回一口", TextKind::Cut, host, 150.0);
+            let j = prepare(&d, &opt());
+            assert!(!j.blocked());
+            assert_eq!(texts(&j), "文字「口・回」の内側は、切ると落ちます。");
+            // 外形 1 本と、口 2、回 4、一 1、口 2
+            assert_eq!(j.sheets[0].shapes.len(), 10);
+        }
+        let (d, ..) = lettered("一十", TextKind::Cut, true, 150.0);
+        assert_eq!(texts(&prepare(&d, &opt())), "");
+        // 型紙からはみ出して重なる文字は、知らせる
+        let (d, ..) = lettered("一", TextKind::Cut, true, 300.0);
+        assert!(texts(&prepare(&d, &opt())).contains("重なっています"));
+    }
+
+    #[test]
+    fn 印字の文字は_dxf_に出ず_点検の問題にもしない() {
+        let (d, ..) = lettered("口", TextKind::Print, true, 150.0);
+        let j = prepare(&d, &opt());
+        assert_eq!(texts(&j), "");
+        assert_eq!(j.sheets[0].shapes.len(), 1);
+        // 型紙の外にはみ出していても同じ
+        let (d, ..) = lettered("口", TextKind::Print, false, 300.0);
+        assert_eq!(texts(&prepare(&d, &opt())), "");
+    }
+
+    #[test]
+    fn 選んだ部品だけの出力にも_載せた文字が入る() {
+        let (d, p, t) = lettered("口", TextKind::Cut, true, 150.0);
+        let only = |id| {
+            let o = Options {
+                parts: vec![id],
+                ..opt()
+            };
+            prepare(&d, &o).sheets[0].shapes.len()
+        };
+        assert_eq!((only(p), only(t)), (3, 2));
+    }
+
+    #[test]
+    fn 分割する型紙の文字は_片に穴として入る() {
+        let (mut d, p, _) = lettered("口", TextKind::Cut, true, 70.0);
+        d.part_mut(p).unwrap().split = Some(Split {
+            x: vec![Joint {
+                at: 150.0,
+                overlap: 0.0,
+                marks: vec![],
+            }],
+            y: vec![],
+            paper: (1000.0, 1000.0),
+            mark_len: 5.0,
+            mark_count: 2,
+            mark_inset: 10.0,
+        });
+        let j = prepare(&d, &opt());
+        // 文字だけのファイルはできない。左の片が文字の形に抜け、内側は落ちる片になる
+        assert!(j.sheets.iter().all(|s| !s.suffix.is_empty()));
+        assert_eq!(j.sheets.len(), 3);
+        let holes = |s: &Sheet| s.shapes.iter().filter(|x| x.0 == Layer::Hole).count();
+        assert_eq!(j.sheets.iter().map(holes).sum::<usize>(), 1);
+        assert!(!texts(&j).contains("重なって"), "{}", texts(&j));
+        // つなぎ目が文字を通っても、片の形になる
+        let s = d.part_mut(p).unwrap().split.as_mut().unwrap();
+        s.x[0].at = 70.0;
+        let j = prepare(&d, &opt());
+        assert!(!j.blocked() && j.sheets.len() >= 2, "{}", texts(&j));
     }
 
     #[test]
@@ -1065,5 +1234,40 @@ mod tests {
             .bounds()
             .unwrap();
         assert!((b.w() - 1001.0).abs() < 1e-6 && (b.h() - 999.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 名札は外形の中心に置き_外形が無ければ画像の中心に置く() {
+        let pic = crate::raster::Picture::from_bytes(400, 200, &[230; 400 * 200 * 4]).unwrap();
+        let mut d = Doc::new((3000.0, 2000.0));
+        let image = crate::doc::Image::new(vec![], pic, Default::default(), Default::default());
+        let (_, id) = d.add_image("写真", image, Some(0.5));
+        d.part_mut(id).unwrap().pos = pt(150.0, 150.0);
+        d.part_mut(id).unwrap().label = Some(Label {
+            text: String::new(),
+            height: 8.0,
+            at: pt(0.0, 0.0),
+            direction: false,
+            output: false,
+        });
+        let middle = |d: &Doc| {
+            let paths = label_lines(d, d.part(id).unwrap(), None, None).0;
+            let b = paths.iter().filter_map(Path::bounds).reduce(Rect::union);
+            // 作業シートの座標に戻す
+            flip(d.sheet.1).apply(b.expect("空の名札は名前を使う").center())
+        };
+        assert!(middle(&d).dist(pt(150.0, 150.0)) < 2.0, "{:?}", middle(&d));
+        // 画像の左上に外形を取る。中心は、写真の中心から (-75, -30) mm
+        let line = Path::rect(Rect::new(pt(20.0, 20.0), pt(80.0, 60.0)));
+        let p = d.part_mut(id).unwrap();
+        std::sync::Arc::make_mut(&mut p.lines).push(crate::doc::Line {
+            id: 999,
+            path: line,
+            kind: crate::doc::LineKind::Outer,
+            on: true,
+            traced: false,
+            edited: false,
+        });
+        assert!(middle(&d).dist(pt(75.0, 120.0)) < 2.0, "{:?}", middle(&d));
     }
 }

@@ -208,7 +208,11 @@ fn sheet(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
         }
     }
 
-    if e.set.show_dims && e.part().is_some_and(|p| !dxf || p.split.is_none()) {
+    // 文字の寸法線は字に重なる。大きさは下の欄に出る
+    if e.set.show_dims
+        && e.part()
+            .is_some_and(|p| p.text.is_none() && (!dxf || p.split.is_none()))
+    {
         dims(e, c, &view, ui);
     }
     for id in e.parts.clone() {
@@ -394,8 +398,31 @@ fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool,
             c.lines(&crop, true, pen(OFF, line(1.0)));
         }
     }
+    let name_lines = if p.label.is_some() {
+        output::label_lines(&e.doc, p, None, None).0
+    } else {
+        vec![]
+    };
+    let up = Affine {
+        d: -1.0,
+        f: e.doc.sheet.1,
+        ..Affine::IDENTITY
+    }
+    .then(view);
+    // 名札の白い地は線より先に塗り、下の線を隠さない
+    if look.is_some()
+        && let Some(b) = output::label_back(&name_lines)
+    {
+        c.fill_paths(&[b], &up, [255; 4]);
+    }
+    // 印字の文字は黒く塗る。DXF の画面では、出ないことが分かるように薄くする
+    if p.is_print_text() {
+        let paths: Vec<Path> = p.lines.iter().map(|l| l.path.clone()).collect();
+        let dxf = output && e.out == Out::Dxf;
+        c.fill_paths(&paths, &to_screen, if dxf { OFF } else { INK });
+    }
     // 元の線。広げた幅があるときや、カット線にしていない線が分かるように出す
-    if !output {
+    if !output && !p.is_print_text() {
         for l in p.lines.iter() {
             let widened = if l.kind == LineKind::Hole {
                 p.finish.hole
@@ -424,18 +451,11 @@ fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool,
             c.path(&l.path, &to_screen, pen(PICK, line(3.0)));
         }
     }
-    if p.label.is_some() {
-        let up = Affine {
-            d: -1.0,
-            f: e.doc.sheet.1,
-            ..Affine::IDENTITY
-        }
-        .then(view);
-        for l in output::label_lines(&e.doc, p, None, None).0 {
-            c.path(&l, &up, pen(MARK, line(1.0)));
-        }
+    for l in &name_lines {
+        c.path(l, &up, pen(MARK, line(1.0)));
     }
-    if let Some(b) = e.doc.bounds(p) {
+    // 文字の部品は、書いてある文字が名前の代わり
+    if let Some(b) = e.doc.bounds(p).filter(|_| p.text.is_none()) {
         let mut name = p.name.clone();
         if p.origin {
             name += "（切り抜き済み）";

@@ -3,7 +3,7 @@
 use crate::doc::{Doc, Image};
 use crate::pdf::guard;
 use crate::photo::{Lens, MAX_FILE, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, TOO_MANY, open};
-use crate::print::{Print, ROLL_SIDE};
+use crate::print::Print;
 use crate::raster::Binarize;
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read, Write};
@@ -62,13 +62,6 @@ pub struct PaperSize {
     pub h: f64,
 }
 
-/// 名前を付けて登録した、ロール紙の幅。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RollWidth {
-    pub name: String,
-    pub w: f64,
-}
-
 /// 登録できる大きさ (mm)、数、名前の長さ
 pub const SIZE_SIDE: std::ops::RangeInclusive<f64> = 20.0..=5_000.0;
 pub const MAX_SIZES: usize = 30;
@@ -105,10 +98,6 @@ pub struct Settings {
     pub sizes: Vec<PaperSize>,
     /// 「自動」で使わない紙の名前
     pub auto_skip: Vec<String>,
-    /// PDF で使う、登録したロール紙の幅
-    pub rolls: Vec<RollWidth>,
-    /// 選んだロールの名前。同じ幅の登録を見分ける
-    pub roll_choice: String,
     pub overlap: f64,
     pub mark_len: f64,
     pub mark_count: usize,
@@ -144,8 +133,6 @@ impl Default for Settings {
             paper_choice: String::new(),
             sizes: Vec::new(),
             auto_skip: vec!["A2".into()],
-            rolls: Vec::new(),
-            roll_choice: String::new(),
             overlap: 10.0,
             mark_len: 5.0,
             mark_count: 2,
@@ -230,9 +217,6 @@ impl Settings {
                 && s.name.chars().count() <= MAX_SIZE_NAME
         });
         self.sizes.truncate(MAX_SIZES);
-        self.rolls
-            .retain(|r| ROLL_SIDE.contains(&r.w) && r.name.chars().count() <= MAX_SIZE_NAME);
-        self.rolls.truncate(MAX_SIZES);
         // 補正の倍率が 0 などだと、寸法のつぶれた型紙ができる
         let fine = |v: f64| v > 0.5 && v < 2.0;
         self.materials.retain(|m| fine(m.x) && fine(m.y));
@@ -565,6 +549,7 @@ mod tests {
     use crate::cut::Split;
     use crate::geom::pt;
     use crate::photo::{Shot, Tilt};
+    use crate::print::{Facing, Paper};
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("katagami_store_{name}_{}", std::process::id()));
@@ -628,6 +613,41 @@ mod tests {
         // 補正後の画像も作り直される
         assert_eq!(img(&r).pic.unwrap().px(), img(&d).pic.unwrap().px());
         let _ = Shot::default();
+    }
+
+    #[test]
+    fn 文字の部品は保存でき_文字の無い古い作業も開ける() {
+        use crate::text::{Text, TextKind};
+        let mut d = work();
+        let host = d.parts[0].id;
+        let text = Text {
+            body: "口".into(),
+            height: 20.0,
+            kind: TextKind::Cut,
+            host: Some(host),
+        };
+        d.add_text(text.clone(), pt(10.0, 10.0)).unwrap();
+        let r = unpack(&pack(&d).unwrap()).unwrap();
+        assert_eq!(r.parts.last().unwrap().text, Some(text));
+        // 文字の部品が無ければ、作業ファイルの中身は前の版と同じ形
+        let old = serde_json::to_string(&work()).unwrap();
+        assert!(!old.contains("\"text\":{") && old.contains("\"parts\""));
+        let back: Doc = serde_json::from_str(&old).unwrap();
+        assert!(back.parts.iter().all(|p| p.text.is_none()));
+
+        // 壊した値は、理由を返す
+        let broken = |change: &dyn Fn(&mut Text)| {
+            let mut d = d.clone();
+            change(d.parts.last_mut().unwrap().text.as_mut().unwrap());
+            d.check().unwrap_err()
+        };
+        assert!(broken(&|t| t.body = "あ".repeat(101)).contains("100 字"));
+        assert!(broken(&|t| t.body = " ".into()).contains("文字を入れて"));
+        assert!(broken(&|t| t.height = 1e9).contains("1〜2000"));
+        assert!(broken(&|t| t.height = f64::NAN).contains("1〜2000"));
+        assert!(broken(&|t| t.host = Some(9999)).contains("載せた部品"));
+        let own = d.parts.last().unwrap().id;
+        assert!(broken(&|t| t.host = Some(own)).contains("載せた部品"));
     }
 
     #[test]
@@ -882,29 +902,28 @@ mod tests {
     }
 
     #[test]
-    fn 登録したロールの幅は_読み直せて_使えない値は捨てる() {
+    fn ロール紙のある版の設定と作業も_開ける() {
+        // 0.13.0 が書いた形
+        let print = r#"{"sheets":[{"at":{"x":1.0,"y":2.0},"paper":[850.0,111.0]}],"kind":{"Roll":850.0},"overlap":10.0,"margin":5.0,"all":false,"picture":"Original","outline":false,"cut":true,"label":true,"number":true,"frame":true,"cross":true,"ruler":true,"moved":true,"material":""}"#;
         let path = temp("ロール").join("settings.json");
-        let mut s = Settings::default();
-        s.rolls.push(RollWidth {
-            name: "帆布".into(),
-            w: 1100.0,
-        });
-        s.roll_choice = "帆布".into();
-        s.save(&path).unwrap();
-        let (again, warn) = Settings::load(&path);
-        assert!(warn.is_none(), "{warn:?}");
-        assert_eq!((again.rolls, again.roll_choice), (s.rolls, s.roll_choice));
-        let roll = |n: usize, w: f64| format!(r#"{{"name":"幅{n}","w":{w}}}"#);
-        let mut rolls: Vec<String> = (0..100).map(|n| roll(n, 900.0)).collect();
-        rolls.insert(0, roll(999, 50.0));
-        rolls.insert(0, roll(998, 6000.0));
-        std::fs::write(&path, format!(r#"{{"rolls":[{}]}}"#, rolls.join(","))).unwrap();
-        let (s, _) = Settings::load(&path);
-        assert_eq!((s.rolls.len(), s.rolls[0].w), (MAX_SIZES, 900.0));
-        // ロール紙のない版の設定
-        std::fs::write(&path, r#"{"sizes":[]}"#).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"rolls":[{{"name":"帆布","w":1100.0}}],"roll_choice":"帆布","overlap":7.0,"pdf_default":{print}}}"#
+            ),
+        )
+        .unwrap();
         let (s, warn) = Settings::load(&path);
-        assert!(warn.is_none() && s.rolls.is_empty() && s.roll_choice.is_empty());
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!(s.overlap, 7.0);
+        let p = s.pdf_default.unwrap();
+        assert_eq!((p.kind, p.facing), (Paper::A3, Facing::Landscape));
+        assert!(p.sheets.is_empty());
+        let mut doc = serde_json::to_value(Doc::new((100.0, 100.0))).unwrap();
+        doc["print"] = serde_json::from_str(print).unwrap();
+        let again: Doc = serde_json::from_str(&doc.to_string()).unwrap();
+        assert_eq!((again.print.kind, again.print.moved), (Paper::A3, false));
+        assert!(again.print.sheets.is_empty());
     }
 
     #[test]

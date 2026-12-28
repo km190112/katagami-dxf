@@ -28,6 +28,13 @@ impl Font {
 
     /// 左下を原点に、上を y の正として並べる。戻り値は (閉じた線, 全体の幅, フォントに無い文字)。
     pub fn outline(&self, text: &str, height: f64) -> (Vec<Path>, f64, String) {
+        let (rings, w, missing) = self.contours(text, height);
+        let paths = rings.iter().map(|r| fit(r, true, 0.02)).collect();
+        (paths, w, missing)
+    }
+
+    /// `outline` の、直線と円弧にまとめる前の点の並び。
+    pub fn contours(&self, text: &str, height: f64) -> (Vec<Vec<Pt>>, f64, String) {
         let Ok(face) = Face::parse(&self.data, 0) else {
             return (vec![], 0.0, text.into());
         };
@@ -59,7 +66,7 @@ struct Glyph {
     x: f64,
     at: Pt,
     cur: Vec<Pt>,
-    out: Vec<Path>,
+    out: Vec<Vec<Pt>>,
 }
 
 impl Glyph {
@@ -100,7 +107,7 @@ impl OutlineBuilder for Glyph {
     fn close(&mut self) {
         let p = std::mem::take(&mut self.cur);
         if p.len() > 2 {
-            self.out.push(fit(&p, true, 0.02));
+            self.out.push(p);
         }
     }
 }

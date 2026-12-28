@@ -602,44 +602,169 @@ fn scenes() -> Vec<(&'static str, Run)> {
         }),
     );
     add(
-        "67_出力_PDF_ロールの帯",
+        "67_出力_PDF_初期値の_A3_横",
         Box::new(|e| {
             e.go(Step::Arrange);
-            e.set(Field::Width, 0, "2000");
+            e.set(Field::Width, 0, "1000");
             e.go(Step::Output);
             e.run(Cmd::PrintPreset, 0);
-            e.sheet = Some(1);
-            e.run(Cmd::Fit, 0);
-        }),
-    );
-    add(
-        "68_出力_PDF_ロールの登録",
-        Box::new(|e| {
             e.sheet = None;
-            e.set(Field::RollW, 0, "1100");
-            e.set(Field::RollName, 0, "帆布の反物");
-            e.run(Cmd::RollAdd, 0);
-            e.set(Field::RollName, 0, "");
             e.run(Cmd::Fit, 0);
         }),
     );
     add(
-        "69_小窓_ロールの上書き",
+        "68_出力_PDF_向き_縦",
         Box::new(|e| {
-            e.set(Field::RollName, 0, "帆布の反物");
-            e.run(Cmd::RollAdd, 0);
+            e.run(Cmd::PrintFacing, 1);
+            e.sheet = Some(0);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "69_出力_PDF_向き_自動",
+        Box::new(|e| {
+            e.run(Cmd::PrintFacing, 2);
+            e.sheet = None;
+            e.run(Cmd::Fit, 0);
         }),
     );
     add(
         "70_出力_PDF_小さい窓",
         Box::new(|e| {
-            e.close_dialog();
-            e.set(Field::RollName, 0, "");
+            e.run(Cmd::PrintFacing, 0);
             e.sheet = Some(0);
             e.run(Cmd::Fit, 0);
         }),
     );
+    add("80_名札_混在_配置", Box::new(many));
+    add("81_名札_混在_カット線", Box::new(|e| e.go(Step::Shape)));
+    add(
+        "82_名札_混在_出力DXF",
+        Box::new(|e| {
+            e.go(Step::Output);
+            e.run(Cmd::OutDxf, 0);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "83_名札_混在_出力PDF",
+        Box::new(|e| {
+            e.run(Cmd::OutPdf, 0);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    // 左の一覧で書き換え中にするのは、撮る側で行う
+    add(
+        "84_名前の書き換え",
+        Box::new(|e| {
+            e.go(Step::Shape);
+            e.select(e.doc.parts[1].id, false);
+        }),
+    );
+    add(
+        "85_部品が多い_小さい窓",
+        Box::new(|e| {
+            e.select(e.doc.parts[2].id, false);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "90_文字_印字_写真の上",
+        Box::new(|e| {
+            open_sample(e);
+            e.go(Step::Arrange);
+            e.measure = vec![at(e, 180.0, 530.0), at(e, 900.0, 530.0)];
+            e.set(Field::Measure, 0, "360");
+            e.run(Cmd::MeasureAll, 0);
+            e.set(Field::TextBody, 0, "側板 A 表 ③");
+            e.set(Field::TextHeight, 0, "40");
+            e.run(Cmd::TextPut, 0);
+            e.nudge(pt(0.0, -100.0));
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "91_文字_切る_外形の中",
+        Box::new(|e| {
+            e.go(Step::Shape);
+            let photo = e.doc.parts[0].id;
+            e.select(photo, false);
+            e.run(Cmd::Trace, 0);
+            e.set(Field::TextBody, 0, "工場 A回口");
+            e.set(Field::TextHeight, 0, "50");
+            e.run(Cmd::TextPut, 0);
+            e.nudge(pt(-135.0, 90.0));
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "92_文字_出力_DXF_点検",
+        Box::new(|e| {
+            e.go(Step::Output);
+            e.run(Cmd::OutDxf, 0);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "93_文字_出力_PDF",
+        Box::new(|e| {
+            e.run(Cmd::OutPdf, 0);
+            e.run(Cmd::PrintTarget, 1);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "94_文字_配置_小さい窓",
+        Box::new(|e| {
+            e.go(Step::Arrange);
+            let text = e.doc.parts.iter().find(|p| p.is_print_text());
+            let text = text.expect("印字の文字").id;
+            e.select(text, false);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "95_文字_カット線_小さい窓",
+        Box::new(|e| {
+            e.go(Step::Shape);
+            let text = e.doc.parts.last().expect("切る文字").id;
+            e.select(text, false);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
     v
+}
+
+/// 写真を切り抜いた部品と枠を合わせて 12 個。名札は付いた物と無い物を混ぜ、長い名前も入れる。
+fn many(e: &mut Editor) {
+    open_sample(e);
+    e.go(Step::Arrange);
+    let (a, b) = (at(e, 120.0, 140.0), at(e, 960.0, 920.0));
+    e.pick(Tool::CropRect);
+    swipe(e, a, b);
+    e.pick(Tool::Select);
+    e.measure = vec![at(e, 180.0, 530.0), at(e, 900.0, 530.0)];
+    e.set(Field::Measure, 0, "360");
+    e.run(Cmd::MeasureAll, 0);
+    e.go(Step::Shape);
+    for _ in 0..10 {
+        e.set(Field::ShapeW, 0, "150");
+        e.set(Field::ShapeH, 0, "90");
+        e.run(Cmd::PutRect, 0);
+    }
+    let ids: Vec<_> = e.doc.parts.iter().map(|p| p.id).collect();
+    e.set(
+        Field::Name,
+        ids[2] as i32,
+        "左側の側板の内側に貼る補強の当て板 ③（予備）",
+    );
+    for i in [1, 2, 4, 7] {
+        e.run(Cmd::Label, ids[i] as i32);
+    }
+    e.go(Step::Arrange);
+    e.run(Cmd::Arrange, 0);
+    e.select(ids[1], false);
+    e.run(Cmd::Fit, 0);
 }
 
 /// 画像が 1 枚と、二重の四角が入った PDF。
@@ -745,6 +870,11 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if wait == 5 {
             match scenes.get(i) {
                 Some((name, f)) => {
+                    let g = ui.global::<crate::App>();
+                    g.set_renaming(0);
+                    if name.starts_with('8') || name.starts_with('9') {
+                        ui.window().set_size(LogicalSize::new(1320.0, 840.0));
+                    }
                     // 右の欄が切れないかを、小さい窓でも確かめる
                     if name.ends_with("小さい窓") {
                         ui.window().set_size(LogicalSize::new(1024.0, 700.0));
@@ -759,7 +889,13 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         let r = output::save(&e.job(), &out, name);
                         println!("{name}: {:?}", r.map(|l| l.len()));
                     }
+                    let chosen = e.parts.first().copied();
                     drop(e);
+                    if name.ends_with("名前の書き換え")
+                        && let Some(id) = chosen
+                    {
+                        g.set_renaming(id as i32);
+                    }
                     ui.set_panel_scroll(0.0);
                     part = 0;
                     shared.refresh();

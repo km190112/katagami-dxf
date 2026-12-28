@@ -1,6 +1,6 @@
 import { ScrollView, Palette } from "std-widgets.slint";
 import { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow } from "types.slint";
-import { Look, Note, Do, Row } from "parts.slint";
+import { Look, Note, Do, Row, PartLine } from "parts.slint";
 import { ImportPanel, CorrectPanel, ArrangePanel, ShapePanel, OutputPanel, RecogPanel } from "panels.slint";
 import { Dialogs } from "dialogs.slint";
 
@@ -76,7 +76,7 @@ export component MainWindow inherits Window {
     keys := FocusScope {
         // 欄に入力中でも画像を貼れるよう、欄より先に受け取る。文字があれば欄に任せる
         capture-key-pressed(event) => {
-            if (event.modifiers.control && event.text == "v" && App.paste-key(App.typing > 0)) {
+            if (event.modifiers.control && event.text == "v" && App.paste-key(App.typing > 0 || App.renaming > 0)) {
                 return accept;
             }
             reject
@@ -148,12 +148,19 @@ export component MainWindow inherits Window {
                         }
                         Rectangle { height: 1px; background: Look.line; }
                         Text { text: "部品"; font-weight: 700; color: Look.ink; }
+                        // 左端の列は、名札 (部品名) を出すかどうか
+                        if App.parts.length > 0: HorizontalLayout {
+                            spacing: 4px;
+                            Text { text: "名札"; font-size: 12px; color: Look.soft; vertical-alignment: center; horizontal-stretch: 1; }
+                            Zoom { text: "全部付ける"; cmd: Cmd.label-all; }
+                            Zoom { text: "全部外す"; cmd: Cmd.label-none; }
+                        }
                         ScrollView {
                             vertical-stretch: 3;
                             VerticalLayout {
                                 alignment: start;
                                 if App.parts.length == 0: Note { text: "まだありません"; }
-                                for i in App.parts: Row { item: i; clicked => { App.run(Cmd.select-part, i.id); } }
+                                for i in App.parts: PartLine { item: i; }
                             }
                         }
                         Do { text: "＋ ファイルを追加"; cmd: Cmd.open-files; }

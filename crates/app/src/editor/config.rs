@@ -1,7 +1,7 @@
 //! 設定画面。カット範囲と作業シートの登録、出力の初期値、パターンの保存先。
 
 use super::*;
-use katagami_core::print::{Paper, Print, Shown};
+use katagami_core::print::{Facing, Paper, Print, Shown};
 use katagami_core::store::{
     AREA_SIDE, DxfDefault, MAX_SIZE_NAME, MAX_SIZES, PaperSize, SHEET_SIDE,
 };
@@ -328,7 +328,11 @@ impl Editor {
             Paper::A4 => "A4".into(),
             Paper::A3 => "A3".into(),
             Paper::Custom(w, h) => format!("{} × {} mm", show(w), show(h)),
-            Paper::Roll(w) => format!("ロール紙 (幅 {} mm)", show(w)),
+        };
+        let facing = match p.facing {
+            Facing::Landscape => "横",
+            Facing::Portrait => "縦",
+            Facing::Auto => "自動 (枚数の少ない方)",
         };
         let picture = match p.picture {
             Shown::None => "なし",
@@ -336,7 +340,7 @@ impl Editor {
             Shown::Binary => "2 値化後の画像",
         };
         let pdf = format!(
-            "紙: {kind}\n重ね幅: {} mm・余白: {} mm\n対象: {}\n画像: {picture}\n元の外形: {}・カット線: {}・名札: {}\n番号: {}・印刷枠: {}・十字: {}・目盛り: {}\n材料の補正: {}",
+            "紙: {kind}・向き: {facing}\n重ね幅: {} mm・余白: {} mm\n対象: {}\n画像: {picture}\n元の外形: {}・カット線: {}・名札: {}\n番号: {}・印刷枠: {}・十字: {}・目盛り: {}\n材料の補正: {}",
             show(p.overlap),
             show(p.margin),
             if p.all {

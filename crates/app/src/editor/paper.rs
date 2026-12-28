@@ -6,10 +6,9 @@ use super::*;
 use katagami_core::cut::Region;
 use katagami_core::doc::Line;
 use katagami_core::output::{Issue, Level};
-use katagami_core::print::{self, Paper, Print, Sheet, Shown};
+use katagami_core::print::{self, Facing, Paper, Print, Sheet, Shown};
 use katagami_core::raster::Picture;
 use katagami_core::store::Material;
-use katagami_core::store::RollWidth;
 
 const A4: (f64, f64) = (210.0, 297.0);
 const A3: (f64, f64) = (297.0, 420.0);
@@ -40,12 +39,27 @@ pub struct PrintView {
     content: Arc<Region>,
     sheets: Vec<Sheet>,
     margin: f64,
-    /// 重なりの注意は、紙の種類と重ね幅でも変わる
-    kind: Paper,
-    overlap: f64,
     /// 刷り漏れの多角形 (作業シートの座標)
     pub missing: Vec<Vec<Pt>>,
     pub issues: Vec<Issue>,
+}
+
+/// 刷る中身。
+pub struct PrintJob {
+    pub bytes: Vec<u8>,
+    pub papers: Vec<(f64, f64)>,
+    pub name: String,
+    ruler: bool,
+}
+
+impl PrintJob {
+    fn check_words(&self) -> &'static str {
+        if self.ruler {
+            "1 枚目の目盛りが 100 mm になっているか、定規で確かめてください。"
+        } else {
+            ""
+        }
+    }
 }
 
 impl PrintView {
@@ -54,21 +68,8 @@ impl PrintView {
     }
 }
 
-/// 紙の種類の欄で、初めから並ぶ物。この後ろに、登録したロールと大きさが続く
-const KINDS: [&str; 5] = ["ロール紙", "自動（A4 と A3）", "A4", "A3", "自由な大きさ"];
-
-/// 登録したロールの、一覧に出す名前
-fn roll_words(r: &RollWidth) -> String {
-    let width = format!("{} mm", input::show(r.w));
-    if r.name == width {
-        format!("ロール: {width}")
-    } else {
-        format!("ロール: {}（{width}）", r.name)
-    }
-}
-
-/// 紙の大きさの呼び名。ロール紙は、幅 × 長さで出す。
-pub fn paper_name(p: (f64, f64), kind: Paper) -> String {
+/// 紙の大きさの呼び名。
+pub fn paper_name(p: (f64, f64)) -> String {
     let side = if p.0 > p.1 { "横" } else { "縦" };
     let same =
         |a: (f64, f64)| (p.0.min(p.1) - a.0).abs() < 0.01 && (p.0.max(p.1) - a.1).abs() < 0.01;
@@ -76,11 +77,6 @@ pub fn paper_name(p: (f64, f64), kind: Paper) -> String {
         format!("A4 {side}")
     } else if same(A3) {
         format!("A3 {side}")
-    } else if let Paper::Roll(w) = kind
-        && (p.0 == w || p.1 == w)
-    {
-        let long = if p.0 == w { p.1 } else { p.0 };
-        format!("ロール {} × {} mm", input::show(w), input::show(long))
     } else {
         format!("{} × {} mm", input::show(p.0), input::show(p.1))
     }
@@ -110,40 +106,6 @@ impl Editor {
     fn printed_parts(&self) -> Vec<&Part> {
         print::chosen(&self.doc, &self.parts, &self.options_to_print())
     }
-    /// PDF の紙の種類の欄に並べる物。
-    pub fn print_kinds(&self) -> Vec<String> {
-        let rolls = self.set.rolls.iter().map(roll_words);
-        let sizes = self.set.sizes.iter().map(|s| s.name.clone());
-        KINDS
-            .into_iter()
-            .map(String::from)
-            .chain(rolls)
-            .chain(sizes)
-            .collect()
-    }
-    /// 今の幅の登録。同じ幅が複数あれば、選んだ名前の物。
-    pub fn roll_entry(&self) -> Option<usize> {
-        let Paper::Roll(w) = self.doc.print.kind else {
-            return None;
-        };
-        let list = &self.set.rolls;
-        list.iter()
-            .position(|r| r.w == w && r.name == self.set.roll_choice)
-            .or_else(|| list.iter().position(|r| r.w == w))
-    }
-    /// 紙の種類の欄で、今の設定に当たる行。
-    pub fn print_kind_index(&self) -> usize {
-        match self.doc.print.kind {
-            Paper::Roll(_) => self.roll_entry().map_or(0, |i| KINDS.len() + i),
-            Paper::Auto => 1,
-            Paper::A4 => 2,
-            Paper::A3 => 3,
-            Paper::Custom(w, h) => {
-                let named = self.set.sizes.iter().position(|s| (s.w, s.h) == (w, h));
-                named.map_or(4, |i| KINDS.len() + self.set.rolls.len() + i)
-            }
-        }
-    }
     /// 紙の枠を、作業シートの座標にする。
     pub fn paper_rect(&self, r: Rect) -> Rect {
         let m = self.print_material();
@@ -158,8 +120,16 @@ impl Editor {
         let o = self.options_to_print();
         let m = self.print_material();
         let mut key = format!(
-            "{:?}{}{}{}{},{},{},{}",
-            o.picture, o.outline, o.cut, o.label, m.x, m.y, self.doc.sheet.0, self.doc.sheet.1
+            "{:?}{}{}{}{}{},{},{},{}",
+            o.picture,
+            o.outline,
+            o.cut,
+            o.label,
+            o.text,
+            m.x,
+            m.y,
+            self.doc.sheet.0,
+            self.doc.sheet.1
         );
         for p in self.printed_parts() {
             key += &format!(
@@ -207,8 +177,8 @@ impl Editor {
         let (content_key, region) = self.contents();
         let o = &self.doc.print;
         let key = format!(
-            "{:?}{},{},{}|{content_key}",
-            o.kind, o.overlap, o.margin, o.ruler
+            "{:?}{:?}{},{}|{content_key}",
+            o.kind, o.facing, o.overlap, o.margin
         );
         if self.arranged.as_ref().is_none_or(|a| a.key != key) {
             let result = print::arrange(&region, o);
@@ -232,8 +202,6 @@ impl Editor {
             && Arc::ptr_eq(&v.content, &content)
             && v.sheets == o.sheets
             && v.margin == o.margin
-            && v.kind == o.kind
-            && v.overlap == o.overlap
         {
             return v.clone();
         }
@@ -262,7 +230,8 @@ impl Editor {
         }
         if !o.cut && !o.outline {
             // 線を刷らない設定では、線だけの部品が黙って抜ける
-            let parts = self.printed_parts();
+            let mut parts = self.printed_parts();
+            parts.retain(|p| !p.is_print_text());
             let bare = parts.iter().filter(|p| self.doc.picture(p).is_none());
             let n = bare.count();
             if n > 0 && n < parts.len() {
@@ -331,8 +300,6 @@ impl Editor {
         PrintView {
             sheets: o.sheets.clone(),
             margin: o.margin,
-            kind: o.kind,
-            overlap: o.overlap,
             content,
             missing,
             issues,
@@ -343,7 +310,7 @@ impl Editor {
     pub fn print_summary(&self) -> String {
         let mut list: Vec<(String, usize)> = Vec::new();
         for s in &self.doc.print.sheets {
-            let name = paper_name(s.paper, self.doc.print.kind);
+            let name = paper_name(s.paper);
             match list.iter_mut().find(|x| x.0 == name) {
                 Some(x) => x.1 += 1,
                 None => list.push((name, 1)),
@@ -353,14 +320,7 @@ impl Editor {
             return "紙はありません".into();
         }
         list.iter()
-            .map(|(name, n)| {
-                // ロール紙は長さで分かれるので、1 枚の物に枚数は付けない
-                if *n == 1 && name.starts_with("ロール ") {
-                    name.clone()
-                } else {
-                    format!("{name} {n} 枚")
-                }
-            })
+            .map(|(name, n)| format!("{name} {n} 枚"))
             .collect::<Vec<_>>()
             .join("・")
     }
@@ -484,7 +444,6 @@ impl Editor {
         Ok(())
     }
     fn add_sheet(&mut self) -> Result<(), String> {
-        let (_, content) = self.contents();
         let o = &self.doc.print;
         // 今ある紙と同じ大きさ・向きで足す。紙の種類を変えた後は、その種類にする
         let fits = |p: (f64, f64)| {
@@ -494,7 +453,6 @@ impl Editor {
                 Paper::A4 => is(A4),
                 Paper::A3 => is(A3),
                 Paper::Custom(w, h) => is((w, h)),
-                Paper::Roll(w) => p.0 == w || p.1 == w,
             }
         };
         let paper = o
@@ -503,21 +461,12 @@ impl Editor {
             .rev()
             .map(|s| s.paper)
             .find(|p| fits(*p))
-            .unwrap_or_else(|| match o.kind {
+            .unwrap_or(match o.kind {
                 Paper::Auto | Paper::A4 => A4,
                 Paper::A3 => A3,
                 Paper::Custom(w, h) => (w, h),
-                // ロール紙がまだなければ、中身に合わせた長さにする
-                Paper::Roll(w) => print::arrange(&content, o)
-                    .ok()
-                    .and_then(|l| Some(l.first()?.paper))
-                    .unwrap_or((w, w)),
             });
-        // A4 と A3 は、横で足す
-        let paper = match o.kind {
-            Paper::Auto | Paper::A4 | Paper::A3 if [A4, A3].contains(&paper) => (paper.1, paper.0),
-            _ => paper,
-        };
+        let paper = o.facing.place(paper);
         let margin = o.margin;
         if o.sheets.len() >= print::MAX_SHEETS {
             return Err(format!("紙は {} 枚までです。", print::MAX_SHEETS));
@@ -609,33 +558,24 @@ impl Editor {
         match cmd {
             Cmd::PrintKind => {
                 let kind = match n {
-                    0 => match self.doc.print.kind {
-                        k @ Paper::Roll(_) => k,
-                        _ => Paper::Roll(print::ROLL_WIDTH),
-                    },
-                    1 => Paper::Auto,
-                    2 => Paper::A4,
-                    3 => Paper::A3,
-                    4 => match self.doc.print.kind {
+                    0 => Paper::Auto,
+                    1 => Paper::A4,
+                    2 => Paper::A3,
+                    3 => match self.doc.print.kind {
                         k @ Paper::Custom(..) => k,
                         _ => Paper::Custom(A4.0, A4.1),
                     },
-                    // この後は、登録したロール、登録した大きさの順
-                    _ => {
-                        let i = n - KINDS.len();
-                        if let Some(r) = self.set.rolls.get(i) {
-                            let (name, w) = (r.name.clone(), r.w);
-                            self.settings(|s| s.roll_choice = name);
-                            Paper::Roll(w)
-                        } else {
-                            match self.set.sizes.get(i - self.set.rolls.len()) {
-                                Some(s) => Paper::Custom(s.w, s.h),
-                                None => return Ok(()),
-                            }
-                        }
-                    }
+                    // 4 から後は、登録した大きさ
+                    _ => match self.set.sizes.get(n - 4) {
+                        Some(s) => Paper::Custom(s.w, s.h),
+                        None => return Ok(()),
+                    },
                 };
                 self.print_edit(|p| p.kind = kind);
+            }
+            Cmd::PrintFacing => {
+                let facing = [Facing::Landscape, Facing::Portrait, Facing::Auto][n.min(2)];
+                self.print_edit(|p| p.facing = facing);
             }
             Cmd::PrintPreset => {
                 let (picture, cut) = [
@@ -645,8 +585,6 @@ impl Editor {
                 ][n.min(2)];
                 self.print_edit(|p| (p.picture, p.outline, p.cut) = (picture, false, cut));
             }
-            Cmd::RollAdd => self.add_roll()?,
-            Cmd::RollRemove => self.remove_roll()?,
             Cmd::PrintArrange => {
                 let (_, region) = self.contents();
                 let sheets = print::arrange(&region, &self.doc.print)?;
@@ -666,6 +604,7 @@ impl Editor {
             Cmd::PrintOutline => self.print_edit(|p| p.outline = !p.outline),
             Cmd::PrintCut => self.print_edit(|p| p.cut = !p.cut),
             Cmd::PrintLabel => self.print_edit(|p| p.label = !p.label),
+            Cmd::PrintText => self.print_edit(|p| p.text = !p.text),
             // 印は紙の並びに関わらないので、知らせは出さない
             Cmd::PrintNumber | Cmd::PrintFrame | Cmd::PrintCross | Cmd::PrintRuler => {
                 self.edit(|d| {
@@ -690,7 +629,8 @@ impl Editor {
             Cmd::SheetTurn => self.resize_sheet(|p| (p.1, p.0))?,
             Cmd::SheetA4 | Cmd::SheetA3 => {
                 let to = if cmd == Cmd::SheetA4 { A4 } else { A3 };
-                self.resize_sheet(|_| (to.1, to.0))?;
+                let facing = self.doc.print.facing;
+                self.resize_sheet(|_| facing.place(to))?;
             }
             Cmd::SheetDelete => self.delete_sheet()?,
             Cmd::SheetAdd => self.add_sheet()?,
@@ -705,16 +645,6 @@ impl Editor {
         match f {
             Field::PrintOverlap => self.print_edit(|p| p.overlap = v),
             Field::PrintMargin => self.print_edit(|p| p.margin = v),
-            Field::RollW => {
-                let kind = Paper::Roll(v);
-                // 範囲の外なら、決まりの理由を返す
-                Print {
-                    kind,
-                    ..Print::default()
-                }
-                .check()?;
-                self.print_edit(|p| p.kind = kind);
-            }
             Field::CustomW | Field::CustomH => {
                 let (mut w, mut h) = match self.doc.print.kind {
                     Paper::Custom(w, h) => (w, h),
@@ -743,27 +673,42 @@ impl Editor {
         Ok(())
     }
 
-    /// 紙の並びの通りに、PDF を保存する。
-    pub fn save_pdf(&mut self, file: &FilePath) -> Result<(), String> {
+    /// 紙の並びの通りの PDF と、紙ごとの大きさ。印刷と保存で同じ中身にする。
+    pub fn print_job(&mut self) -> Result<PrintJob, String> {
         let view = self.print_view();
         if let Some(i) = view.issues.iter().find(|i| i.level == Level::Stop) {
             return Err(i.text.clone());
         }
         let o = self.options_to_print();
         let ids: Vec<Id> = self.printed_parts().iter().map(|p| p.id).collect();
-        let bytes = print::write(&self.doc, &ids, &o, &self.print_material())?;
-        store::write_file(file, &bytes)?;
+        Ok(PrintJob {
+            bytes: print::write(&self.doc, &ids, &o, &self.print_material())?,
+            papers: o.sheets.iter().map(|s| s.paper).collect(),
+            name: self.base_name(),
+            ruler: o.ruler,
+        })
+    }
+
+    /// プリンタに送り終えた後の知らせ。
+    pub fn printed(&mut self, job: &PrintJob) {
+        self.say(format!(
+            "{} 枚をプリンタに送りました。{}",
+            job.papers.len(),
+            job.check_words()
+        ));
+    }
+
+    /// 紙の並びの通りに、PDF を保存する。
+    pub fn save_pdf(&mut self, file: &FilePath) -> Result<(), String> {
+        let job = self.print_job()?;
+        store::write_file(file, &job.bytes)?;
         if let Some(dir) = file.parent() {
             self.settings(|s| s.folder = dir.into());
         }
-        let ruler = if o.ruler {
-            "1 枚目の目盛りが 100 mm になっているか、定規で確かめてください。"
-        } else {
-            ""
-        };
         self.say(format!(
-            "{} 枚の PDF を保存しました。印刷するときは、倍率を 100%（実際のサイズ）にしてください。{ruler}",
-            o.sheets.len()
+            "{} 枚の PDF を保存しました。印刷するときは、倍率を 100%（実際のサイズ）にしてください。{}",
+            job.papers.len(),
+            job.check_words()
         ));
         Ok(())
     }

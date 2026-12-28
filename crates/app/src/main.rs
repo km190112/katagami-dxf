@@ -7,6 +7,7 @@
 
 mod draw;
 mod editor;
+mod printer;
 mod shots;
 mod state;
 mod trash;
@@ -25,9 +26,12 @@ use slint::{
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 slint::include_modules!();
@@ -246,6 +250,7 @@ impl Main {
         if let Some(ui) = self.ui.upgrade() {
             ui.invoke_focus_canvas();
             ui.global::<App>().set_typing(0);
+            ui.global::<App>().set_renaming(0);
         }
     }
 
@@ -290,6 +295,7 @@ impl Main {
             | Cmd::SaveAs
             | Cmd::Export
             | Cmd::PrintSave
+            | Cmd::PrintNow
             | Cmd::PdirChange
             | Cmd::ChecksSave
             | Cmd::SquareSave
@@ -366,6 +372,7 @@ impl Main {
             Cmd::SaveAs => self.save(true).await.map(|_| ()),
             Cmd::Export => self.export().await,
             Cmd::PrintSave => self.export_pdf().await,
+            Cmd::PrintNow => self.print_now().await,
             Cmd::PdirChange => self.pick_pattern_dir().await,
             Cmd::ChecksSave => self.save_checks().await,
             Cmd::SquareSave => self.save_square().await,
@@ -736,6 +743,28 @@ impl Main {
         self.ed.borrow_mut().save_pdf(&file)
     }
 
+    /// プリンタを選んで、紙ごとの用紙と向きで刷る。小窓も送る処理も、別のスレッドで行う。
+    async fn print_now(self: &Rc<Self>) -> Result<(), String> {
+        let job = self.ed.borrow_mut().print_job()?;
+        let owner = self.ui.upgrade().map_or(0, |ui| owner_of(ui.window()));
+        let Some(choice) = aside(move || printer::choose(owner)).await? else {
+            self.ed.borrow_mut().say(printer::STOPPED);
+            return Ok(());
+        };
+        *self.busy.borrow_mut() = "印刷しています…".into();
+        self.refresh();
+        let (sent, job) = aside(move || {
+            let sent = printer::print(&choice, &job.bytes, &job.papers, &job.name, None);
+            Ok((sent, job))
+        })
+        .await
+        .inspect_err(|_| self.busy.borrow_mut().clear())?;
+        self.busy.borrow_mut().clear();
+        sent?;
+        self.ed.borrow_mut().printed(&job);
+        Ok(())
+    }
+
     async fn write(
         &self,
         title: &str,
@@ -904,22 +933,37 @@ impl Main {
         false
     }
 
+    /// 選んでいる部品の名前を、左の一覧で書き換え始める。
+    fn rename(&self) {
+        let e = self.ed.borrow();
+        if e.recog.is_none()
+            && let Some(&id) = e.parts.first()
+            && let Some(ui) = self.ui.upgrade()
+        {
+            ui.global::<App>().set_renaming(id as i32);
+        }
+    }
+
     fn key(self: &Rc<Self>, text: &str, ctrl: bool, shift: bool) -> bool {
         use slint::platform::Key;
         if self.modal.get() {
             return true;
         }
         let is = |k: Key| text == slint::SharedString::from(k).as_str();
-        let typing = self
-            .ui
-            .upgrade()
-            .is_some_and(|u| u.global::<App>().get_typing() > 0);
+        let typing = self.ui.upgrade().is_some_and(|u| {
+            let g = u.global::<App>();
+            g.get_typing() > 0 || g.get_renaming() > 0
+        });
         let cmd = match text {
             "s" if ctrl => Cmd::Save,
             "S" if ctrl => Cmd::SaveAs,
             "o" if ctrl => Cmd::OpenFiles,
             _ if is(Key::Escape) => Cmd::Cancel,
             _ if typing || self.ed.borrow().dialog != Dialog::None => return false,
+            _ if is(Key::F2) => {
+                self.rename();
+                return true;
+            }
             "c" if ctrl => Cmd::Copy,
             "z" if ctrl => Cmd::Undo,
             "y" | "Z" if ctrl => Cmd::Redo,
@@ -945,6 +989,47 @@ impl Main {
         self.run(cmd, 0);
         true
     }
+}
+
+/// 小窓の親にする、この画面の番号。
+fn owner_of(window: &slint::Window) -> isize {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    window
+        .with_winit_window(|w| match w.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => 0,
+        })
+        .unwrap_or(0)
+}
+
+/// 別のスレッドで走らせて、画面を止めずに終わるのを待つ。
+async fn aside<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    type Slot<T> = Arc<Mutex<(Option<Result<T, String>>, Option<Waker>)>>;
+    let slot: Slot<T> = Arc::default();
+    let out = slot.clone();
+    std::thread::spawn(move || {
+        // 途中で止まっても、待ちっぱなしにしない
+        let r = catch_unwind(AssertUnwindSafe(work))
+            .unwrap_or_else(|_| Err("途中で止まりました。もう一度試してください。".into()));
+        let mut s = out.lock().unwrap_or_else(PoisonError::into_inner);
+        s.0 = Some(r);
+        if let Some(w) = s.1.take() {
+            w.wake();
+        }
+    });
+    std::future::poll_fn(move |cx| {
+        let mut s = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match s.0.take() {
+            Some(r) => Poll::Ready(r),
+            None => {
+                s.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 fn paths(files: &[rfd::FileHandle]) -> Vec<PathBuf> {
@@ -1117,6 +1202,13 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_key({
         let app = app.clone();
         move |t, c, s| app.key(&t, c, s)
+    });
+    g.on_leave({
+        let app = app.clone();
+        move || {
+            app.focus();
+            app.refresh();
+        }
     });
     g.on_paste_key({
         let app = app.clone();

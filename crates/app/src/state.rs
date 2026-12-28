@@ -7,7 +7,7 @@ use katagami_core::doc::{LineKind, ScaleBy};
 use katagami_core::geom::Rect;
 use katagami_core::input::show;
 use katagami_core::output::Level;
-use katagami_core::print::{Paper, Shown};
+use katagami_core::print::{Facing, Paper, Shown};
 use katagami_core::raster::Binarize;
 
 pub struct Lists {
@@ -34,6 +34,7 @@ fn item(id: u32, name: &str, note: String, selected: bool, alert: bool) -> Item 
         note: note.into(),
         selected,
         alert,
+        label: false,
     }
 }
 
@@ -63,13 +64,18 @@ pub fn lists(e: &mut Editor) -> Lists {
             let on = p.lines.iter().filter(|l| l.on).count();
             let note = match () {
                 _ if p.origin => "切り抜き済み".to_string(),
+                _ if p.is_print_text() => "文字（印刷）".into(),
+                _ if p.text.is_some() => format!("文字（カット線 {on} 本）"),
                 _ if on > 0 => format!(
                     "カット線 {on} 本{}",
                     if p.own.is_some() { "・個別" } else { "" }
                 ),
                 _ => "カット線なし".into(),
             };
-            item(p.id, &p.name, note, e.parts.contains(&p.id), false)
+            Item {
+                label: p.label.is_some(),
+                ..item(p.id, &p.name, note, e.parts.contains(&p.id), false)
+            }
         })
         .collect();
     let (mut issues, mut checks, mut joints) = (vec![], vec![], vec![]);
@@ -175,7 +181,11 @@ pub fn lists(e: &mut Editor) -> Lists {
         .iter()
         .map(|c| c.as_str().into())
         .collect();
-    let print_kinds = e.print_kinds().into_iter().map(Into::into).collect();
+    let print_kinds = ["自動（A4 と A3）", "A4", "A3", "自由な大きさ"]
+        .into_iter()
+        .chain(e.set.sizes.iter().map(|s| s.name.as_str()))
+        .map(Into::into)
+        .collect();
     let auto_papers = e
         .auto_papers()
         .into_iter()
@@ -235,6 +245,9 @@ fn hint(e: &Editor) -> String {
     let has_lines = d.parts.iter().any(|p| p.lines.iter().any(|l| l.on));
     let open = d.parts.iter().any(|p| !p.origin && !d.decided(p));
     let tool = match e.tool {
+        Tool::Select | Tool::Lines if e.text().is_some() && e.step != Step::Output => {
+            "文字をドラッグで動かし、角のつまみで大きさを変える。矢印キーでも動く"
+        }
         Tool::Select => "",
         Tool::CropRect => "切り抜く範囲を、ドラッグで囲む",
         Tool::CropPoly => "角を順にクリックし、最後にダブルクリックか Enter",
@@ -286,7 +299,7 @@ fn hint(e: &Editor) -> String {
         Step::Output if open => "「切り抜き・配置」で、縮尺を決める",
         // PDF は、線がなくても画像を刷れる
         Step::Output if !has_lines && e.out != Out::Pdf => "「カット線」で、カット線を作る",
-        Step::Output if e.out == Out::Pdf => "紙の並びを確かめて、PDF を保存する",
+        Step::Output if e.out == Out::Pdf => "紙の並びを確かめて、印刷するか PDF を保存する",
         Step::Output => "点検の結果を確かめて、DXF を保存する",
     }
     .into()
@@ -311,24 +324,28 @@ fn print_state(e: &mut Editor, s: &mut State) {
     s.blocked = view.blocked();
     s.issue_title = issue_title(stop, view.issues.len() - stop).into();
     let p = e.doc.print.clone();
-    let custom = match p.kind {
-        Paper::Custom(w, h) => (w, h),
-        _ => (210.0, 297.0),
+    let (kind, custom) = match p.kind {
+        Paper::Auto => (0, (210.0, 297.0)),
+        Paper::A4 => (1, (210.0, 297.0)),
+        Paper::A3 => (2, (210.0, 297.0)),
+        Paper::Custom(w, h) => {
+            let named = e.set.sizes.iter().position(|s| (s.w, s.h) == (w, h));
+            (named.map_or(3, |i| 4 + i as i32), (w, h))
+        }
     };
-    s.print_kind = e.print_kind_index() as i32;
-    if let Paper::Roll(w) = p.kind {
-        s.print_roll = true;
-        s.roll_w = show(w).into();
-        s.roll_registered = e.roll_entry().is_some();
-    }
-    s.print_custom = matches!(p.kind, Paper::Custom(..));
+    s.print_kind = kind;
+    s.print_facing = match p.facing {
+        Facing::Landscape => 0,
+        Facing::Portrait => 1,
+        Facing::Auto => 2,
+    };
     s.custom_w = show(custom.0).into();
     s.custom_h = show(custom.1).into();
     s.print_overlap = show(p.overlap).into();
     s.print_margin = show(p.margin).into();
     s.print_summary = format!("{} 枚: {}", p.sheets.len(), e.print_summary()).into();
     if let Some((i, sheet)) = e.sheet.and_then(|i| Some((i, *p.sheets.get(i)?))) {
-        let name = paper_name(sheet.paper, p.kind);
+        let name = paper_name(sheet.paper);
         s.sheet_title = format!("選んだ紙: {} 枚目（{name}）", i + 1).into();
         s.paper_x = show(sheet.at.x).into();
         s.paper_y = show(sheet.at.y).into();
@@ -356,6 +373,7 @@ fn print_state(e: &mut Editor, s: &mut State) {
     s.print_outline = p.outline;
     s.print_cut = p.cut;
     s.print_label = p.label;
+    s.print_text = p.text;
     s.print_number = p.number;
     s.print_frame = p.frame;
     s.print_cross = p.cross;
@@ -477,7 +495,6 @@ pub fn state(e: &mut Editor) -> State {
         (Field::LensName, &mut s.lens_name),
         (Field::PatternName, &mut s.pattern_name),
         (Field::SizeName, &mut s.size_name),
-        (Field::RollName, &mut s.roll_name),
         (Field::EntryName, &mut s.entry_name),
         (Field::EntryW, &mut s.entry_w),
         (Field::EntryH, &mut s.entry_h),
@@ -561,6 +578,20 @@ pub fn state(e: &mut Editor) -> State {
         recog_state(e, &mut s);
     }
 
+    let text = e.text().and_then(|p| p.text.clone());
+    s.text_selected = text.is_some();
+    s.text_body = text
+        .as_ref()
+        .map_or_else(|| e.form(Field::TextBody), |t| t.body.clone())
+        .into();
+    s.text_height = match text {
+        Some(t) => show(t.height),
+        None => match e.form(Field::TextHeight) {
+            h if h.is_empty() => show(katagami_core::text::DEFAULT_HEIGHT),
+            h => h,
+        },
+    }
+    .into();
     s.part_count = e.parts.len() as i32;
     let id = e.parts.first().copied();
     if let Some(at) = id.and_then(|id| e.place_of(id)) {
@@ -585,7 +616,6 @@ pub fn state(e: &mut Editor) -> State {
         s.size_picture = of(d.picture_box(p)).into();
         s.size_outline = of(d.outline_box(p)).into();
         s.size_cut = show_size(cut).into();
-        s.name = p.name.as_str().into();
         s.has_picture = d.picture(p).is_some();
         s.is_crop = !p.crop.is_empty();
         s.rot = show(p.rot).into();
@@ -796,8 +826,8 @@ pub fn state(e: &mut Editor) -> State {
                 .into();
             }
         }
-        Dialog::SizeOverwrite => match &e.pending {
-            Some(Pending::Size(p)) => {
+        Dialog::SizeOverwrite => {
+            if let Some(Pending::Size(p)) = &e.pending {
                 s.dialog_text = format!(
                     "大きさ「{}」を、{} × {} mm に上書きしますか。",
                     p.name,
@@ -806,16 +836,7 @@ pub fn state(e: &mut Editor) -> State {
                 )
                 .into();
             }
-            Some(Pending::Roll(r)) => {
-                s.dialog_text = format!(
-                    "ロールの幅「{}」を、{} mm に上書きしますか。",
-                    r.name,
-                    show(r.w)
-                )
-                .into();
-            }
-            _ => {}
-        },
+        }
         Dialog::PatternDelete => {
             if let Some(Pending::Delete(file)) = &e.pending {
                 let name = file.file_stem().unwrap_or_default().to_string_lossy();

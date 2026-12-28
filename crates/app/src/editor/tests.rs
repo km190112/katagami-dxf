@@ -2,6 +2,7 @@
 
 use super::*;
 use katagami_core::dxf::Imported;
+use katagami_core::text::TextKind;
 
 fn png(w: u32, h: u32, dark: impl Fn(Pt) -> bool) -> Vec<u8> {
     let px: Vec<u8> = (0..w * h)
@@ -1099,6 +1100,7 @@ fn printed() -> Editor {
     e.run(Cmd::PutRect, 0);
     // A4 と A3 の並びを見る
     e.doc.print.kind = katagami_core::print::Paper::Auto;
+    e.doc.print.facing = katagami_core::print::Facing::Auto;
     e.go(Step::Output);
     e.run(Cmd::OutPdf, 0);
     assert!(!e.alert, "{}", e.message);
@@ -1229,7 +1231,7 @@ fn 紙を足すと_刷り漏れの所に置く() {
 fn 設定を変えると並べ直し_手で動かした後は並べ直さない() {
     let mut e = printed();
     let first = e.doc.print.sheets.clone();
-    e.run(Cmd::PrintKind, 2);
+    e.run(Cmd::PrintKind, 1);
     let a4 = e.doc.print.sheets.clone();
     assert!(a4 != first && a4.iter().all(|s| s.paper.0.max(s.paper.1) == 297.0));
     // 並べ直しは、元に戻すの段を増やさない
@@ -1240,7 +1242,7 @@ fn 設定を変えると並べ直し_手で動かした後は並べ直さない(
     e.sheet = Some(0);
     e.nudge(pt(5.0, 0.0));
     let hand = e.doc.print.sheets.clone();
-    e.run(Cmd::PrintKind, 3);
+    e.run(Cmd::PrintKind, 2);
     assert_eq!(e.doc.print.sheets, hand);
     assert!(
         e.message.starts_with("紙を手で動かしています"),
@@ -1738,7 +1740,7 @@ fn 登録した大きさは_開き直しても初期値に戻しても残り_pdf
     assert!(again.paper_choices().contains(&"250 × 350 mm".to_string()));
     // PDF の紙の種類にも出る
     e.run(Cmd::OutPdf, 0);
-    e.run(Cmd::PrintKind, 5);
+    e.run(Cmd::PrintKind, 4);
     assert_eq!(
         e.doc.print.kind,
         katagami_core::print::Paper::Custom(250.0, 350.0)
@@ -2305,7 +2307,7 @@ fn 出力の初期値は_新しい作業の_pdf_と_dxf_に効く() {
     e.run(Cmd::OnlySelected, 0);
     e.run(Cmd::KeepDxf, 0);
     e.run(Cmd::OutPdf, 0);
-    e.run(Cmd::PrintKind, 3);
+    e.run(Cmd::PrintKind, 2);
     e.set(Field::PrintMargin, 0, "7");
     e.run(Cmd::PrintCross, 0);
     e.run(Cmd::KeepPdf, 0);
@@ -3363,52 +3365,38 @@ fn 閉じた線のない_pdf_は_全部取り込んで知らせる() {
     );
 }
 
-/// 既定のロール紙のまま開いた、400 × 300 mm の四角。
-fn rolled() -> Editor {
-    let mut e = editor();
-    e.set(Field::ShapeW, 0, "400");
-    e.set(Field::ShapeH, 0, "300");
-    e.run(Cmd::PutRect, 0);
-    e.go(Step::Output);
-    e.run(Cmd::OutPdf, 0);
-    assert!(!e.alert, "{}", e.message);
-    e
-}
-
 #[test]
 fn 線のない画像も_そのまま_pdf_に保存できる() {
-    use katagami_core::print::{Paper, Shown};
+    use katagami_core::print::{Facing, Paper, Shown};
     let dir = folder("線なし");
     let mut e = editor();
     open(&mut e, "型紙.png", card());
     e.go(Step::Arrange);
-    e.set(Field::Width, 0, "450");
+    e.set(Field::Width, 0, "300");
     e.go(Step::Output);
     // DXF は今まで通り、カット線が要る
     assert!(crate::state::state(&mut e).hint.contains("カット線を作る"));
     e.run(Cmd::OutPdf, 0);
+    let p = &e.doc.print;
     assert_eq!(
-        (e.doc.print.kind, e.doc.print.picture),
-        (Paper::Roll(850.0), Shown::Original)
+        (p.kind, p.facing, p.picture),
+        (Paper::A3, Facing::Landscape, Shown::Original)
     );
     assert!(!e.print_view().blocked(), "{:?}", e.print_view().issues);
     let s = crate::state::state(&mut e);
     assert!(!s.hint.contains("カット線を作る"), "{}", s.hint);
-    let summary = s.print_summary.as_str();
-    assert!(
-        summary.starts_with("1 枚: ロール 850 × ") && summary.ends_with(" mm"),
-        "{summary}"
-    );
+    assert_eq!((s.print_kind, s.print_facing), (2, 0));
+    assert_eq!(s.print_summary.as_str(), "1 枚: A3 横 1 枚");
     let file = dir.join("型紙.pdf");
     e.save_pdf(&file).unwrap();
     let page = &katagami_core::pdf::pages(&std::fs::read(&file).unwrap()).unwrap()[0];
-    assert!((page.w_mm - 850.0).abs() < 0.01 && !page.images.is_empty());
+    assert!((page.w_mm - 420.0).abs() < 0.01 && !page.images.is_empty());
 }
 
 #[test]
 fn 刷る物の_3_つの選択は_まとめて変わり_今の設定を示す() {
     use katagami_core::print::Shown;
-    let mut e = rolled();
+    let mut e = printed();
     let now = |e: &mut Editor| {
         let p = &e.doc.print;
         let v = (p.picture, p.outline, p.cut, p.label);
@@ -3428,118 +3416,76 @@ fn 刷る物の_3_つの選択は_まとめて変わり_今の設定を示す() 
 }
 
 #[test]
-fn 足した紙と_a4_a3_のボタンは_横向きになる() {
+fn 向きの設定は_並びと足す紙と_a4_a3_のボタンに効く() {
+    use katagami_core::print::{Facing, Sheet};
     let mut e = printed();
-    e.sheet = Some(0);
-    let paper = |e: &Editor| e.doc.print.sheets[e.sheet.unwrap()].paper;
-    for (cmd, want) in [
-        (Cmd::SheetA4, (297.0, 210.0)),
-        (Cmd::SheetA3, (420.0, 297.0)),
+    for (n, facing, wide) in [
+        (0, Facing::Landscape, Some(true)),
+        (1, Facing::Portrait, Some(false)),
+        (2, Facing::Auto, None),
     ] {
-        e.run(cmd, 0);
-        assert_eq!(paper(&e), want);
-        e.run(Cmd::SheetTurn, 0);
-        assert_eq!(paper(&e), (want.1, want.0));
-        e.run(cmd, 0);
-        assert_eq!(paper(&e), want);
-    }
-    // 縦の紙しかなくても、足す紙は横
-    for (kind, want) in [(2, (297.0, 210.0)), (3, (420.0, 297.0))] {
-        let mut e = printed();
-        e.run(Cmd::PrintKind, kind);
+        e.run(Cmd::PrintFacing, n);
+        assert_eq!(e.doc.print.facing, facing);
+        assert_eq!(crate::state::state(&mut e).print_facing, n);
+        if let Some(wide) = wide {
+            e.sync_print();
+            let all = &e.doc.print.sheets;
+            assert!(all.iter().all(|s| (s.paper.0 > s.paper.1) == wide));
+        }
+        // 自動なら、手で置く紙は横
+        let wide = wide.unwrap_or(true);
+        let turn = |p: (f64, f64)| if wide { (p.1, p.0) } else { p };
         e.sheet = Some(0);
-        e.doc.print.sheets = vec![katagami_core::print::Sheet {
-            at: pt(0.0, 0.0),
-            paper: (want.1, want.0),
-        }];
-        e.doc.print.moved = true;
-        e.run(Cmd::SheetAdd, 0);
-        assert_eq!(paper(&e), want, "{}", e.message);
+        for (cmd, size) in [
+            (Cmd::SheetA4, (210.0, 297.0)),
+            (Cmd::SheetA3, (297.0, 420.0)),
+        ] {
+            e.run(cmd, 0);
+            assert_eq!(e.doc.print.sheets[0].paper, turn(size));
+        }
+        for (kind, size) in [(1, (210.0, 297.0)), (2, (297.0, 420.0))] {
+            e.run(Cmd::PrintKind, kind);
+            // 向きの違う紙しかなくても、足す紙は設定の向き
+            let (w, h) = turn(size);
+            e.doc.print.sheets = vec![Sheet {
+                at: pt(0.0, 0.0),
+                paper: (h, w),
+            }];
+            e.doc.print.moved = true;
+            e.run(Cmd::SheetAdd, 0);
+            assert_eq!(e.doc.print.sheets[1].paper, turn(size), "{}", e.message);
+            e.doc.print.moved = false;
+        }
     }
 }
 
 #[test]
-fn ロール紙を足すと_今ある紙と同じ長さと向きになる() {
-    let mut e = rolled();
-    let papers = |e: &Editor| {
-        let l = e.doc.print.sheets.iter().map(|s| s.paper);
-        l.collect::<Vec<_>>()
-    };
-    let first = papers(&e)[0];
-    assert_eq!(first.0, 850.0);
-    e.run(Cmd::SheetAdd, 0);
-    assert_eq!(papers(&e), [first, first]);
-    e.sheet = Some(1);
-    e.run(Cmd::SheetTurn, 0);
-    e.run(Cmd::SheetAdd, 0);
-    assert_eq!(papers(&e)[2], (first.1, first.0));
-    let summary = crate::state::state(&mut e).print_summary;
-    assert!(summary.contains("ロール 850 × "), "{summary}");
-    // 紙がなければ、中身に合わせる
-    for _ in 0..3 {
-        e.sheet = Some(0);
-        e.run(Cmd::Delete, 0);
-    }
-    e.run(Cmd::SheetAdd, 0);
-    assert_eq!(papers(&e), [first], "{}", e.message);
-    assert!(e.print_view().missing.is_empty());
-    assert!(e.print_view().issues.is_empty());
-}
-
-#[test]
-fn ロールの幅は_登録して選び_上書きして消せる() {
-    use katagami_core::print::Paper;
-    let mut e = rolled();
-    e.set(Field::RollW, 0, "99");
-    assert!(e.alert && e.message.contains("ロールの幅"), "{}", e.message);
-    assert_eq!(e.doc.print.kind, Paper::Roll(850.0));
-    e.set(Field::RollW, 0, "1100");
-    assert_eq!(e.doc.print.kind, Paper::Roll(1100.0));
-    assert_eq!(e.doc.print.sheets[0].paper.0, 1100.0);
-    let add = |e: &mut Editor, w: &str, name: &str| {
-        e.set(Field::RollW, 0, w);
-        e.set(Field::RollName, 0, name);
-        e.run(Cmd::RollAdd, 0);
-    };
-    add(&mut e, "1100", "帆布");
-    assert!(!e.alert, "{}", e.message);
-    let s = crate::state::state(&mut e);
-    assert!(s.print_roll && !s.print_custom && s.roll_registered);
-    assert_eq!((s.print_kind, s.roll_w.as_str()), (5, "1100"));
-    add(&mut e, "1000", "");
+fn 紙の向きも_pdf_の初期値に覚える() {
+    use katagami_core::print::{Facing, Paper};
+    let mut e = printed();
+    e.run(Cmd::PrintKind, 2);
+    e.run(Cmd::PrintFacing, 1);
+    e.run(Cmd::KeepPdf, 0);
+    let new = restart(&e, "向きの初期値");
     assert_eq!(
-        e.print_kinds()[4..],
-        ["自由な大きさ", "ロール: 帆布（1100 mm）", "ロール: 1000 mm"]
+        (new.doc.print.kind, new.doc.print.facing),
+        (Paper::A3, Facing::Portrait)
     );
-    assert_eq!(e.print_kinds()[0], "ロール紙");
-    assert!(!e.paper_choices().iter().any(|c| c.contains("ロール")));
-    add(&mut e, "900", "帆布");
-    assert_eq!(e.dialog, Dialog::SizeOverwrite, "{}", e.message);
-    e.run(Cmd::CloseDialog, 0);
-    assert_eq!(e.set.rolls[0].w, 1100.0);
-    add(&mut e, "900", "帆布");
-    e.run(Cmd::SizeOverwrite, 0);
-    assert_eq!((e.set.rolls.len(), e.set.rolls[0].w), (2, 900.0));
-    assert!(e.set.sizes.is_empty());
+}
 
-    let mut new = restart(&e, "ロールの登録");
-    new.run(Cmd::PrintKind, 5);
-    assert_eq!(new.doc.print.kind, Paper::Roll(900.0));
-    assert_eq!((new.print_kind_index(), new.roll_entry()), (5, Some(0)));
-    new.run(Cmd::KeepPdf, 0);
-    let mut new = restart(&new, "ロールの初期値");
-    assert_eq!(new.doc.print.kind, Paper::Roll(900.0));
-    new.run(Cmd::RollRemove, 0);
-    assert_eq!(new.set.rolls.len(), 1, "{}", new.message);
-    assert_eq!(new.roll_entry(), None);
-    new.run(Cmd::RollRemove, 0);
-    assert!(new.alert);
-    // ロール紙を選び直しても、幅は変えない
-    new.run(Cmd::PrintKind, 0);
-    assert_eq!(new.doc.print.kind, Paper::Roll(900.0));
-    new.run(Cmd::PrintKind, 2);
-    new.run(Cmd::PrintKind, 0);
-    assert_eq!(new.doc.print.kind, Paper::Roll(850.0));
+#[test]
+fn 印刷する中身は_pdf_と同じで_止まる問題があれば作らない() {
+    let mut e = printed();
+    let job = e.print_job().unwrap();
+    assert_eq!(job.papers.len(), e.doc.print.sheets.len());
+    let pages = katagami_core::pdf::pages(&job.bytes).unwrap();
+    for (page, paper) in pages.iter().zip(&job.papers) {
+        assert!((page.w_mm - paper.0).abs() < 0.01 && (page.h_mm - paper.1).abs() < 0.01);
+    }
+    e.printed(&job);
+    assert!(e.message.contains("プリンタに送りました"), "{}", e.message);
+    e.doc.parts.clear();
+    assert!(e.print_job().is_err());
 }
 
 #[test]
@@ -3560,4 +3506,528 @@ fn 画像だけを刷るとき_線だけの部品が抜けることを知らせ�
     e.run(Cmd::PrintPreset, 1);
     assert!(told(&mut e));
     assert!(!e.print_view().blocked());
+}
+
+fn part_name(e: &Editor, p: Id) -> String {
+    e.doc.part(p).unwrap().name.clone()
+}
+fn label_text(e: &Editor, p: Id) -> Option<String> {
+    let l = e.doc.part(p).unwrap().label.as_ref();
+    l.map(|l| l.text.clone())
+}
+fn labelled(e: &Editor) -> Vec<bool> {
+    e.doc.parts.iter().map(|p| p.label.is_some()).collect()
+}
+/// 枠を 3 つ置いた、名札の無い状態
+fn three() -> (Editor, Vec<Id>) {
+    let mut e = editor();
+    e.go(Step::Shape);
+    for _ in 0..3 {
+        e.run(Cmd::PutRect, 0);
+    }
+    let ids = e.doc.parts.iter().map(|p| p.id).collect();
+    (e, ids)
+}
+
+#[test]
+fn 名前を変えると_名札の文字は_空か前の名前と同じなら付いていく() {
+    let (mut e, ids) = three();
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    for p in [a, b, c] {
+        e.run(Cmd::Label, p as i32);
+    }
+    e.select(b, false);
+    e.set(Field::LabelText, 0, "別の文字");
+    e.select(c, false);
+    e.set(Field::LabelText, 0, "");
+    // 選んでいない部品も、番号を指して変えられる
+    for p in [a, b, c] {
+        let undo = e.undo.len();
+        e.set(Field::Name, p as i32, "  仕切り  ");
+        assert_eq!(e.undo.len(), undo + 1);
+        assert_eq!(part_name(&e, p), "仕切り");
+    }
+    assert_eq!(label_text(&e, a).unwrap(), "仕切り");
+    assert_eq!(label_text(&e, b).unwrap(), "別の文字");
+    assert_eq!(label_text(&e, c).unwrap(), "");
+    let old = part_name(&e, a);
+    e.set(Field::Name, a as i32, "扉");
+    e.run(Cmd::Undo, 0);
+    assert_eq!(
+        (part_name(&e, a), label_text(&e, a).unwrap()),
+        (old.clone(), old)
+    );
+}
+
+#[test]
+fn 名前を空にしたり_同じ名前にしたら_何も変えない() {
+    let (mut e, ids) = three();
+    let (name, undo) = (part_name(&e, ids[0]), e.undo.len());
+    for text in ["", "   ", "　", &name.clone()] {
+        e.set(Field::Name, ids[0] as i32, text);
+        assert!(!e.alert, "{}", e.message);
+    }
+    assert_eq!((part_name(&e, ids[0]), e.undo.len()), (name, undo));
+}
+
+#[test]
+fn 名札のチェックは_選んでいる部品ならまとめて_ほかはその部品だけ() {
+    let (mut e, ids) = three();
+    e.select(ids[0], false);
+    e.select(ids[1], true);
+    let chosen = e.parts.clone();
+    // 選んでいない部品を押しても、選択は変わらない
+    e.run(Cmd::Label, ids[2] as i32);
+    assert_eq!(
+        (labelled(&e), e.parts.clone()),
+        (vec![false, false, true], chosen.clone())
+    );
+    let undo = e.undo.len();
+    e.run(Cmd::Label, ids[1] as i32);
+    assert_eq!((labelled(&e), e.undo.len()), (vec![true; 3], undo + 1));
+    // 混ざっていても、押した部品に合わせて同じ値にする
+    e.run(Cmd::Label, ids[2] as i32);
+    e.doc.part_mut(ids[0]).unwrap().label = None;
+    e.run(Cmd::Label, ids[1] as i32);
+    assert_eq!(labelled(&e), [false, false, false]);
+    e.run(Cmd::Undo, 0);
+    assert_eq!(labelled(&e), [false, true, false]);
+    let rows = crate::state::lists(&mut e).parts;
+    assert_eq!(
+        rows.iter().map(|r| r.label).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+}
+
+#[test]
+fn 全部付けると全部外すは_元に戻すのが_1_回() {
+    let (mut e, ids) = three();
+    e.run(Cmd::Label, ids[1] as i32);
+    e.doc.part_mut(ids[1]).unwrap().label.as_mut().unwrap().text = "残す".into();
+    let undo = e.undo.len();
+    e.run(Cmd::LabelAll, 0);
+    assert_eq!((labelled(&e), e.undo.len()), (vec![true; 3], undo + 1));
+    assert_eq!(label_text(&e, ids[1]).unwrap(), "残す");
+    // 変わらなければ、元に戻す回数を増やさない
+    e.run(Cmd::LabelAll, 0);
+    assert_eq!(e.undo.len(), undo + 1);
+    e.run(Cmd::LabelNone, 0);
+    assert_eq!((labelled(&e), e.undo.len()), (vec![false; 3], undo + 2));
+    e.run(Cmd::Undo, 0);
+    assert_eq!(labelled(&e), [true; 3]);
+}
+
+#[test]
+fn 出力の画面でも_名札と名前は変えられる() {
+    let (mut e, p) = ready();
+    e.go(Step::Output);
+    e.run(Cmd::Label, p as i32);
+    assert!(!e.alert && label_text(&e, p).is_some(), "{}", e.message);
+    e.set(Field::Name, p as i32, "側板");
+    assert_eq!(label_text(&e, p).unwrap(), "側板");
+    e.run(Cmd::LabelNone, 0);
+    assert!(label_text(&e, p).is_none());
+    e.run(Cmd::LabelAll, 0);
+    assert!(label_text(&e, p).is_some());
+    let doc = json(&e);
+    e.run(Cmd::Delete, 0);
+    assert!(
+        e.alert && json(&e) == doc,
+        "形を変える操作は、今まで通り効かない"
+    );
+}
+
+#[test]
+fn 認識の画面と小窓の間は_名札も名前も変えない() {
+    let (mut e, p) = recognizing();
+    let doc = json(&e);
+    for cmd in [Cmd::Label, Cmd::LabelAll, Cmd::LabelNone] {
+        e.run(cmd, p as i32);
+        assert!(e.alert && e.message == BUSY, "{cmd:?}");
+        e.say("");
+    }
+    e.set(Field::Name, p as i32, "別の名前");
+    assert_eq!(json(&e), doc);
+    let (mut e, p) = ready();
+    e.run(Cmd::SettingsOpen, 0);
+    let doc = json(&e);
+    for cmd in [Cmd::Label, Cmd::LabelAll] {
+        e.run(cmd, p as i32);
+    }
+    assert_eq!(json(&e), doc);
+}
+
+// ---- 文字 ----
+
+/// 欄に文字を入れて、「文字を置く」。
+fn place_text(e: &mut Editor, body: &str) -> Id {
+    e.set(Field::TextBody, 0, body);
+    e.run(Cmd::TextPut, 0);
+    assert!(!e.alert, "{}", e.message);
+    e.parts[0]
+}
+fn part_of(e: &Editor, id: Id) -> Part {
+    e.doc.part(id).unwrap().clone()
+}
+/// シートの上の、部品の中心。
+fn text_center(e: &Editor, id: Id) -> Pt {
+    e.doc.bounds(e.doc.part(id).unwrap()).unwrap().center()
+}
+fn same_place(a: Pt, b: Pt) {
+    assert!(a.dist(b) < 0.01, "{a:?} {b:?}");
+}
+/// 100 mm の四角の型紙と、その上に置いた文字 (カット線)。
+fn lettered(body: &str) -> (Editor, Id, Id) {
+    let (mut e, p) = ready();
+    e.select(p, false);
+    let t = place_text(&mut e, body);
+    (e, p, t)
+}
+
+#[test]
+fn 選んだ部品の外形の中心に文字を置き_部品に載せる() {
+    let (mut e, p) = ready();
+    let outline = {
+        let d = &e.doc;
+        let part = d.part(p).unwrap();
+        let b = d.outline_box(part).unwrap();
+        d.to_sheet(part).apply(b.center())
+    };
+    let t = place_text(&mut e, "口");
+    let text = part_of(&e, t).text.unwrap();
+    assert_eq!((text.body.as_str(), text.height), ("口", 20.0));
+    assert_eq!((text.kind, text.host), (TextKind::Cut, Some(p)));
+    same_place(text_center(&e, t), outline);
+    // 高さ 20 mm の字。外側と穴の 2 本が、カット線になる
+    let (w, h) = e.doc.size(e.doc.part(t).unwrap()).unwrap();
+    assert!(w > 10.0 && w < 20.0 && h > 10.0 && h <= 20.0, "{w} {h}");
+    let lines = part_of(&e, t).lines;
+    assert_eq!(lines.len(), 2);
+    assert!(lines.iter().all(|l| l.on && l.path.closed));
+    assert_eq!(lines.iter().filter(|l| l.kind == LineKind::Hole).count(), 1);
+    assert_eq!(part_of(&e, t).finish, Finish::default());
+    assert!(part_of(&e, t).label.is_none());
+    e.run(Cmd::Undo, 0);
+    assert!(e.doc.part(t).is_none());
+}
+
+#[test]
+fn 何も選ばなければ_見えている画面の中心に置く() {
+    let mut e = editor();
+    e.go(Step::Arrange);
+    let t = place_text(&mut e, "型");
+    let v = e.view();
+    same_place(text_center(&e, t), v.to_sheet(pt(600.0, 400.0)));
+    let text = part_of(&e, t).text.unwrap();
+    assert_eq!((text.kind, text.host), (TextKind::Print, None));
+    assert!(part_of(&e, t).lines.iter().all(|l| !l.on));
+}
+
+#[test]
+fn 使えない文字は置かず_理由を出す() {
+    let mut e = editor();
+    e.go(Step::Arrange);
+    for (body, height, why) in [
+        ("", "20", "文字を入れて"),
+        ("　", "20", "文字を入れて"),
+        ("a😀", "20", "フォントに無い"),
+        ("あ", "0", "1〜2000"),
+        ("あ", "3000", "1〜2000"),
+    ] {
+        e.put(Field::TextBody, body);
+        e.put(Field::TextHeight, height);
+        e.run(Cmd::TextPut, 0);
+        assert!(e.alert && e.message.contains(why), "{body} {}", e.message);
+    }
+    assert!(e.doc.parts.is_empty() && !e.can_undo());
+}
+
+#[test]
+fn 部品を動かし_回し_反転すると_文字も一緒に動く() {
+    let (mut e, p, t) = lettered("文");
+    e.go(Step::Arrange);
+    e.select(t, false);
+    // 部品の中心からずらして置く
+    e.nudge(pt(30.0, -20.0));
+    let offset = |e: &Editor| e.doc.part(t).unwrap().pos - e.doc.part(p).unwrap().pos;
+    let off = offset(&e);
+    let host = e.doc.part(p).unwrap().pos;
+    same_place(off, e.doc.part(t).unwrap().pos - host);
+
+    // ドラッグ。文字の外の、部品の上をつかむ
+    let from = at(&e, p, 100.0, 450.0);
+    drag(&mut e, from, from + pt(120.0, 40.0));
+    assert_eq!(e.parts, vec![p]);
+    same_place(e.doc.part(p).unwrap().pos, host + pt(120.0, 40.0));
+    same_place(offset(&e), off);
+    e.run(Cmd::Undo, 0);
+    same_place(e.doc.part(p).unwrap().pos, host);
+    same_place(offset(&e), off);
+    e.run(Cmd::Redo, 0);
+
+    e.select(p, false);
+    e.nudge(pt(1.0, 0.0));
+    e.nudge(pt(1.0, 0.0));
+    same_place(offset(&e), off);
+
+    // 右へ 90 度。位置は部品の中心のまわりを回り、文字も回る
+    e.run(Cmd::TurnRight, 0);
+    same_place(offset(&e), pt(-off.y, off.x));
+    assert_eq!(e.doc.part(t).unwrap().rot, 90.0);
+    e.run(Cmd::TurnLeft, 0);
+    same_place(offset(&e), off);
+
+    // 反転は位置だけを映し、文字は裏返さない
+    e.run(Cmd::FlipX, 0);
+    same_place(offset(&e), pt(-off.x, off.y));
+    let text = part_of(&e, t);
+    assert!(!text.flip_x && !text.flip_y && text.rot == 0.0);
+    e.run(Cmd::FlipY, 0);
+    same_place(offset(&e), pt(-off.x, -off.y));
+
+    // そろえるときも同じ
+    let before = offset(&e);
+    e.run(Cmd::AlignLeft, 0);
+    same_place(offset(&e), before);
+}
+
+#[test]
+fn 文字だけを動かしても_部品は動かない() {
+    let (mut e, p, t) = lettered("文");
+    let host = e.doc.part(p).unwrap().pos;
+    let was = text_center(&e, t);
+    // カット線の画面の、初めの道具のまま引く
+    assert_eq!(e.tool, Tool::Lines);
+    drag(&mut e, was, was + pt(25.0, 10.0));
+    same_place(text_center(&e, t), was + pt(25.0, 10.0));
+    same_place(e.doc.part(p).unwrap().pos, host);
+    assert!(part_of(&e, t).text.is_some());
+    e.nudge(pt(1.0, 0.0));
+    same_place(text_center(&e, t), was + pt(26.0, 10.0));
+    same_place(e.doc.part(p).unwrap().pos, host);
+}
+
+#[test]
+fn 部品と文字を両方選んで動かしても_二重に動かない() {
+    let (mut e, p, t) = lettered("文");
+    e.go(Step::Arrange);
+    let (a, b) = (e.doc.part(p).unwrap().pos, e.doc.part(t).unwrap().pos);
+    e.run(Cmd::SelectAll, 0);
+    let from = at(&e, p, 100.0, 450.0);
+    drag(&mut e, from, from + pt(50.0, 30.0));
+    same_place(e.doc.part(p).unwrap().pos, a + pt(50.0, 30.0));
+    same_place(e.doc.part(t).unwrap().pos, b + pt(50.0, 30.0));
+    e.nudge(pt(5.0, 0.0));
+    same_place(e.doc.part(t).unwrap().pos, b + pt(55.0, 30.0));
+}
+
+#[test]
+fn 部品を消すと文字も消え_複製とコピーでは一緒に写る() {
+    let (mut e, p, t) = lettered("文");
+    e.go(Step::Arrange);
+    e.select(t, false);
+    e.nudge(pt(15.0, 0.0));
+    let off = e.doc.part(t).unwrap().pos - e.doc.part(p).unwrap().pos;
+    let texts = |e: &Editor| {
+        let list = e.doc.parts.iter().filter(|p| p.text.is_some());
+        list.map(|p| (p.id, p.text.as_ref().unwrap().host, p.pos))
+            .collect::<Vec<_>>()
+    };
+    let follows = |e: &Editor, host: Id| {
+        let t = texts(e).into_iter().find(|t| t.1 == Some(host)).unwrap();
+        same_place(t.2 - e.doc.part(host).unwrap().pos, off);
+    };
+
+    e.select(p, false);
+    e.run(Cmd::Duplicate, 0);
+    let copy = e.parts[0];
+    assert_eq!((e.parts.len(), texts(&e).len()), (1, 2));
+    follows(&e, copy);
+    follows(&e, p);
+
+    // 両方を選んで複製しても、文字は 1 つだけ増える
+    e.parts = vec![p, t];
+    e.run(Cmd::Duplicate, 0);
+    assert_eq!(texts(&e).len(), 3);
+    e.run(Cmd::Undo, 0);
+
+    e.select(p, false);
+    e.copy().unwrap();
+    assert!(e.message.starts_with("部品をコピー"), "{}", e.message);
+    e.paste_parts().unwrap();
+    let pasted = e.parts[0];
+    assert_eq!(texts(&e).len(), 3);
+    follows(&e, pasted);
+
+    e.select(p, false);
+    e.run(Cmd::FlipCopy, 0);
+    let mirrored = e.parts[0];
+    let m = texts(&e)
+        .into_iter()
+        .find(|t| t.1 == Some(mirrored))
+        .unwrap();
+    same_place(m.2 - e.doc.part(mirrored).unwrap().pos, pt(-off.x, off.y));
+
+    let n = texts(&e).len();
+    e.select(p, false);
+    e.run(Cmd::Delete, 0);
+    assert!(e.doc.part(t).is_none());
+    assert_eq!(texts(&e).len(), n - 1);
+    e.run(Cmd::Undo, 0);
+    assert!(e.doc.part(t).is_some());
+
+    // 画像ごと消しても、載せた文字は残らない
+    let source = e.doc.part(p).unwrap().source;
+    e.run(Cmd::DeleteSource, source as i32);
+    assert!(texts(&e).is_empty());
+    assert!(e.doc.sources.is_empty());
+}
+
+#[test]
+fn 文字の部品だけのコピーは_部品に載せない() {
+    let (mut e, _, t) = lettered("文");
+    e.go(Step::Arrange);
+    e.select(t, false);
+    e.run(Cmd::Duplicate, 0);
+    assert_eq!(part_of(&e, e.parts[0]).text.unwrap().host, None);
+    e.select(t, false);
+    e.run(Cmd::Delete, 0);
+    assert!(e.doc.part(t).is_none());
+    assert_eq!(e.doc.parts.len(), 2);
+}
+
+#[test]
+fn 置いた文字は欄で直せ_1_回で元に戻る() {
+    let (mut e, _, t) = lettered("口");
+    let center = text_center(&e, t);
+    e.set(Field::TextBody, 0, "回転");
+    assert_eq!(part_of(&e, t).text.unwrap().body, "回転");
+    assert_eq!(part_of(&e, t).name, "回転");
+    same_place(text_center(&e, t), center);
+    e.run(Cmd::Undo, 0);
+    assert_eq!(part_of(&e, t).text.unwrap().body, "口");
+    e.run(Cmd::Redo, 0);
+
+    let h = |e: &Editor| e.doc.size(e.doc.part(t).unwrap()).unwrap().1;
+    let was = h(&e);
+    e.set(Field::TextHeight, 0, "40");
+    assert_eq!(part_of(&e, t).text.unwrap().height, 40.0);
+    assert!((h(&e) / was - 2.0).abs() < 0.02);
+    same_place(text_center(&e, t), center);
+    e.run(Cmd::Undo, 0);
+    assert_eq!(part_of(&e, t).text.unwrap().height, 20.0);
+
+    // 印刷の画面でも、同じ欄で直せる
+    e.go(Step::Arrange);
+    e.select(t, false);
+    e.set(Field::TextBody, 0, "");
+    assert!(e.alert && part_of(&e, t).text.unwrap().body == "回転");
+    let n = e.doc.parts.len();
+    e.set(Field::Name, 0, "札");
+    e.set(Field::TextBody, 0, "扉");
+    assert_eq!((part_of(&e, t).name.as_str(), e.doc.parts.len()), ("札", n));
+
+    // 「別の文字」で欄を空にして、次を置ける
+    e.run(Cmd::TextNext, 0);
+    assert_eq!(e.form(Field::TextBody), "");
+    assert!(e.part().is_none_or(|p| p.text.is_none()));
+    assert_ne!(place_text(&mut e, "窓"), t);
+    assert_eq!(e.doc.parts.len(), n + 1);
+}
+
+#[test]
+fn 寸法の欄と角のつまみは_文字の高さを変える() {
+    let (mut e, _, t) = lettered("国");
+    e.go(Step::Arrange);
+    e.select(t, false);
+    let size = |e: &Editor| e.doc.frame_size(e.doc.part(t).unwrap()).unwrap();
+    let height = |e: &Editor| part_of(e, t).text.unwrap().height;
+    let (w, h) = size(&e);
+    e.set(Field::Width, 0, &input::show(w * 2.0));
+    assert!((height(&e) - 40.0).abs() < 0.1, "{}", height(&e));
+    assert!((size(&e).1 / h - 2.0).abs() < 0.02);
+    assert!(part_of(&e, t).own.is_none());
+    e.run(Cmd::Undo, 0);
+
+    // 右下の角を引く。左上は動かず、縦横の比は保つ
+    let b = e.doc.bounds(e.doc.part(t).unwrap()).unwrap();
+    let to = pt(b.min.x + b.w() * 3.0, b.min.y + b.h() * 3.0);
+    drag(&mut e, b.max, to);
+    assert!((height(&e) - 60.0).abs() < 1.0, "{}", height(&e));
+    let after = e.doc.bounds(e.doc.part(t).unwrap()).unwrap();
+    assert!(after.min.dist(b.min) < 0.2, "{:?} {:?}", after.min, b.min);
+    assert!((after.w() / after.h() - b.w() / b.h()).abs() < 0.01);
+    e.run(Cmd::Undo, 0);
+    assert_eq!(height(&e), 20.0);
+
+    // カット線の画面でも、つまみと回転が使える
+    e.go(Step::Shape);
+    e.select(t, false);
+    let b = e.doc.bounds(e.doc.part(t).unwrap()).unwrap();
+    drag(
+        &mut e,
+        b.max,
+        pt(b.min.x + b.w() * 2.0, b.min.y + b.h() * 2.0),
+    );
+    assert!((height(&e) - 40.0).abs() < 1.0, "{}", height(&e));
+    assert!(e.handle().is_some() && part_of(&e, t).text.is_some());
+}
+
+#[test]
+fn 文字の線を_1_本直すと_ふつうの部品になる() {
+    let (mut e, p, t) = lettered("口");
+    // 点の道具で線を選び、使わない線にする
+    e.pick(Tool::Points);
+    let first = part_of(&e, t).lines[0].path.v[0].p;
+    let q = at(&e, t, first.x, first.y);
+    click(&mut e, q);
+    assert_eq!(e.lines.len(), 1);
+    e.run(Cmd::LineOff, 0);
+    assert!(part_of(&e, t).text.is_none());
+    e.run(Cmd::Undo, 0);
+    assert!(part_of(&e, t).text.is_some());
+
+    e.pick(Tool::Sweep);
+    let b = e.doc.bounds(e.doc.part(t).unwrap()).unwrap();
+    drag(
+        &mut e,
+        b.min - pt(1.0, 1.0),
+        pt(b.min.x + 4.0, b.center().y),
+    );
+    assert!(e.doc.part(p).is_some());
+    assert!(e.doc.part(t).is_none_or(|p| p.text.is_none()));
+    e.run(Cmd::Undo, 0);
+
+    // 穴の切り替えは、文字には効かない
+    e.select(t, false);
+    e.run(Cmd::Holes, 0);
+    assert!(part_of(&e, t).text.is_some() && part_of(&e, t).lines.iter().all(|l| l.on));
+}
+
+#[test]
+fn 名札の全部付けると_全体の縮尺は_文字を変えない() {
+    let (mut e, _, t) = lettered("文");
+    e.run(Cmd::LabelAll, 0);
+    assert!(part_of(&e, t).label.is_none());
+    e.go(Step::Arrange);
+    e.select(t, false);
+    let was = e.doc.frame_size(e.doc.part(t).unwrap());
+    e.run(Cmd::FollowGlobal, 0);
+    e.run(Cmd::SelectAll, 0);
+    e.doc.scale_all(2.0);
+    assert_eq!(e.doc.frame_size(e.doc.part(t).unwrap()), was);
+}
+
+#[test]
+fn 文字は保存して開き直せ_元に戻せる() {
+    let dir = folder("文字の保存");
+    let (mut e, p, t) = lettered("型紙");
+    let file = dir.join("作業.kata");
+    e.save_to(&file).unwrap();
+    let mut back = editor();
+    back.open_work(&file, false).unwrap();
+    assert_eq!(part_of(&back, t).text, part_of(&e, t).text);
+    assert_eq!(part_of(&back, t).text.unwrap().host, Some(p));
+    assert_eq!(part_of(&back, t).lines, part_of(&e, t).lines);
+    let _ = std::fs::remove_dir_all(dir);
 }
