@@ -47,6 +47,44 @@ enum Done {
     Update(Option<update::Version>),
 }
 
+/// 別のスレッドに頼んだ仕事の種類。途中で止まったときの知らせを、種類ごとに分ける。
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Lens,
+    AutoSave(u64),
+    Update,
+}
+
+impl Kind {
+    /// 答えを返さずに止まったときの結果。
+    fn lost(self) -> Done {
+        match self {
+            Kind::Lens => Done::Lens(Box::new(Err(
+                "計算が途中で止まりました。写真を減らして、もう一度試してください。".into(),
+            ))),
+            Kind::AutoSave(rev) => Done::AutoSave(rev, Err("途中で止まりました。".into())),
+            Kind::Update => Done::Update(None),
+        }
+    }
+}
+
+/// Ctrl と一緒に押した文字の働き。Caps Lock で大文字になっても同じで、違いは Shift だけで決める。
+fn ctrl_key(text: &str, shift: bool) -> Option<Cmd> {
+    Some(match text.to_ascii_lowercase().as_str() {
+        "s" if shift => Cmd::SaveAs,
+        "s" => Cmd::Save,
+        "o" => Cmd::OpenFiles,
+        "c" => Cmd::Copy,
+        "z" if shift => Cmd::Redo,
+        "z" => Cmd::Undo,
+        "y" => Cmd::Redo,
+        "a" => Cmd::SelectAll,
+        "d" => Cmd::Duplicate,
+        "0" => Cmd::Fit,
+        _ => return None,
+    })
+}
+
 /// クリップボードの中身が変わるたびに増える番号。
 fn clipboard_number() -> u32 {
     #[link(name = "user32")]
@@ -127,7 +165,7 @@ struct Main {
     /// 見せている PDF のページ
     page: Cell<Option<(usize, usize)>>,
     busy: RefCell<String>,
-    jobs: RefCell<Vec<Receiver<Done>>>,
+    jobs: RefCell<Vec<(Kind, Receiver<Done>)>>,
     auto: RefCell<AutoSave>,
     /// 部品をコピーしたときの、クリップボードの番号
     copied: Cell<Option<u32>>,
@@ -567,6 +605,12 @@ impl Main {
     }
     fn finish(&self) {
         if !self.quiet {
+            // 書いている途中で消すと、後から書き上がって、次の起動で復元を訊いてしまう
+            for (kind, rx) in self.jobs.borrow().iter() {
+                if matches!(kind, Kind::AutoSave(_)) {
+                    let _ = rx.recv();
+                }
+            }
             self.auto.borrow_mut().finish();
         }
     }
@@ -712,7 +756,7 @@ impl Main {
         std::thread::spawn(move || {
             let _ = tx.send(Done::Update(update::latest()));
         });
-        self.jobs.borrow_mut().push(rx);
+        self.jobs.borrow_mut().push((Kind::Update, rx));
     }
 
     async fn export_pdf(&self) -> Result<(), String> {
@@ -858,32 +902,31 @@ impl Main {
         std::thread::spawn(move || {
             let _ = tx.send(Done::Lens(Box::new(calibrate(&name, &files))));
         });
-        self.jobs.borrow_mut().push(rx);
+        self.jobs.borrow_mut().push((Kind::Lens, rx));
         Ok(())
     }
 
     /// 別のスレッドの結果を受け取る。
     fn poll(self: &Rc<Self>) {
         let mut done = Vec::new();
-        self.jobs.borrow_mut().retain(|rx| match rx.try_recv() {
-            Ok(d) => {
-                done.push(d);
-                false
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => true,
-            Err(_) => {
-                done.push(Done::Lens(Box::new(Err(
-                    "計算が途中で止まりました。写真を減らして、もう一度試してください。".into(),
-                ))));
-                false
-            }
-        });
+        self.jobs
+            .borrow_mut()
+            .retain(|(kind, rx)| match rx.try_recv() {
+                Ok(d) => {
+                    done.push(d);
+                    false
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => true,
+                Err(_) => {
+                    done.push(kind.lost());
+                    false
+                }
+            });
         for d in done {
             match d {
                 Done::Update(v) => self.ed.borrow_mut().update.finish(v),
                 Done::Lens(r) => {
                     self.busy.borrow_mut().clear();
-                    self.auto_busy.set(false);
                     let mut e = self.ed.borrow_mut();
                     if let Ok(l) = &*r {
                         e.set.put_lens(l.clone());
@@ -929,7 +972,7 @@ impl Main {
         std::thread::spawn(move || {
             let _ = tx.send(Done::AutoSave(rev, work()));
         });
-        self.jobs.borrow_mut().push(rx);
+        self.jobs.borrow_mut().push((Kind::AutoSave(rev), rx));
         false
     }
 
@@ -954,22 +997,20 @@ impl Main {
             let g = u.global::<App>();
             g.get_typing() > 0 || g.get_renaming() > 0
         });
+        let by_ctrl = ctrl.then(|| ctrl_key(text, shift)).flatten();
         let cmd = match text {
-            "s" if ctrl => Cmd::Save,
-            "S" if ctrl => Cmd::SaveAs,
-            "o" if ctrl => Cmd::OpenFiles,
+            // 開くと保存は、欄に打っている途中でも効かせる
+            _ if matches!(by_ctrl, Some(Cmd::Save | Cmd::SaveAs | Cmd::OpenFiles)) => {
+                self.run(by_ctrl.expect("ある"), 0);
+                return true;
+            }
             _ if is(Key::Escape) => Cmd::Cancel,
             _ if typing || self.ed.borrow().dialog != Dialog::None => return false,
             _ if is(Key::F2) => {
                 self.rename();
                 return true;
             }
-            "c" if ctrl => Cmd::Copy,
-            "z" if ctrl => Cmd::Undo,
-            "y" | "Z" if ctrl => Cmd::Redo,
-            "a" if ctrl => Cmd::SelectAll,
-            "d" if ctrl => Cmd::Duplicate,
-            "0" if ctrl => Cmd::Fit,
+            _ if by_ctrl.is_some() => by_ctrl.expect("ある"),
             _ if is(Key::Delete) || is(Key::Backspace) => Cmd::Delete,
             _ if is(Key::Return) => Cmd::Enter,
             _ => {
@@ -1435,5 +1476,89 @@ mod save_tests {
         assert!(agreed(&R::Custom("上書きする".into())));
         assert!(!agreed(&R::Cancel));
         assert!(!agreed(&R::Custom("上書きをやめる".into())));
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    fn app(name: &str) -> (Shared, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("katagami_job_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (auto, _) = AutoSave::start(&dir);
+        let app = Main {
+            ui: slint::Weak::default(),
+            ed: RefCell::new(Editor::new(Settings::default())),
+            // 画面がないので、描き直しは頼まない
+            queued: Cell::new(true),
+            page: Cell::new(None),
+            busy: RefCell::default(),
+            jobs: RefCell::default(),
+            auto: RefCell::new(auto),
+            copied: Cell::new(None),
+            auto_rev: Cell::new(0),
+            auto_busy: Cell::new(false),
+            settings: dir.join("settings.json"),
+            quiet: false,
+            modal: Cell::new(false),
+        };
+        (Rc::new(app), dir)
+    }
+
+    #[test]
+    fn レンズの計算が終わっても_自動保存中の印は残る() {
+        let (app, dir) = app("lens");
+        let (tx, rx) = channel();
+        tx.send(Done::Lens(Box::new(Err("だめ".into())))).unwrap();
+        app.jobs.borrow_mut().push((Kind::Lens, rx));
+        app.auto_busy.set(true);
+        app.poll();
+        assert!(app.auto_busy.get());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn 終了は_書いている途中の自動保存を待ってから消す() {
+        let (app, dir) = app("quit");
+        let file = app.auto.borrow().file();
+        let (tx, rx) = channel();
+        let to = file.clone();
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            store::write_file(&to, b"x").unwrap();
+            let _ = tx.send(Done::AutoSave(1, Ok(())));
+        });
+        app.jobs.borrow_mut().push((Kind::AutoSave(1), rx));
+        app.auto_busy.set(true);
+        app.finish();
+        slow.join().unwrap();
+        assert!(
+            !file.exists(),
+            "消した後で書かれて、次の起動で復元を訊いてしまう"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn caps_lock_が入っていても_ctrl_のキーは同じ働き() {
+        for (text, shift, want) in [
+            ("s", false, Cmd::Save),
+            ("S", false, Cmd::Save),
+            ("S", true, Cmd::SaveAs),
+            ("s", true, Cmd::SaveAs),
+            ("Z", false, Cmd::Undo),
+            ("Z", true, Cmd::Redo),
+            ("z", true, Cmd::Redo),
+            ("Y", false, Cmd::Redo),
+            ("C", false, Cmd::Copy),
+            ("A", false, Cmd::SelectAll),
+            ("D", false, Cmd::Duplicate),
+            ("O", false, Cmd::OpenFiles),
+            ("0", false, Cmd::Fit),
+        ] {
+            assert_eq!(ctrl_key(text, shift), Some(want), "{text} shift={shift}");
+        }
+        assert_eq!(ctrl_key("q", false), None);
     }
 }

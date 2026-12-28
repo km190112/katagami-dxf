@@ -76,7 +76,7 @@ export component MainWindow inherits Window {
     keys := FocusScope {
         // 欄に入力中でも画像を貼れるよう、欄より先に受け取る。文字があれば欄に任せる
         capture-key-pressed(event) => {
-            if (event.modifiers.control && event.text == "v" && App.paste-key(App.typing > 0 || App.renaming > 0)) {
+            if (event.modifiers.control && (event.text == "v" || event.text == "V") && App.paste-key(App.typing > 0 || App.renaming > 0)) {
                 return accept;
             }
             reject
