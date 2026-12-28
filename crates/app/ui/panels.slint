@@ -1,7 +1,7 @@
 // 手順ごとの右側の欄。
 import { ScrollView } from "std-widgets.slint";
 import { App, Cmd, Field, Out, Step, Tool } from "types.slint";
-import { Look, Note, Section, Entry, Num, Do, Pick, Check, Choose, Slide, PatternItem } from "parts.slint";
+import { Look, Note, Section, Entry, Num, Do, Pick, Check, Choose, Slide, PatternItem, Blink } from "parts.slint";
 
 export component ImportPanel inherits VerticalLayout {
     spacing: 10px;
@@ -206,8 +206,58 @@ component TextPanel inherits Section {
     Note { text: root.note; }
 }
 
+// 寸法を決める案内。右の欄の一番上に出し、今やる所の枠が点滅する
+component ScaleGuide inherits Rectangle {
+    // 実寸を打っている途中から、次はボタン
+    property <bool> typing: App.pending && App.pending-field == Field.measure && App.pending-text != "";
+    property <int> stage: App.s.measure-stage == 2 && root.typing ? 3 : App.s.measure-stage;
+    border-width: 1px;
+    border-color: Look.main;
+    border-radius: 8px;
+    background: Look.pale;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        Text { text: "寸法を決める"; font-weight: 700; font-size: 14px; color: Look.ink; }
+        if root.stage == 0: Text { text: "長さの分かる 2 点を測って、実寸を入れます。"; wrap: word-wrap; }
+        if root.stage == 0: Pick { text: "2 点を測る"; tool: Tool.measure; }
+        if root.stage == 1: Blink {
+            active: true;
+            Text { text: "① 画像の上で、長さの分かる 2 点をクリックします。"; wrap: word-wrap; font-weight: 700; }
+        }
+        if root.stage == 2: Text { text: "② その 2 点の実寸を入れて、Enter を押します。"; wrap: word-wrap; font-weight: 700; }
+        if root.stage == 3: Text { text: "③ 下のボタンで、寸法を合わせます。"; wrap: word-wrap; font-weight: 700; }
+        // 打っている途中で欄が作り直されないように、段階は App の値で分ける
+        if App.s.measure-stage >= 2 && App.s.measure-ready: VerticalLayout {
+            spacing: 4px;
+            Blink {
+                active: root.stage == 2;
+                Num { label: "この 2 点の実寸"; value: App.s.measure; field: Field.measure; grab: App.s.measure-stage == 2; }
+            }
+            Blink {
+                active: root.stage == 3;
+                Do { text: "全体をこの実寸に合わせる"; primary: true; cmd: Cmd.measure-all; }
+            }
+            VerticalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                spacing: 6px;
+                Do { text: "この画像だけ合わせる"; cmd: Cmd.measure-source; enabled: App.s.has-picture; }
+                Do { text: "選んだ部品だけ合わせる"; cmd: Cmd.measure-part; enabled: App.s.part-count > 0; }
+            }
+        }
+        if root.stage == 4 && App.s.scale-open: Text { text: "寸法の決まっていない部品が残っています。続けて 2 点を測れます。"; wrap: word-wrap; }
+        if root.stage == 4 && !App.s.scale-open: Text { text: "寸法が決まりました。"; wrap: word-wrap; font-weight: 700; color: Look.good; }
+        if root.stage == 4 && !App.s.scale-open: Blink {
+            active: true;
+            Do { text: "次へ: カット線を作る"; goes: true; step: Step.shape; primary: true; }
+        }
+    }
+}
+
 export component ArrangePanel inherits VerticalLayout {
     spacing: 10px;
+    if App.s.measure-stage > 0 || App.s.scale-open: ScaleGuide { }
     Section {
         title: "切り抜く";
         HorizontalLayout {
@@ -224,14 +274,7 @@ export component ArrangePanel inherits VerticalLayout {
     SizePanel { }
     Section {
         title: "縮尺と寸法を決める";
-        if !App.s.measure-ready: Note { text: "「2 点を測る」で長さの分かる 2 点を選ぶか、幅か高さを入れます。"; }
-        if App.s.measure-ready: VerticalLayout {
-            spacing: 7px;
-            Num { label: "この 2 点の実寸"; value: App.s.measure; field: Field.measure; }
-            Do { text: "全体をこの実寸に合わせる"; primary: true; cmd: Cmd.measure-all; }
-            Do { text: "この画像だけ合わせる"; cmd: Cmd.measure-source; enabled: App.s.has-picture; }
-            Do { text: "選んだ部品だけ合わせる"; cmd: Cmd.measure-part; enabled: App.s.part-count > 0; }
-        }
+        if App.s.scale-open: Note { text: "上の「寸法を決める」で 2 点を測るか、ここで幅か高さを入れます。"; }
         if App.s.part-count > 0: VerticalLayout {
             spacing: 7px;
             Num { label: "幅"; value: App.s.width; field: Field.width; }

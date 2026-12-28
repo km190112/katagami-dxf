@@ -334,6 +334,9 @@ pub struct Editor {
     pub trash: Trash,
     pub draft: Vec<Pt>,
     pub measure: Vec<Pt>,
+    /// 今の 2 点の実寸を欄に入れたか / その値で寸法を決めたか。案内の段階に使う
+    measure_typed: bool,
+    measure_done: bool,
     pub corners: Vec<Pt>,
     pub hover: Pt,
     pub only_selected: bool,
@@ -429,6 +432,8 @@ impl Editor {
             trash: default_trash(),
             draft: vec![],
             measure: vec![],
+            measure_typed: false,
+            measure_done: false,
             corners: vec![],
             hover: pt(0.0, 0.0),
             only_selected,
@@ -605,6 +610,7 @@ impl Editor {
         let from = if back { &mut self.undo } else { &mut self.redo };
         let Some(d) = from.pop() else { return };
         self.points.clear();
+        self.measure_done = false;
         let now = std::mem::replace(&mut self.doc, d);
         if back {
             self.redo.push(now)
@@ -825,6 +831,8 @@ impl Editor {
         }
         if tool != Tool::Measure {
             self.measure.clear();
+            self.measure_typed = false;
+            self.measure_done = false;
         } else if self.measure.is_empty() {
             self.recall_measure();
         }
@@ -850,6 +858,23 @@ impl Editor {
             let m = self.doc.to_sheet(p);
             self.measure = vec![m.apply(a), m.apply(b)];
             self.put(Field::Measure, input::show(mm));
+            self.measure_done = true;
+        }
+    }
+
+    /// 「切り抜き・配置」で 2 点を測るときの、次にすること。
+    /// 0: 案内なし / 1: 2 点を選ぶ / 2: 実寸を入れる / 3: ボタンで合わせる / 4: 決まった。次の手順へ
+    pub fn measure_stage(&self) -> i32 {
+        if self.step != Step::Arrange || self.tool != Tool::Measure {
+            0
+        } else if self.measure_done {
+            4
+        } else if self.measure.len() < 2 {
+            1
+        } else if self.measure_typed {
+            3
+        } else {
+            2
         }
     }
 
@@ -1450,6 +1475,12 @@ impl Editor {
                         None => q,
                     };
                     self.measure.push(q);
+                    self.measure_done = false;
+                    // 前の 2 点の実寸を残すと、そのまま押し間違える
+                    if self.measure.len() == 2 {
+                        self.measure_typed = false;
+                        self.put(Field::Measure, String::new());
+                    }
                     self.drag = Drag::Measure(self.measure.len() - 1);
                 }
             }
@@ -1793,7 +1824,9 @@ impl Editor {
                 let dir = self.measure_dir;
                 // 引いている間にキーで消えることがある
                 if let Some(m) = self.measure.get_mut(i) {
-                    *m = other.map_or(q, |o| aimed(o, q, dir, shift));
+                    let new = other.map_or(q, |o| aimed(o, q, dir, shift));
+                    self.measure_done &= new == *m;
+                    *m = new;
                     if i == 1 {
                         self.measure_raw = Some((*m, q));
                     }
@@ -3249,6 +3282,7 @@ impl Editor {
         match cmd {
             Cmd::MeasureAll => {
                 let done = self.rescale(|d| Ok(d.scale_all(mm / now)));
+                self.measure_done = done.is_some();
                 if let Some((kept, erased)) = done {
                     let note = if kept > 0 {
                         format!(" 個別に決めた {kept} 個は変えていません。")
@@ -3282,6 +3316,7 @@ impl Editor {
                     self.rescale(|d| d.scale_source(source, back.apply(a), back.apply(b), mm));
                 self.measure.clear();
                 self.recall_measure();
+                self.measure_done = done.is_some();
                 if let Some((_, erased)) = done {
                     self.say_sized(
                         erased,
@@ -3292,6 +3327,7 @@ impl Editor {
             _ => {
                 let part = part.ok_or("寸法を変える部品を選んでください。")?;
                 let done = self.rescale(|d| d.resize_by_points(part, now, mm));
+                self.measure_done = done.is_some();
                 self.measure.clear();
                 if let Some((_, erased)) = done {
                     self.say_sized(erased, "選んだ部品だけの寸法を決めました。");
@@ -3731,8 +3767,12 @@ impl Editor {
                 });
             }
             Field::Measure => {
+                let changed = self.form(f) != text;
                 self.put(f, text);
+                self.measure_typed = false;
                 self.size_of(f, "実寸")?;
+                self.measure_typed = true;
+                self.measure_done &= !changed;
             }
             Field::PdfRatio => {
                 self.put(f, text);

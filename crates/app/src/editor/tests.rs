@@ -4031,3 +4031,69 @@ fn 文字は保存して開き直せ_元に戻せる() {
     assert_eq!(part_of(&back, t).lines, part_of(&e, t).lines);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn 寸法を決める案内は_次にすることの順に進む() {
+    let mut e = editor();
+    let p = open(&mut e, "型紙.png", card());
+    assert_eq!(e.measure_stage(), 0, "取り込みの手順では出さない");
+    e.go(Step::Arrange);
+    assert_eq!(e.measure_stage(), 0);
+    e.pick(Tool::Measure);
+    assert_eq!(e.measure_stage(), 1, "2 点を選ぶ");
+    let (a, b) = (at(&e, p, 80.0, 90.0), at(&e, p, 480.0, 90.0));
+    click(&mut e, a);
+    assert_eq!(e.measure_stage(), 1);
+    click(&mut e, b);
+    assert_eq!(e.measure_stage(), 2, "実寸を入れる");
+    e.set(Field::Measure, 0, "100");
+    assert_eq!(e.measure_stage(), 3, "ボタンを押す");
+    // 点を直しても、入れた値はそのまま使える
+    let c = at(&e, p, 470.0, 90.0);
+    drag(&mut e, b, c);
+    assert_eq!(e.measure_stage(), 3);
+    e.run(Cmd::MeasureAll, 0);
+    assert!(!e.alert, "{}", e.message);
+    assert_eq!(e.measure_stage(), 4, "次の手順へ");
+    // 測り直すときは、前の値を残さない
+    let a = at(&e, p, 80.0, 90.0);
+    click(&mut e, a);
+    assert_eq!(e.measure_stage(), 1);
+    let b = at(&e, p, 480.0, 90.0);
+    click(&mut e, b);
+    assert_eq!(e.measure_stage(), 2);
+    assert_eq!(
+        e.form(Field::Measure),
+        "",
+        "前の実寸が残ると、そのまま押し間違える"
+    );
+}
+
+#[test]
+fn 寸法を決める案内は_道具や手順を変えると消え_戻すとやり直せる() {
+    let mut e = editor();
+    let p = open(&mut e, "型紙.png", card());
+    e.go(Step::Arrange);
+    e.pick(Tool::Measure);
+    let a = at(&e, p, 80.0, 90.0);
+    click(&mut e, a);
+    let b = at(&e, p, 480.0, 90.0);
+    click(&mut e, b);
+    // 読めない値では、ボタンへ進まない
+    e.set(Field::Measure, 0, "あ");
+    assert_eq!(e.measure_stage(), 2);
+    e.set(Field::Measure, 0, "100");
+    e.run(Cmd::MeasureSource, 0);
+    assert_eq!(e.measure_stage(), 4);
+    // 前の 2 点が出ている画像で、値を入れ直すと、ボタンへ
+    e.set(Field::Measure, 0, "120");
+    assert_eq!(e.measure_stage(), 3);
+    e.pick(Tool::Select);
+    assert_eq!(e.measure_stage(), 0);
+    e.pick(Tool::Measure);
+    assert_eq!(e.measure_stage(), 4, "決めた 2 点が出る");
+    e.run(Cmd::Undo, 0);
+    assert_ne!(e.measure_stage(), 4, "元に戻したら、決まったとは出さない");
+    e.go(Step::Shape);
+    assert_eq!(e.measure_stage(), 0);
+}

@@ -272,6 +272,9 @@ fn hint(e: &Editor) -> String {
         Tool::Measure if e.measure.len() < 2 => {
             "長さの分かる 2 点をクリックする。Shift で水平・垂直・45 度"
         }
+        Tool::Measure if e.measure_stage() == 4 && !open => "右の「次へ: カット線を作る」を押す",
+        Tool::Measure if e.measure_stage() == 2 => "右の点滅している枠に、2 点の実寸 (mm) を入れる",
+        Tool::Measure if e.measure_stage() == 3 => "右の点滅しているボタンで、寸法を合わせる",
         Tool::Measure if e.step == Step::Arrange => {
             "距離を確かめる。寸法を変えるなら実寸を入れる。点は動かせる"
         }
@@ -683,6 +686,8 @@ pub fn state(e: &mut Editor) -> State {
         }
         s.split = p.split.is_some();
     }
+    s.measure_stage = e.measure_stage();
+    s.scale_open = e.doc.parts.iter().any(|p| !p.origin && !e.doc.decided(p));
     if let [a, b] = e.measure[..] {
         s.measure_ready = true;
         s.measure_now = if e.part().is_none_or(|p| e.doc.decided(p)) {

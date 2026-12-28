@@ -185,6 +185,9 @@ export struct State {
     measure: string,
     measure-now: string,
     measure-ready: bool,
+    // 寸法を決める案内の段階 (editor の measure_stage) と、寸法の決まっていない部品があるか
+    measure-stage: int,
+    scale-open: bool,
     // 選んだ部品の、画像・外形・広げた後のカット線の大きさ。ないものは空
     size-picture: string,
     size-outline: string,

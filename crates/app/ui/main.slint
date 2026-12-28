@@ -66,6 +66,9 @@ export component MainWindow inherits Window {
     out property <length> canvas-y: canvas.absolute-position.y;
     // 画面の撮影用。右の欄を下まで送る
     in-out property <length> panel-scroll <=> panel.content-y;
+    // 寸法の案内は右の欄の一番上に出るので、始まったら上まで戻す
+    property <int> measuring: App.s.measure-stage;
+    changed measuring => { if (self.measuring == 1 || self.measuring == 2) { panel.content-y = 0px; } }
     out property <length> panel-hidden: max(0px, panel.content-height - panel.visible-height);
 
     public function focus-canvas() { keys.focus(); }

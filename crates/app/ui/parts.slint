@@ -1,6 +1,6 @@
 // 画面の共通部品。
 import { LineEdit, ComboBox } from "std-widgets.slint";
-import { App, Cmd, Field, Item, Tool, PatternRow } from "types.slint";
+import { App, Cmd, Field, Item, Step, Tool, PatternRow } from "types.slint";
 
 export global Look {
     out property <color> ink: #1f2733;
@@ -38,6 +38,19 @@ export component Entry inherits HorizontalLayout {
     in property <bool> number: true;
     in property <string> hint;
     in property <length> box: 92px;
+    // 出たときに、そのまま打てるようにする
+    in property <bool> grab;
+    // 作った直後に移すと has-focus の変化が届かず、「欄に打っている」と分からないので、一拍おいて移す
+    property <bool> grabbing;
+    init => { root.grabbing = root.grab; }
+    Timer {
+        interval: 30ms;
+        running: root.grabbing;
+        triggered => {
+            root.grabbing = false;
+            edit.focus();
+        }
+    }
     function commit() {
         App.flush();
         edit.text = root.value;
@@ -77,9 +90,10 @@ export component Num inherits HorizontalLayout {
     in property <Field> field;
     in property <int> no;
     in property <bool> enabled: true;
+    in property <bool> grab;
     spacing: 6px;
     Text { text: root.label; vertical-alignment: center; horizontal-stretch: 1; color: root.enabled ? Look.ink : Look.soft; overflow: elide; }
-    Entry { value: root.value; field: root.field; no: root.no; enabled: root.enabled; }
+    Entry { value: root.value; field: root.field; no: root.no; enabled: root.enabled; grab: root.grab; }
     Text { text: root.unit; width: 32px; vertical-alignment: center; color: Look.soft; font-size: 12px; }
 }
 
@@ -92,6 +106,10 @@ export component Do inherits Rectangle {
     height: 32px;
     // 言葉が長いときは、決めた幅より広がる
     in property <length> least;
+    // 手順を移るボタン。命令の代わりに、ここへ移る
+    in property <bool> goes;
+    in property <Step> step;
+    function press() { if (root.goes) { App.go(root.step); } else { App.run(root.cmd, root.n); } }
     min-width: max(label.preferred-width + 16px, root.least);
     horizontal-stretch: 1;
     border-radius: 5px;
@@ -111,13 +129,28 @@ export component Do inherits Rectangle {
         enabled: root.enabled;
         key-pressed(e) => {
             if (e.text == Key.Return || e.text == Key.Space) {
-                App.run(root.cmd, root.n);
+                root.press();
                 return accept;
             }
             reject
         }
     }
-    touch := TouchArea { enabled: root.enabled; clicked => { App.run(root.cmd, root.n); } }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.press(); } }
+}
+
+// 次にすることの枠。active の間は点滅する
+export component Blink inherits Rectangle {
+    in property <bool> active;
+    private property <bool> lit: true;
+    Timer {
+        interval: 500ms;
+        running: root.active;
+        triggered => { root.lit = !root.lit; }
+    }
+    border-width: 3px;
+    border-radius: 8px;
+    border-color: !root.active ? transparent : root.lit ? #f08c00 : #ffd8a8;
+    VerticalLayout { padding: 4px; @children }
 }
 
 export component Pick inherits Rectangle {

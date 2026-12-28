@@ -70,6 +70,7 @@ svg .r{fill:none;stroke:var(--cut);stroke-width:1.4;stroke-dasharray:5 4}
 <h3>更新の記録</h3>
 <div class="scroll"><table>
 <tr><th>日付</th><th>変わったこと</th></tr>
+<tr><td>2026-12-29</td><td>0.15.0。寸法を決める案内を右の欄の一番上に出し、今やる所（2 点を選ぶ → 実寸を入れる → 合わせる → カット線へ）を点滅させた。Caps Lock でショートカットが別の働きになる、自動保存が二重に走り得る、終了後に復元を訊かれ得る、の 3 件を直した。自動テスト 359 件</td></tr>
 <tr><td>2026-12-28</td><td>0.14.0。このソフトから直接、等倍で印刷する（DX-15・DX-16）。PDF と印刷の初期値を A3 横にし、向きを選べるようにした。ロール紙は廃止（DX-13）。部品の名前は左の一覧で変え、名札は一覧のチェックで付けて外形の中心に置く（LY-7・LY-9）。印刷用の文字と切る文字を追加（LY-10・OL-20）。自動テスト 354 件。「印刷…」で実際の紙に刷った寸法は、まだ確かめていない</td></tr>
 <tr><td>2026-12-28</td><td>0.13.0。同じ名前で 2 回目の保存をすると固まる不具合を直し、同じ名前があれば日時を付ける（CM-12）。手順 4 を「カット線」にし、縮尺と寸法は手順 3 で決める（SC-11）。線と枠をドラッグで直す、まとめて消す（OL-17〜OL-19）。PDF の線は初めはいちばん外だけ。PDF の印刷はロール紙と 3 つの刷り方を追加（DX-13・DX-14）。自動テスト 323 件。紙に印刷した寸法と Ctrl+C・Ctrl+V は 0.12.0 で利用者が確かめた</td></tr>
 <tr><td>2026-12-28</td><td>0.11.0 を公開した。続けて 0.12.0 で、公開ページを開くボタンと「最新版を確かめる」を追加（CM-11）。フォルダを開くときに、Windows の物を場所まで決めて呼ぶように直した</td></tr>
@@ -211,7 +212,7 @@ const L={todo:"未着手",part:"一部",done:"済み",next:"v1.0 の後",gone:"�
 const pill=s=>`<span class="pill ${s}">${L[s]}</span>`;
 const roll=a=>{a=a.filter(f=>f[5]!="next"&&f[5]!="gone");return !a.length?null:a.every(f=>f[5]=="done")?"done":a.every(f=>f[5]=="todo")?"todo":"part"};
 const must=F.filter(f=>f[5]!="next"&&f[5]!="gone"),dn=must.filter(f=>f[5]=="done").length,pt=must.filter(f=>f[5]=="part").length;
-$("sum").innerHTML=`<b>v1.0 の機能はすべて作り終えました（0.14.0）。残りは、実際の写真（T4）とカット（T21）で測る確認と、「印刷…」で実際の紙に刷った寸法（T49）の確認です。</b>v1.0 の必須 ${must.length} 件のうち、済み ${dn} 件、一部 ${pt} 件、未着手 ${must.length-dn-pt} 件です。このほか、v1.0 の後に回したものが ${F.filter(f=>f[5]=="next").length} 件あります。`;
+$("sum").innerHTML=`<b>v1.0 の機能はすべて作り終えました（0.15.0）。残りは、実際の写真（T4）とカット（T21）で測る確認と、「印刷…」で実際の紙に刷った寸法（T49）の確認です。</b>v1.0 の必須 ${must.length} 件のうち、済み ${dn} 件、一部 ${pt} 件、未着手 ${must.length-dn-pt} 件です。このほか、v1.0 の後に回したものが ${F.filter(f=>f[5]=="next").length} 件あります。`;
 $("stage").innerHTML="<tr><th>段階</th><th>ここまでできたら終わり</th><th>機能</th><th>状態</th></tr>"+STAGES.map((s,i)=>{const a=F.filter(f=>f[3]==i&&i);const d=a.filter(f=>f[5]=="done").length,n=a.filter(f=>f[5]!="gone").length;return `<tr><td>${i} ${s[0]}</td><td>${STAGE_DONE[i]}</td><td class="n">${a.length?d+" / "+n:"—"}</td><td>${pill(s[1]||roll(a))}</td></tr>`}).join("");
 $("flows").innerHTML=FLOWS.map(([c,t,st])=>`<h3>${c} ${t}</h3><ol class="flow">`+st.map(([n,g,ids,note])=>`<li class="${g==OUT?"out":""}"><b>${n}</b><span class="scr">${g}</span>${note||""}${ids.map(i=>`<span class="f ${by[i][5]}">${by[i][1]}<span class="n">（${i}）</span></span>`).join("")}</li>`).join("")+"</ol>").join("");
 const inFlow=i=>FLOWS.filter(f=>f[2].some(s=>s[2].includes(i))).map(f=>f[0]).join("・");
