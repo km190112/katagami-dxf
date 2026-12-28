@@ -486,6 +486,11 @@ impl Doc {
     pub fn size(&self, p: &Part) -> Option<(f64, f64)> {
         Some(self.size_of_box(p, self.measured(p)?))
     }
+    /// 寸法を決めるときの幅と高さ (mm)。画像の部品の線は大きさを変えると消えるので、画像の範囲で測る。
+    pub fn frame_size(&self, p: &Part) -> Option<(f64, f64)> {
+        let b = self.picture_box(p).or_else(|| self.measured(p))?;
+        Some(self.size_of_box(p, b))
+    }
 
     /// 空いている場所に置いたときの、範囲の左上。カット範囲は左下から始まるので、左下から詰める。
     pub fn free_place(&self, w: f64, h: f64) -> Pt {
@@ -1066,6 +1071,37 @@ impl Doc {
             .collect()
     }
 
+    /// 縮尺を変える操作を通す。縮尺が変わった画像の部品は、線が大きさに合わなくなるので全部消す。
+    /// 返すのは `f` の結果と、線を消した部品の数。利用者の操作だけに使う。
+    pub fn rescale<T>(
+        &mut self,
+        f: impl FnOnce(&mut Doc) -> Result<T, String>,
+    ) -> Result<(T, usize), String> {
+        let before: Vec<(Id, (f64, f64))> = self
+            .parts
+            .iter()
+            .filter(|p| !p.lines.is_empty() && self.picture(p).is_some())
+            .map(|p| (p.id, self.scale_of(p)))
+            .collect();
+        let out = f(self)?;
+        // 同じ値を入れ直したときの、計算の端数は変化と見なさない
+        let same = |a: f64, b: f64| (a - b).abs() <= a.abs() * 1e-9;
+        let stale: Vec<Id> = before
+            .into_iter()
+            .filter(|(id, was)| {
+                self.part(*id).is_some_and(|p| {
+                    let now = self.scale_of(p);
+                    !(same(was.0, now.0) && same(was.1, now.1))
+                })
+            })
+            .map(|b| b.0)
+            .collect();
+        for p in self.parts.iter_mut().filter(|p| stale.contains(&p.id)) {
+            p.lines = Default::default();
+        }
+        Ok((out, stale.len()))
+    }
+
     /// 全体の縮尺を変える。`k` は今の大きさに掛ける倍率。変わらなかった物の数を返す。
     pub fn scale_all(&mut self, k: f64) -> usize {
         self.global_set = true;
@@ -1116,8 +1152,17 @@ impl Doc {
             return Err("幅と高さは、0 より大きい値にしてください。".into());
         }
         let p = self.part(part).ok_or("部品がありません。")?;
-        let (now_w, now_h) = self.size(p).ok_or("大きさを測れる線がありません。")?;
-        let k = |want: Option<f64>, now: f64| want.filter(|_| now > 0.0).map(|v| v / now);
+        let (now_w, now_h) = self.frame_size(p).ok_or("大きさを測れる線がありません。")?;
+        // 欄に出ている値を入れ直したときは、丸めた分だけ縮尺が動かないようにする
+        let k = |want: Option<f64>, now: f64| {
+            want.filter(|_| now > 0.0).map(|v| {
+                if crate::input::show(v) == crate::input::show(now) {
+                    1.0
+                } else {
+                    v / now
+                }
+            })
+        };
         let (mut kw, mut kh) = (k(w, now_w), k(h, now_h));
         if lock {
             let k = kw.or(kh);
@@ -1395,10 +1440,7 @@ impl Doc {
         let (kw, kh) = (kw.unwrap_or(1.0), kh.unwrap_or(1.0));
         self.change_line(part, line, |path| {
             let c = path.bounds().map_or(pt(0.0, 0.0), |b| b.center());
-            let m = Affine::translate(c * -1.0)
-                .then(&Affine::scale(kw, kh))
-                .then(&Affine::translate(c));
-            path.transform(&m, 1e-3)
+            stretched(path, c, kw, kh, 1e-3)
         });
         Ok(())
     }
@@ -1425,7 +1467,7 @@ impl Doc {
     ) -> Result<f64, String> {
         let p = self.part(part).ok_or("部品がありません。")?;
         if !self.decided(p) {
-            return Err("先に縮尺を決めてください。動いてよい幅を mm で決めるためです。".into());
+            return Err("先に縮尺を「切り抜き・配置」で決めてください。動いてよい幅を mm で決めるためです。".into());
         }
         let m = self.to_local(p);
         let back = m.inverse().ok_or("部品の大きさが 0 です。")?;
@@ -1467,6 +1509,14 @@ impl Doc {
     }
 }
 
+/// `anchor` を動かさずに、横と縦を別々の倍率で伸ばす。円でなくなる円弧は折れ線にする。
+pub fn stretched(path: &Path, anchor: Pt, kx: f64, ky: f64, tol: f64) -> Path {
+    let m = Affine::translate(anchor * -1.0)
+        .then(&Affine::scale(kx, ky))
+        .then(&Affine::translate(anchor));
+    path.transform(&m, tol)
+}
+
 /// 2 つの多角形の重なり。いくつかに分かれるときは、いちばん大きいもの。
 fn clip(a: &[Pt], b: &[Pt]) -> Vec<Pt> {
     use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
@@ -1487,6 +1537,22 @@ fn clip(a: &[Pt], b: &[Pt]) -> Vec<Pt> {
 /// 線ごとに、ほかの閉じた線の内側にあるか。
 fn nested(lines: &[Line]) -> Vec<bool> {
     depths(lines).into_iter().map(|d| d > 0).collect()
+}
+
+/// 線ごとに、ほかの閉じた線の内側にあるか。
+pub fn inside_others(paths: &[Path]) -> Vec<bool> {
+    let lines: Vec<Line> = paths
+        .iter()
+        .map(|p| Line {
+            id: 0,
+            path: p.clone(),
+            kind: LineKind::Outer,
+            on: true,
+            traced: false,
+            edited: false,
+        })
+        .collect();
+    nested(&lines)
 }
 
 fn depths(lines: &[Line]) -> Vec<usize> {
@@ -1574,6 +1640,41 @@ pub mod tests {
 
     fn width(d: &Doc, id: Id) -> f64 {
         d.size(d.part(id).unwrap()).unwrap().0
+    }
+
+    #[test]
+    fn 縮尺が変わった画像の部品は_線を全部消し_画像のない部品の線は残す() {
+        let mut d = Doc::new((1800.0, 1200.0));
+        let (_, p) = d.add_image("1", photo(200.0), None);
+        d.trace(p).unwrap();
+        let ring = vec![(Path::rect(Rect::new(pt(0.0, 0.0), pt(100.0, 60.0))), true)];
+        let q = d.add_lines("図面", ring, true).unwrap();
+        // 縮尺と一緒に大きさが変わる、画像のない部品
+        let s = d.part(q).unwrap().source;
+        d.source_mut(s).unwrap().by = ScaleBy::Global;
+        let (_, n) = d.rescale(|d| Ok(d.scale_all(2.0))).unwrap();
+        assert_eq!(n, 1);
+        assert!(d.part(p).unwrap().lines.is_empty());
+        assert_eq!(d.part(q).unwrap().lines.len(), 1);
+        assert!((width(&d, q) - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 縮尺が変わらなければ_線を消さない() {
+        let mut d = Doc::new((1800.0, 1200.0));
+        let (_, p) = d.add_image("1", photo(200.0), None);
+        d.trace(p).unwrap();
+        d.rescale(|d| d.resize(p, Some(100.0), None, true)).unwrap();
+        d.trace(p).unwrap();
+        // 欄に出ている値 (小数 2 桁) を入れ直しても、縮尺は変えない
+        let shown: f64 = crate::input::show(d.frame_size(d.part(p).unwrap()).unwrap().0)
+            .parse()
+            .unwrap();
+        let (_, n) = d.rescale(|d| d.resize(p, Some(shown), None, true)).unwrap();
+        assert_eq!(n, 0);
+        let (_, n) = d.rescale(|d| Ok(d.scale_all(1.0))).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(d.part(p).unwrap().lines.len(), 1);
     }
 
     #[test]
@@ -1725,8 +1826,6 @@ pub mod tests {
         let mut d = Doc::default();
         let (_, a) = d.add_image("1", photo(200.0), None);
         let (_, b) = d.add_image("2", photo(200.0), None);
-        d.trace(a).unwrap();
-        d.trace(b).unwrap();
         d.resize(a, Some(70.0), None, true).unwrap();
         let before = width(&d, b);
         assert_eq!(d.scale_all(1.5), 1);
@@ -1764,20 +1863,15 @@ pub mod tests {
     fn 縦横比を外すと_幅と高さを別々に変えられる() {
         let mut d = Doc::default();
         let (_, p) = d.add_image("1", photo(200.0), None);
-        d.trace(p).unwrap();
         d.resize(p, Some(60.0), Some(30.0), false).unwrap();
-        let (w, h) = d.size(d.part(p).unwrap()).unwrap();
+        let (w, h) = d.frame_size(d.part(p).unwrap()).unwrap();
         assert!((w - 60.0).abs() < 1e-9 && (h - 30.0).abs() < 1e-9);
         d.resize(p, Some(120.0), None, true).unwrap();
-        assert!((d.size(d.part(p).unwrap()).unwrap().1 - 60.0).abs() < 1e-9);
+        assert!((d.frame_size(d.part(p).unwrap()).unwrap().1 - 60.0).abs() < 1e-9);
         // 横倒しにしても、見えている向きの幅が変わる
         d.part_mut(p).unwrap().rot = 90.0;
         d.resize(p, Some(90.0), None, false).unwrap();
-        let b = d.finished(d.part(p).unwrap())[0]
-            .path
-            .transform(&d.part(p).unwrap().placement(), 0.01)
-            .bounds()
-            .unwrap();
+        let b = d.bounds(d.part(p).unwrap()).unwrap();
         assert!((b.w() - 90.0).abs() < 0.05, "{}", b.w());
         assert!(d.resize(p, Some(0.0), None, true).is_err());
     }

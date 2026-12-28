@@ -175,11 +175,7 @@ pub fn lists(e: &mut Editor) -> Lists {
         .iter()
         .map(|c| c.as_str().into())
         .collect();
-    let print_kinds = ["自動（A4 と A3）", "A4", "A3", "自由な大きさ"]
-        .into_iter()
-        .chain(e.set.sizes.iter().map(|s| s.name.as_str()))
-        .map(Into::into)
-        .collect();
+    let print_kinds = e.print_kinds().into_iter().map(Into::into).collect();
     let auto_papers = e
         .auto_papers()
         .into_iter()
@@ -243,7 +239,10 @@ fn hint(e: &Editor) -> String {
         Tool::CropRect => "切り抜く範囲を、ドラッグで囲む",
         Tool::CropPoly => "角を順にクリックし、最後にダブルクリックか Enter",
         Tool::CropFree => "ドラッグでなぞって囲む",
-        Tool::Lines => "線をクリックするか、ドラッグで囲んで選ぶ。Ctrl で追加",
+        // 「カット線」では初めの道具なので、選ぶまでは次にすることを出す
+        Tool::Lines if e.lines.is_empty() => "",
+        Tool::Lines => "線をドラッグで動かし、四角いつまみで大きさを変える。矢印キーでも動く",
+        Tool::Sweep => "消したい線に掛かるように、ドラッグで四角く囲む",
         Tool::Points if e.lines.is_empty() => "直す線をクリックする",
         Tool::Points if !e.points.is_empty() => {
             "「角を消して直線にする」か Delete で消す。Ctrl で追加"
@@ -254,10 +253,13 @@ fn hint(e: &Editor) -> String {
         Tool::Rect | Tool::Circle => "ドラッグで書く。Shift で縦横を同じにする",
         Tool::Poly => "角を順にクリックし、最後にダブルクリックか Enter",
         Tool::Polyline => "点を順にクリックし、最後にダブルクリックか Enter",
+        Tool::Measure if e.measure.len() < 2 && e.step == Step::Shape => {
+            "測りたい 2 点をクリックする。Shift で水平・垂直・45 度"
+        }
         Tool::Measure if e.measure.len() < 2 => {
             "長さの分かる 2 点をクリックする。Shift で水平・垂直・45 度"
         }
-        Tool::Measure if e.step == Step::Shape => {
+        Tool::Measure if e.step == Step::Arrange => {
             "距離を確かめる。寸法を変えるなら実寸を入れる。点は動かせる"
         }
         Tool::Measure => "2 点の距離を確かめる。点は動かせる",
@@ -276,12 +278,14 @@ fn hint(e: &Editor) -> String {
         Step::Import => "写真のゆがみや傾きを直すなら「補正」へ。切り抜くなら「切り抜き・配置」へ",
         Step::Correct if e.image().is_none() => "左の一覧から画像を選ぶ",
         Step::Correct => "傾きや歪みを直す。写真を白黒の絵にするなら「シルエット」",
-        Step::Arrange => "要る所を囲んで切り抜く。1 つだけなら、そのまま「外形・寸法」へ",
+        Step::Arrange if open => "切り抜いたら、「2 点を測る」か幅・高さで実寸を入れる",
+        Step::Arrange => "要る所を囲んで切り抜き、配置と寸法を確かめて「カット線」へ",
+        Step::Shape if open => "「切り抜き・配置」で、縮尺を決める",
         Step::Shape if !has_lines => "「外形を認識…」を押す",
-        Step::Shape if open => "「2 点を測る」で、長さの分かる 2 点を選んで実寸を入れる",
-        Step::Shape => "カット線を確かめて「点検・出力」へ",
-        Step::Output if !has_lines => "「外形・寸法」で、カット線を作る",
-        Step::Output if open => "「外形・寸法」で、縮尺を決める",
+        Step::Shape => "線はドラッグで動かせる。カット線を確かめて「点検・出力」へ",
+        Step::Output if open => "「切り抜き・配置」で、縮尺を決める",
+        // PDF は、線がなくても画像を刷れる
+        Step::Output if !has_lines && e.out != Out::Pdf => "「カット線」で、カット線を作る",
         Step::Output if e.out == Out::Pdf => "紙の並びを確かめて、PDF を保存する",
         Step::Output => "点検の結果を確かめて、DXF を保存する",
     }
@@ -307,23 +311,24 @@ fn print_state(e: &mut Editor, s: &mut State) {
     s.blocked = view.blocked();
     s.issue_title = issue_title(stop, view.issues.len() - stop).into();
     let p = e.doc.print.clone();
-    let (kind, custom) = match p.kind {
-        Paper::Auto => (0, (210.0, 297.0)),
-        Paper::A4 => (1, (210.0, 297.0)),
-        Paper::A3 => (2, (210.0, 297.0)),
-        Paper::Custom(w, h) => {
-            let named = e.set.sizes.iter().position(|s| (s.w, s.h) == (w, h));
-            (named.map_or(3, |i| 4 + i as i32), (w, h))
-        }
+    let custom = match p.kind {
+        Paper::Custom(w, h) => (w, h),
+        _ => (210.0, 297.0),
     };
-    s.print_kind = kind;
+    s.print_kind = e.print_kind_index() as i32;
+    if let Paper::Roll(w) = p.kind {
+        s.print_roll = true;
+        s.roll_w = show(w).into();
+        s.roll_registered = e.roll_entry().is_some();
+    }
+    s.print_custom = matches!(p.kind, Paper::Custom(..));
     s.custom_w = show(custom.0).into();
     s.custom_h = show(custom.1).into();
     s.print_overlap = show(p.overlap).into();
     s.print_margin = show(p.margin).into();
     s.print_summary = format!("{} 枚: {}", p.sheets.len(), e.print_summary()).into();
     if let Some((i, sheet)) = e.sheet.and_then(|i| Some((i, *p.sheets.get(i)?))) {
-        let name = paper_name(sheet.paper);
+        let name = paper_name(sheet.paper, p.kind);
         s.sheet_title = format!("選んだ紙: {} 枚目（{name}）", i + 1).into();
         s.paper_x = show(sheet.at.x).into();
         s.paper_y = show(sheet.at.y).into();
@@ -341,6 +346,12 @@ fn print_state(e: &mut Editor, s: &mut State) {
         Shown::None => 0,
         Shown::Original => 1,
         Shown::Binary => 2,
+    };
+    s.print_preset = match (p.picture, p.outline, p.cut) {
+        (Shown::Original, false, true) => 0,
+        (Shown::Original, false, false) => 1,
+        (Shown::None, false, true) => 2,
+        _ => -1,
     };
     s.print_outline = p.outline;
     s.print_cut = p.cut;
@@ -466,6 +477,7 @@ pub fn state(e: &mut Editor) -> State {
         (Field::LensName, &mut s.lens_name),
         (Field::PatternName, &mut s.pattern_name),
         (Field::SizeName, &mut s.size_name),
+        (Field::RollName, &mut s.roll_name),
         (Field::EntryName, &mut s.entry_name),
         (Field::EntryW, &mut s.entry_w),
         (Field::EntryH, &mut s.entry_h),
@@ -579,9 +591,16 @@ pub fn state(e: &mut Editor) -> State {
         s.rot = show(p.rot).into();
         s.own = p.own.is_some();
         s.decided = d.decided(p);
-        if let Some((w, h)) = d.size(p) {
+        if let Some((w, h)) = d.frame_size(p) {
             s.width = show(w).into();
             s.height = show(h).into();
+        }
+        let size = if e.step == Step::Arrange {
+            d.frame_size(p)
+        } else {
+            d.size(p)
+        };
+        if let Some((w, h)) = size {
             // 決まっていない間は、仮の大きさを本当の寸法と取り違えないようにする
             s.size_text = if s.decided {
                 format!("{} × {} mm", show(w), show(h))
@@ -640,10 +659,10 @@ pub fn state(e: &mut Editor) -> State {
             let v = b - a;
             let (x, y) = (show(v.x.abs()), show(v.y.abs()));
             format!("2 点の間 {} mm（横 {x}、縦 {y}）", show(a.dist(b)))
-        } else if e.step == Step::Shape {
+        } else if e.step == Step::Arrange {
             "縮尺がまだ決まっていません。実寸を入れてください。".into()
         } else {
-            "縮尺がまだ決まっていません。「外形・寸法」で実寸を入れると、距離が出ます。".into()
+            "縮尺がまだ決まっていません。「切り抜き・配置」で実寸を入れると、距離が出ます。".into()
         }
         .into();
     }
@@ -716,6 +735,7 @@ pub fn state(e: &mut Editor) -> State {
                 s.pdf_has_lines = x.lines > 0;
                 s.pdf_has_images = !x.images.is_empty();
                 s.pdf_real = p.real;
+                s.pdf_inner = e.pdf_inner;
             }
         }
         Dialog::DxfUnit => {
@@ -776,8 +796,8 @@ pub fn state(e: &mut Editor) -> State {
                 .into();
             }
         }
-        Dialog::SizeOverwrite => {
-            if let Some(Pending::Size(p)) = &e.pending {
+        Dialog::SizeOverwrite => match &e.pending {
+            Some(Pending::Size(p)) => {
                 s.dialog_text = format!(
                     "大きさ「{}」を、{} × {} mm に上書きしますか。",
                     p.name,
@@ -786,7 +806,16 @@ pub fn state(e: &mut Editor) -> State {
                 )
                 .into();
             }
-        }
+            Some(Pending::Roll(r)) => {
+                s.dialog_text = format!(
+                    "ロールの幅「{}」を、{} mm に上書きしますか。",
+                    r.name,
+                    show(r.w)
+                )
+                .into();
+            }
+            _ => {}
+        },
         Dialog::PatternDelete => {
             if let Some(Pending::Delete(file)) = &e.pending {
                 let name = file.file_stem().unwrap_or_default().to_string_lossy();
@@ -810,4 +839,29 @@ pub fn state(e: &mut Editor) -> State {
     }
     debug_assert!(e.square < SQUARES.len());
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use katagami_core::store::Settings;
+
+    #[test]
+    fn 案内は_縮尺を決めてから認識する順に出る() {
+        let mut e = Editor::new(Settings::default());
+        e.resize(1200, 800);
+        let png = katagami_core::store::to_png(8, 8, &[255; 256]).unwrap();
+        e.import_bytes("型紙.png", png).unwrap();
+        e.go(Step::Arrange);
+        assert!(hint(&e).contains("実寸を入れる"), "{}", hint(&e));
+        for step in [Step::Shape, Step::Output] {
+            e.go(step);
+            assert_eq!(hint(&e), "「切り抜き・配置」で、縮尺を決める");
+        }
+        e.go(Step::Arrange);
+        e.set(Field::Width, 0, "100");
+        assert!(hint(&e).contains("「カット線」へ"), "{}", hint(&e));
+        e.go(Step::Shape);
+        assert_eq!(hint(&e), "「外形を認識…」を押す");
+    }
 }

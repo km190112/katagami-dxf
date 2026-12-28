@@ -11,6 +11,7 @@ use katagami_core::label::Font;
 use katagami_core::output;
 use katagami_core::raster::Rgba;
 use katagami_core::view::{Canvas, Pen, pen};
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const BACK: Rgba = [226, 230, 236, 255];
@@ -22,6 +23,8 @@ const HOLE: Rgba = [200, 60, 160, 255];
 const BASE: Rgba = [70, 110, 190, 255];
 const OFF: Rgba = [130, 140, 155, 255];
 const PICK: Rgba = [255, 140, 0, 255];
+/// 「囲んで消す」で消える線
+const GONE: Rgba = [140, 0, 220, 255];
 const FRAME: Rgba = [30, 100, 220, 255];
 const RANGE: Rgba = [30, 150, 80, 255];
 /// 分けるときの紙の枠
@@ -226,7 +229,56 @@ fn sheet(e: &mut Editor, c: &mut Canvas<'_>, ui: f64) {
         );
     }
     points(e, c, &view, ui);
+    sweeping(e, c, &view, ui);
+    line_box(e, c, &view, ui);
     drafts(e, c, &view, ui);
+}
+
+/// 「囲んで消す」で離すと消える線。
+fn sweeping(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
+    let mut by: HashMap<Id, HashSet<Id>> = HashMap::new();
+    for (part, line) in e.swept() {
+        by.entry(*part).or_default().insert(*line);
+    }
+    let thick = pen(GONE, (3.5 * ui) as f32);
+    for (id, lines) in by {
+        let cuts = e.cuts(id);
+        let Some(p) = e.doc.part(id) else { continue };
+        let (own, placed) = (e.doc.to_sheet(p).then(view), p.placement().then(view));
+        for l in p.lines.iter().filter(|l| lines.contains(&l.id)) {
+            c.path(&l.path, &own, thick);
+        }
+        for l in cuts.iter().filter(|l| lines.contains(&l.line)) {
+            c.path(&l.path, &placed, thick);
+        }
+    }
+}
+
+/// 選んでいる線の枠と、大きさを変えるつまみ。
+fn line_box(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
+    let Some(b) = e.line_box() else { return };
+    let line = |w: f64| (w * ui) as f32;
+    let edge: Vec<Pt> = b.corners().iter().map(|q| view.apply(*q)).collect();
+    c.lines(&edge, true, dash(PICK, line(1.2), line(4.0)));
+    for (_, _, at) in b.handles() {
+        let at = view.apply(at);
+        let half = pt(4.0, 4.0) * ui;
+        let knob = Rect::new(at - half, at + half);
+        c.polygon(&knob.corners(), [255; 4]);
+        c.rect(knob, pen(PICK, line(1.8)));
+    }
+    let Some((w, h)) = e.sizing() else { return };
+    // 指している所のそばに出す。端で切れないように、窓の中に寄せる
+    let label = format!("{} × {} mm", show(w), show(h));
+    let wide = font().map_or(0.0, |f| f.outline(&label, 13.0 * ui).1);
+    let at = view.apply(e.hover) + pt(16.0, 16.0) * ui;
+    let at = pt(
+        at.x.min(c.w as f64 - wide - 6.0 * ui).max(6.0 * ui),
+        at.y.min(c.h as f64 - 24.0 * ui).max(4.0 * ui),
+    );
+    let back = Rect::new(at - pt(4.0, 2.0) * ui, at + pt(wide + 4.0 * ui, 19.0 * ui));
+    c.polygon(&back.corners(), [255, 255, 255, 230]);
+    text(c, &label, at, INK, ui);
 }
 
 /// 紙の外形、印刷枠、番号、重なり、刷り漏れ。
@@ -325,7 +377,10 @@ fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool,
     let look = source.and_then(|s| e.look(s)).map(|l| l.0);
     let Some(p) = e.doc.part(id) else { return };
     let to_screen = e.doc.to_sheet(p).then(view);
-    let picking = matches!(e.tool, Tool::Lines | Tool::Points | Tool::AddPoint);
+    let picking = matches!(
+        e.tool,
+        Tool::Lines | Tool::Sweep | Tool::Points | Tool::AddPoint
+    );
     if let Some(pic) = &look {
         let crop: Vec<Pt> = p.crop.iter().map(|q| to_screen.apply(*q)).collect();
         let dim = p.origin || output || (picking && !p.lines.is_empty());
@@ -400,6 +455,8 @@ fn dims(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
         return;
     };
     let to = e.doc.to_sheet(p);
+    // 線のつまみが出ている間は、左右の寸法の数字がつまみに重ならないように離す
+    let knobs = e.line_box().is_some();
     let mut one = |b: Rect, color: Rgba, low: bool, gap: (f64, f64)| {
         let q = b.corners().map(|q| to.apply(q));
         let edges: Vec<(Pt, Pt)> = (0..4).map(|i| (q[i], q[(i + 1) % 4])).collect();
@@ -411,7 +468,8 @@ fn dims(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
             let key = |s: &(Pt, Pt)| if flat { mid(s).y } else { -mid(s).x };
             let s = if (key(&a) > key(&b)) == low { a } else { b };
             let out = (mid(&s) - middle).unit();
-            let off = out * (if flat { gap.0 } else { gap.1 } * ui);
+            let side = if knobs { gap.1.max(46.0) } else { gap.1 };
+            let off = out * (if flat { gap.0 } else { side } * ui);
             let (from, to) = (view.apply(s.0), view.apply(s.1));
             // 小さすぎると、文字だけが重なって読めない
             if from.dist(to) < 24.0 * ui {
@@ -560,8 +618,13 @@ fn drafts(e: &Editor, c: &mut Canvas<'_>, view: &Affine, ui: f64) {
     let line = |w: f64| (w * ui) as f32;
     if let Some(r) = e.band_rect() {
         let r = Rect::new(view.apply(r.min), view.apply(r.max));
-        c.polygon(&r.corners(), [30, 100, 220, 30]);
-        c.rect(r, dash(FRAME, line(1.2), line(4.0)));
+        let (fill, edge) = if e.tool == Tool::Sweep {
+            ([GONE[0], GONE[1], GONE[2], 30], GONE)
+        } else {
+            ([30, 100, 220, 30], FRAME)
+        };
+        c.polygon(&r.corners(), fill);
+        c.rect(r, dash(edge, line(1.2), line(4.0)));
     }
     let several = matches!(e.tool, Tool::CropPoly | Tool::Poly | Tool::Polyline);
     if several && !e.draft.is_empty() {

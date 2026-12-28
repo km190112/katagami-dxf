@@ -35,7 +35,8 @@ component PdfDialog inherits Card {
     Note { text: App.s.pdf-title; }
     HorizontalLayout {
         spacing: 14px;
-        height: 330px;
+        // 小さい窓でも、下のボタンが切れない高さ
+        height: max(150px, min(330px, root.height - 420px));
         ScrollView {
             width: 230px;
             VerticalLayout {
@@ -55,10 +56,12 @@ component PdfDialog inherits Card {
         Num { label: "画像にするときの細かさ"; unit: "dpi"; value: App.s.pdf-dpi; field: Field.pdf-dpi; }
     }
     Check { text: "画像も、図面の縮尺で実寸にする（外すと、後で縮尺を決める）"; on: App.s.pdf-real; cmd: Cmd.pdf-real; }
+    Check { text: "中の線も取り込む（外すと、いちばん外の閉じた実線だけ）"; on: App.s.pdf-inner; cmd: Cmd.pdf-inner; }
+    if App.s.pdf-has-images: Note { text: "「中の画像を取り出す」では、線は入りません。"; }
     HorizontalLayout {
         spacing: 8px;
-        Do { text: "線を取り込む"; primary: App.s.pdf-has-lines; enabled: App.s.pdf-has-lines; cmd: Cmd.pdf-lines; }
-        Do { text: "中の画像を取り出す"; primary: !App.s.pdf-has-lines && App.s.pdf-has-images; enabled: App.s.pdf-has-images; cmd: Cmd.pdf-images; }
+        Do { text: "線を取り込む"; primary: App.s.pdf-has-lines && !App.s.pdf-has-images; enabled: App.s.pdf-has-lines; cmd: Cmd.pdf-lines; }
+        Do { text: "中の画像を取り出す"; primary: App.s.pdf-has-images; enabled: App.s.pdf-has-images; cmd: Cmd.pdf-images; }
         Do { text: "ページ全体を画像にする"; cmd: Cmd.pdf-whole; }
     }
     if App.s.message != "" && App.s.alert: Text { text: App.s.message; color: Look.bad; wrap: word-wrap; }
@@ -309,7 +312,7 @@ component PatternDeleteDialog inherits Card {
 }
 
 component SizeOverwriteDialog inherits Card {
-    title: "同じ名前の大きさがあります";
+    title: "同じ名前の登録があります";
     close: "上書きをやめる";
     Text { text: App.s.dialog-text; wrap: word-wrap; }
     HorizontalLayout {

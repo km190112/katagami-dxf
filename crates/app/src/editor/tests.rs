@@ -74,11 +74,12 @@ fn read(f: &FilePath) -> Imported {
 fn ready() -> (Editor, Id) {
     let mut e = editor();
     let p = open(&mut e, "型紙.png", card());
-    e.go(Step::Shape);
-    e.run(Cmd::Trace, 0);
+    e.go(Step::Arrange);
     e.measure = vec![at(&e, p, 80.0, 90.0), at(&e, p, 480.0, 90.0)];
     e.set(Field::Measure, 0, "10cm");
     e.run(Cmd::MeasureAll, 0);
+    e.go(Step::Shape);
+    e.run(Cmd::Trace, 0);
     (e, p)
 }
 
@@ -96,7 +97,7 @@ fn 写真を開いて実寸の_dxf_にするまで() {
     // 縮尺を決めないと、出力は止まる
     e.go(Step::Output);
     assert!(e.export_to(&dir.join("だめ.dxf")).is_err());
-    e.go(Step::Shape);
+    e.go(Step::Arrange);
     e.pick(Tool::Measure);
     e.wheel(pt(600.0, 400.0), 300.0);
     let (a, b) = (at(&e, p, 80.0, 90.0), at(&e, p, 480.0, 90.0));
@@ -106,6 +107,9 @@ fn 写真を開いて実寸の_dxf_にするまで() {
     e.set(Field::Measure, 0, "100");
     e.run(Cmd::MeasureAll, 0);
     assert!(!e.alert, "{}", e.message);
+    // 大きさを変えたので、線は取り直す
+    e.go(Step::Shape);
+    e.run(Cmd::Trace, 0);
     e.go(Step::Output);
     assert!(!e.job().blocked());
     let files = e.export_to(&dir.join("型紙 ①.dxf")).unwrap();
@@ -153,6 +157,7 @@ fn 画像も部品も線も点も_消して元に戻せる() {
         e.run(Cmd::Undo, 0);
         assert_eq!(json(e), before, "{what} が元に戻らない");
     };
+    e.go(Step::Arrange);
     e.select(p, false);
     e.run(Cmd::Delete, 0);
     check(&mut e, "部品");
@@ -160,6 +165,7 @@ fn 画像も部品も線も点も_消して元に戻せる() {
     e.run(Cmd::DeleteSource, s as i32);
     assert!(e.doc.sources.is_empty());
     check(&mut e, "画像");
+    e.go(Step::Shape);
     e.pick(Tool::Lines);
     e.run(Cmd::Fit, 0);
     let edge = at(&e, p, 80.0, 300.0);
@@ -370,6 +376,7 @@ fn 画像だけの縮尺は_全体を変えても残り_数を知らせる() {
     e.measure = vec![at(&e, a, 80.0, 90.0), at(&e, a, 480.0, 90.0)];
     e.set(Field::Measure, 0, "100");
     e.run(Cmd::MeasureSource, 0);
+    e.run(Cmd::TraceAll, 0);
     let w = |e: &Editor, id| e.doc.size(e.doc.part(id).unwrap()).unwrap().0;
     let wide = 720.0 / 4.0; // 四角の左端から円の右端まで
     assert!((w(&e, a) - wide).abs() < 0.2, "{}", w(&e, a));
@@ -383,12 +390,14 @@ fn 画像だけの縮尺は_全体を変えても残り_数を知らせる() {
     );
     e.set(Field::Measure, 0, "50");
     e.run(Cmd::MeasureSource, 0);
+    e.run(Cmd::TraceAll, 0);
     assert!((w(&e, a) - wide / 2.0).abs() < 0.1);
     e.measure = vec![at(&e, b, 80.0, 90.0), at(&e, b, 480.0, 90.0)];
     e.set(Field::Measure, 0, "200");
     e.run(Cmd::MeasureAll, 0);
-    assert!((w(&e, a) - wide / 2.0).abs() < 0.1 && (w(&e, b) - wide * 2.0).abs() < 0.4);
     assert!(e.message.contains("1 個は変えていません"), "{}", e.message);
+    e.run(Cmd::TraceAll, 0);
+    assert!((w(&e, a) - wide / 2.0).abs() < 0.1 && (w(&e, b) - wide * 2.0).abs() < 0.4);
 }
 
 #[test]
@@ -566,9 +575,10 @@ fn 貼り付けと保存と再開() {
     let mut e = editor();
     e.paste(pic.w(), pic.h(), pic.px().as_flattened()).unwrap();
     assert!(e.image().unwrap().lens.is_none() && !e.image().unwrap().shot.is_known());
+    e.go(Step::Arrange);
+    e.set(Field::Width, 0, "180");
     e.go(Step::Shape);
     e.run(Cmd::Trace, 0);
-    e.set(Field::Width, 0, "180");
     assert!(e.dirty());
     let f = folder("作業").join("作業 髙.katagami");
     e.save_to(&f).unwrap();
@@ -702,9 +712,13 @@ fn 広げた角はとがらせられ_縦横比を外すと片方だけ変わり_
     let (mut e, p) = ready();
     let (w, h) = size(&mut e, p);
     e.run(Cmd::Lock, 0);
-    e.set(Field::Width, 0, &(w * 2.0).to_string());
+    // 画像の部品の幅は、線ではなく画像の範囲で決める
+    let frame = e.doc.frame_size(e.doc.part(p).unwrap()).unwrap().0;
+    e.set(Field::Width, 0, &(frame * 2.0).to_string());
+    e.run(Cmd::Trace, 0);
     near(size(&mut e, p), (w * 2.0, h), 0.02);
     e.run(Cmd::FollowGlobal, 0);
+    e.run(Cmd::Trace, 0);
     near(size(&mut e, p), (w, h), 0.02);
 }
 
@@ -717,9 +731,9 @@ fn 滑らかにしても_決めた幅より動かない() {
         q.len() < 200.0 + 1.5 * (q.angle() * 60.0).sin()
     });
     open(&mut e, "波.png", bytes);
+    e.set(Field::Width, 0, "100");
     e.go(Step::Shape);
     e.run(Cmd::Trace, 0);
-    e.set(Field::Width, 0, "100");
     let before = e.doc.part(e.parts[0]).unwrap().lines[0].path.clone();
     e.set(Field::Smooth, 0, "1");
     e.run(Cmd::Smooth, 0);
@@ -1007,8 +1021,8 @@ fn 出力の画面では_ドラッグしても部品は動かない() {
     assert!(e.parts.is_empty());
     click(&mut e, a);
     assert_eq!(e.parts.len(), 1);
-    // 手順 4 に戻れば、今までどおり動く
-    e.go(Step::Shape);
+    // 手順 3 に戻れば、今までどおり動く
+    e.go(Step::Arrange);
     let a = at(&e, p, 250.0, 250.0);
     drag(&mut e, a, a + pt(40.0, 30.0));
     assert_ne!(json(&e), before);
@@ -1050,8 +1064,8 @@ fn 出力の画面では_キーと命令で部品は変わらない() {
     // 選択は使える
     e.run(Cmd::SelectAll, 0);
     assert!(!e.alert && !e.parts.is_empty());
-    // 手順 4 に戻れば、今までどおり変えられる
-    e.go(Step::Shape);
+    // 手順 3 に戻れば、今までどおり変えられる
+    e.go(Step::Arrange);
     e.nudge(pt(10.0, 0.0));
     assert!(!e.alert, "{}", e.message);
     assert_ne!(json(&e), before);
@@ -1083,6 +1097,8 @@ fn printed() -> Editor {
     e.set(Field::ShapeW, 0, "400");
     e.set(Field::ShapeH, 0, "300");
     e.run(Cmd::PutRect, 0);
+    // A4 と A3 の並びを見る
+    e.doc.print.kind = katagami_core::print::Paper::Auto;
     e.go(Step::Output);
     e.run(Cmd::OutPdf, 0);
     assert!(!e.alert, "{}", e.message);
@@ -1213,7 +1229,7 @@ fn 紙を足すと_刷り漏れの所に置く() {
 fn 設定を変えると並べ直し_手で動かした後は並べ直さない() {
     let mut e = printed();
     let first = e.doc.print.sheets.clone();
-    e.run(Cmd::PrintKind, 1);
+    e.run(Cmd::PrintKind, 2);
     let a4 = e.doc.print.sheets.clone();
     assert!(a4 != first && a4.iter().all(|s| s.paper.0.max(s.paper.1) == 297.0));
     // 並べ直しは、元に戻すの段を増やさない
@@ -1224,7 +1240,7 @@ fn 設定を変えると並べ直し_手で動かした後は並べ直さない(
     e.sheet = Some(0);
     e.nudge(pt(5.0, 0.0));
     let hand = e.doc.print.sheets.clone();
-    e.run(Cmd::PrintKind, 2);
+    e.run(Cmd::PrintKind, 3);
     assert_eq!(e.doc.print.sheets, hand);
     assert!(
         e.message.starts_with("紙を手で動かしています"),
@@ -1722,7 +1738,7 @@ fn 登録した大きさは_開き直しても初期値に戻しても残り_pdf
     assert!(again.paper_choices().contains(&"250 × 350 mm".to_string()));
     // PDF の紙の種類にも出る
     e.run(Cmd::OutPdf, 0);
-    e.run(Cmd::PrintKind, 4);
+    e.run(Cmd::PrintKind, 5);
     assert_eq!(
         e.doc.print.kind,
         katagami_core::print::Paper::Custom(250.0, 350.0)
@@ -1793,6 +1809,7 @@ fn 回転と反転と縦横別の寸法を持つ部品は_パターンと貼り�
     e.run(Cmd::Lock, 0);
     e.set(Field::Width, 0, "130");
     e.set(Field::Height, 0, "70");
+    e.run(Cmd::Trace, 0);
     e.run(Cmd::FlipX, 0);
     e.set(Field::Rot, 0, "20");
     let size = |e: &Editor, id: Id| {
@@ -2070,11 +2087,18 @@ fn 写真_2_枚から保存まで通して_寸法と作業が保たれる() {
     let part = e.parts[0];
     assert_ne!(part, whole);
 
-    // 外形を取って、寸法を決める
+    // 型紙の上の辺の 2 点で寸法を決めて、外形を取る。位置は一度認識して調べる
+    e.run(Cmd::Trace, 0);
+    let b = e.doc.outline_box(e.doc.part(part).unwrap()).unwrap();
+    e.measure = vec![
+        at(&e, part, b.min.x, b.min.y),
+        at(&e, part, b.max.x, b.min.y),
+    ];
+    e.set(Field::Measure, 0, "600");
+    e.run(Cmd::MeasurePart, 0);
+    assert!(e.doc.part(part).unwrap().lines.is_empty(), "{}", e.message);
     e.go(Step::Shape);
     e.run(Cmd::Trace, 0);
-    assert!(near(size(&e, part), 100.0), "{:?}", size(&e, part));
-    e.set(Field::Width, 0, "600");
     assert!(near(size(&e, part), 600.0), "{:?}", size(&e, part));
 
     // 角を足して、消す
@@ -2281,7 +2305,7 @@ fn 出力の初期値は_新しい作業の_pdf_と_dxf_に効く() {
     e.run(Cmd::OnlySelected, 0);
     e.run(Cmd::KeepDxf, 0);
     e.run(Cmd::OutPdf, 0);
-    e.run(Cmd::PrintKind, 2);
+    e.run(Cmd::PrintKind, 3);
     e.set(Field::PrintMargin, 0, "7");
     e.run(Cmd::PrintCross, 0);
     e.run(Cmd::KeepPdf, 0);
@@ -2801,4 +2825,739 @@ fn 部品の設定がない作業は_認識の画面を通しても_画像の塗
     let img = doc.source(source).unwrap().image.as_ref().unwrap();
     assert_eq!(img.bin.strokes.len(), 1);
     assert_eq!(doc.part(p).unwrap().lines, e.doc.part(p).unwrap().lines);
+}
+
+fn lines(e: &Editor, id: Id) -> usize {
+    e.doc.part(id).unwrap().lines.len()
+}
+/// 空いた所に四角の枠を書いて、線だけの部品を作る。
+fn frame(e: &mut Editor) -> Id {
+    e.go(Step::Shape);
+    e.pick(Tool::Rect);
+    drag(e, pt(700.0, 300.0), pt(800.0, 400.0));
+    e.pick(Tool::Select);
+    e.parts[0]
+}
+/// 画像の部品の上に四角を書く (手で書いた線)。
+fn draw_on(e: &mut Editor, part: Id) {
+    e.go(Step::Shape);
+    e.pick(Tool::Rect);
+    let (a, b) = (at(e, part, 100.0, 500.0), at(e, part, 200.0, 560.0));
+    let n = lines(e, part);
+    drag(e, a, b);
+    assert_eq!(lines(e, part), n + 1, "{}", e.message);
+    e.pick(Tool::Select);
+}
+const ERASED: &str =
+    "大きさを変えたので、1 個の部品のカット線を消しました。「カット線」で作り直してください。";
+
+#[test]
+fn 幅や高さを変えると_画像の部品の線は手書きも消え_元に戻す_1_回で両方戻る() {
+    for field in [Field::Width, Field::Height] {
+        let (mut e, p) = ready();
+        draw_on(&mut e, p);
+        e.go(Step::Arrange);
+        e.select(p, false);
+        e.pick(Tool::Lines);
+        e.run(Cmd::SelectAll, 0);
+        e.pick(Tool::Select);
+        assert!(!e.lines.is_empty());
+        let before = json(&e);
+        e.set(field, 0, "500");
+        assert_eq!(lines(&e, p), 0);
+        assert!(e.lines.is_empty() && e.points.is_empty());
+        assert!(e.message.contains(ERASED) && !e.alert, "{}", e.message);
+        e.run(Cmd::Undo, 0);
+        assert_eq!(json(&e), before);
+    }
+}
+
+#[test]
+fn 二点で縮尺を変えると_変わった画像の部品の線だけ消える() {
+    for cmd in [Cmd::MeasureAll, Cmd::MeasureSource, Cmd::MeasurePart] {
+        let (mut e, p) = ready();
+        e.go(Step::Arrange);
+        let q = open(&mut e, "別.png", card());
+        e.go(Step::Shape);
+        e.run(Cmd::Trace, 0);
+        let f = frame(&mut e);
+        e.go(Step::Arrange);
+        e.select(p, false);
+        // 別の画像も全体の縮尺に従うので、「全体」では両方消える
+        let other = lines(&e, q);
+        e.measure = vec![at(&e, p, 80.0, 90.0), at(&e, p, 480.0, 90.0)];
+        e.set(Field::Measure, 0, "200");
+        e.run(cmd, 0);
+        assert_eq!(lines(&e, p), 0, "{cmd:?} {}", e.message);
+        let all = cmd == Cmd::MeasureAll;
+        assert_eq!(lines(&e, q), if all { 0 } else { other }, "{cmd:?}");
+        assert_eq!(lines(&e, f), 1, "線だけの部品は残す");
+        let n = if all { 2 } else { 1 };
+        let want = ERASED.replace("1 個", &format!("{n} 個"));
+        assert!(e.message.contains(&want), "{}", e.message);
+    }
+}
+
+#[test]
+fn 全体の縮尺に戻すと_縮尺が変わる部品の線は消える() {
+    let (mut e, p) = ready();
+    e.go(Step::Arrange);
+    e.set(Field::Width, 0, "500");
+    draw_on(&mut e, p);
+    e.go(Step::Arrange);
+    e.run(Cmd::FollowGlobal, 0);
+    assert_eq!(lines(&e, p), 0);
+    assert!(e.message.contains(ERASED), "{}", e.message);
+}
+
+#[test]
+fn 線のある画像に幅を入れると_線が消えた後も_入れた値のまま() {
+    let (mut e, p) = ready();
+    e.go(Step::Arrange);
+    e.set(Field::Width, 0, "200");
+    assert_eq!(lines(&e, p), 0);
+    assert_eq!(crate::state::state(&mut e).width, "200");
+}
+
+#[test]
+fn 縮尺が変わらない操作では_線を消さない() {
+    let (mut e, p) = ready();
+    let n = lines(&e, p);
+    e.go(Step::Arrange);
+    let w = e.doc.frame_size(e.doc.part(p).unwrap()).unwrap().0;
+    e.set(Field::Width, 0, &input::show(w));
+    assert_eq!(lines(&e, p), n);
+    // 個別の寸法が全体と同じなら、戻しても変わらない
+    e.run(Cmd::FollowGlobal, 0);
+    assert_eq!(lines(&e, p), n);
+    // 同じ 2 点に、同じ長さをもう一度入れる
+    e.measure = vec![at(&e, p, 80.0, 90.0), at(&e, p, 480.0, 90.0)];
+    e.set(Field::Measure, 0, "100");
+    e.run(Cmd::MeasureAll, 0);
+    assert_eq!(lines(&e, p), n);
+    e.pick(Tool::Select);
+    let c = at(&e, p, 300.0, 300.0);
+    drag(&mut e, c, c + pt(50.0, -50.0));
+    e.nudge(pt(1.0, 0.0));
+    for cmd in [Cmd::TurnRight, Cmd::FlipX, Cmd::FlipY, Cmd::Duplicate] {
+        e.run(cmd, 0);
+    }
+    assert_eq!(lines(&e, p), n);
+    assert_eq!(lines(&e, e.parts[0]), n);
+    assert!(!e.message.contains("カット線を消しました"), "{}", e.message);
+}
+
+#[test]
+fn カット線の画面では_画像のある部品を動かせず_線だけの部品は動く() {
+    let (mut e, p) = ready();
+    let f = frame(&mut e);
+    let pos = |e: &Editor, id| e.doc.part(id).unwrap().pos;
+    let (p0, f0) = (pos(&e, p), pos(&e, f));
+    // 選べるが、つまみは出ず、引いても矢印キーでも動かない
+    let c = at(&e, p, 300.0, 300.0);
+    drag(&mut e, c, c + pt(100.0, -100.0));
+    assert_eq!((e.parts.clone(), pos(&e, p)), (vec![p], p0));
+    assert!(e.handle().is_none());
+    let undo = e.undo.len();
+    e.nudge(pt(1.0, 0.0));
+    assert_eq!((pos(&e, p), e.undo.len()), (p0, undo));
+    // 混じって選んだときは、線だけの部品が動く
+    e.parts = vec![p, f];
+    e.nudge(pt(1.0, 0.0));
+    assert_eq!((pos(&e, p), pos(&e, f)), (p0, f0 + pt(1.0, 0.0)));
+    let c = at(&e, p, 300.0, 300.0);
+    drag(&mut e, c, c + pt(100.0, -100.0));
+    assert_eq!(pos(&e, p), p0);
+    assert!(pos(&e, f).dist(f0 + pt(101.0, -100.0)) < 1e-6);
+    e.select(f, false);
+    assert!(e.handle().is_some(), "線だけの部品は回せる");
+}
+
+#[test]
+fn カット線の画面の_delete_は_画像のある部品を消さない() {
+    let (mut e, p) = ready();
+    let f = frame(&mut e);
+    // 書いた直後は線を選んでいるので、部品を選び直す
+    e.select(p, false);
+    e.run(Cmd::Delete, 0);
+    assert!(e.doc.part(p).is_some());
+    assert_eq!(e.message, "部品を消すのは「切り抜き・配置」でできます。");
+    // 線を選んでいれば、線が消える
+    e.pick(Tool::Lines);
+    e.run(Cmd::SelectAll, 0);
+    e.pick(Tool::Select);
+    e.run(Cmd::Delete, 0);
+    assert!(e.doc.part(p).is_some(), "{}", e.message);
+    assert_eq!(lines(&e, p), 0);
+    // 混じって選んだときは、線だけの部品が消える
+    e.parts = vec![p, f];
+    e.lines.clear();
+    e.run(Cmd::Delete, 0);
+    assert!(e.doc.part(p).is_some() && e.doc.part(f).is_none());
+    assert!(e.message.contains("「切り抜き・配置」"), "{}", e.message);
+    e.go(Step::Arrange);
+    e.parts = vec![p];
+    e.run(Cmd::Delete, 0);
+    assert!(e.doc.part(p).is_none());
+}
+
+// ---- 線を動かす・大きさを変える・まとめて消す ----
+
+/// 縦横 `w`×`h` mm の四角を置いた、手順 4 の作業。周りに余白を取って表示する。
+fn boxed(w: &str, h: &str) -> (Editor, Id) {
+    let mut e = editor();
+    e.go(Step::Shape);
+    e.set(Field::ShapeW, 0, w);
+    e.set(Field::ShapeH, 0, h);
+    e.run(Cmd::PutRect, 0);
+    let p = e.parts[0];
+    let r = span(&e, p);
+    e.sheet_view = View::fit(e.size, r.grow(100.0));
+    e.auto_fit = false;
+    (e, p)
+}
+/// 部品の線の範囲 (シートの上)。
+fn span(e: &Editor, part: Id) -> Rect {
+    e.doc.bounds(e.doc.part(part).unwrap()).unwrap()
+}
+fn near_rect(a: Rect, b: Rect) {
+    assert!(
+        a.min.dist(b.min) < 1e-6 && a.max.dist(b.max) < 1e-6,
+        "{a:?} {b:?}"
+    );
+}
+fn drag_shift(e: &mut Editor, a: Pt, b: Pt) {
+    let v = e.view();
+    e.down(v.to_screen(a), Button::Left, Mods::default());
+    e.moved(v.to_screen(b), true);
+    e.up(v.to_screen(b));
+    e.last_down = None;
+}
+fn knob(e: &Editor, hx: i8, hy: i8) -> Pt {
+    let b = e.line_box().expect("枠");
+    b.handles()
+        .find(|h| (h.0, h.1) == (hx, hy))
+        .expect("つまみ")
+        .2
+}
+
+#[test]
+fn 書いた直後は線を選んでいて_そのまま線か枠の内側を引いて動かせる() {
+    let (mut e, p) = boxed("100", "60");
+    assert_eq!((e.tool, e.lines.len()), (Tool::Lines, 1));
+    let r = span(&e, p);
+    let undo = e.undo.len();
+    let a = pt(r.min.x, r.min.y + 15.0);
+    drag(&mut e, a, a + pt(20.0, 10.0));
+    let by = pt(20.0, 10.0);
+    near_rect(span(&e, p), Rect::new(r.min + by, r.max + by));
+    assert_eq!(e.undo.len(), undo + 1);
+    e.run(Cmd::Undo, 0);
+    near_rect(span(&e, p), r);
+    drag(&mut e, r.center(), r.center() + by);
+    near_rect(span(&e, p), Rect::new(r.min + by, r.max + by));
+    // ドラッグで書いた四角も同じ
+    e.pick(Tool::Rect);
+    drag(&mut e, pt(700.0, 300.0), pt(800.0, 400.0));
+    assert_eq!((e.tool, e.lines.len()), (Tool::Lines, 1));
+}
+
+#[test]
+fn 四隅のつまみは反対の角を残し_shift_で縦横比を保つ() {
+    let (mut e, p) = boxed("100", "60");
+    let r = span(&e, p);
+    let undo = e.undo.len();
+    drag(&mut e, r.max, r.max + pt(50.0, 20.0));
+    near_rect(span(&e, p), Rect::new(r.min, r.max + pt(50.0, 20.0)));
+    assert_eq!(e.undo.len(), undo + 1);
+    e.run(Cmd::Undo, 0);
+    near_rect(span(&e, p), r);
+    drag(&mut e, r.min, r.min - pt(20.0, 10.0));
+    near_rect(span(&e, p), Rect::new(r.min - pt(20.0, 10.0), r.max));
+    e.run(Cmd::Undo, 0);
+    drag_shift(&mut e, r.max, r.max + pt(100.0, 5.0));
+    near_rect(span(&e, p), Rect::new(r.min, r.min + pt(200.0, 120.0)));
+}
+
+#[test]
+fn 辺のつまみは片方向だけで_1_mm_より小さくも裏返りもしない() {
+    let (mut e, p) = boxed("100", "60");
+    let r = span(&e, p);
+    let right = pt(r.max.x, r.center().y);
+    drag(&mut e, right, right + pt(30.0, 30.0));
+    near_rect(span(&e, p), Rect::new(r.min, r.max + pt(30.0, 0.0)));
+    let right = right + pt(30.0, 0.0);
+    drag(&mut e, right, right - pt(500.0, 0.0));
+    near_rect(span(&e, p), Rect::new(r.min, pt(r.min.x + 1.0, r.max.y)));
+}
+
+#[test]
+fn 回した部品と裏返した部品でも_見たとおりに大きさが変わる() {
+    let (mut e, p) = boxed("100", "60");
+    e.run(Cmd::TurnRight, 0);
+    let r = span(&e, p);
+    assert!((r.w() - 60.0).abs() < 1e-6, "{r:?}");
+    drag(&mut e, r.max, r.max + pt(30.0, 40.0));
+    near_rect(span(&e, p), Rect::new(r.min, r.max + pt(30.0, 40.0)));
+
+    let (mut e, p) = boxed("100", "60");
+    e.set(Field::Rot, 0, "30");
+    e.run(Cmd::FlipX, 0);
+    let _ = p;
+    let (still, grab) = (knob(&e, -1, -1), knob(&e, 1, 1));
+    // 枠の向きに沿って、幅を 50 mm 足す
+    let along = (knob(&e, 1, 0) - knob(&e, -1, 0)).unit();
+    drag(&mut e, grab, grab + along * 50.0);
+    assert!(knob(&e, -1, -1).dist(still) < 1e-6);
+    assert!((knob(&e, 1, 0).dist(knob(&e, -1, 0)) - 150.0).abs() < 1e-6);
+    assert!((knob(&e, 0, 1).dist(knob(&e, 0, -1)) - 60.0).abs() < 1e-6);
+}
+
+#[test]
+fn 円を片方向に伸ばすと_その向きだけ大きくなる() {
+    let mut e = editor();
+    e.go(Step::Shape);
+    e.set(Field::ShapeD, 0, "80");
+    e.run(Cmd::PutCircle, 0);
+    let p = e.parts[0];
+    let r = span(&e, p);
+    e.sheet_view = View::fit(e.size, r.grow(100.0));
+    let right = pt(r.max.x, r.center().y);
+    drag(&mut e, right, right + pt(40.0, 0.0));
+    let now = span(&e, p);
+    assert!((now.w() - 120.0).abs() < 0.01, "{now:?}");
+    assert!((now.h() - 80.0).abs() < 0.01, "{now:?}");
+}
+
+#[test]
+fn 小さい枠は_真ん中を引くと動く() {
+    let (mut e, p) = boxed("4", "4");
+    let r = span(&e, p);
+    drag(&mut e, r.center(), r.center() + pt(30.0, 0.0));
+    near_rect(
+        span(&e, p),
+        Rect::new(r.min + pt(30.0, 0.0), r.max + pt(30.0, 0.0)),
+    );
+}
+
+#[test]
+fn 枠の内側の別の線は_選ぶのが先で_選んだ線はまとめて動く() {
+    let (mut e, p) = boxed("100", "60");
+    let outer = e.lines[0];
+    let r = span(&e, p);
+    e.pick(Tool::Rect);
+    drag(&mut e, r.min + pt(20.0, 15.0), r.min + pt(70.0, 45.0));
+    let inner = e.lines[0];
+    let shape = |e: &Editor, l| e.doc.part(p).unwrap().line(l).unwrap().path.clone();
+    let (o0, i0) = (shape(&e, outer), shape(&e, inner));
+    e.lines = vec![outer];
+    let on_inner = r.min + pt(20.0, 25.0);
+    drag(&mut e, on_inner, on_inner + pt(5.0, 0.0));
+    assert_eq!(e.lines, [inner]);
+    assert_eq!(shape(&e, outer), o0);
+    assert_ne!(shape(&e, inner), i0);
+    e.run(Cmd::Undo, 0);
+    // 2 本選んで、片方の線を引くと両方動く。動かさずに離せば、その 1 本だけ
+    e.run(Cmd::SelectAll, 0);
+    let on_outer = pt(r.min.x, r.min.y + 15.0);
+    drag(&mut e, on_outer, on_outer + pt(9.0, 0.0));
+    assert_eq!(e.lines.len(), 2);
+    assert_ne!(shape(&e, outer), o0);
+    assert_ne!(shape(&e, inner), i0);
+    click(&mut e, on_outer + pt(9.0, 0.0));
+    assert_eq!(e.lines, [outer]);
+}
+
+#[test]
+fn 矢印キーは_選んだ線を動かし_部品は動かさない() {
+    let (mut e, p) = ready();
+    e.lines = vec![e.doc.part(p).unwrap().lines[0].id];
+    let pos = e.doc.part(p).unwrap().pos;
+    let at0 = |e: &Editor| {
+        let m = e.doc.to_sheet(e.doc.part(p).unwrap());
+        m.apply(e.doc.part(p).unwrap().lines[0].path.v[0].p)
+    };
+    let from = at0(&e);
+    e.nudge(pt(10.0, 0.0));
+    assert!(at0(&e).dist(from + pt(10.0, 0.0)) < 1e-6);
+    assert_eq!(e.doc.part(p).unwrap().pos, pos);
+    e.run(Cmd::Undo, 0);
+    assert!(at0(&e).dist(from) < 1e-6);
+}
+
+#[test]
+fn 手順_4_は線を選ぶ道具で始まり_画像のクリックで部品を選べる() {
+    let (mut e, p) = ready();
+    assert_eq!(e.tool, Tool::Lines);
+    e.parts.clear();
+    let c = at(&e, p, 300.0, 300.0);
+    click(&mut e, c);
+    assert_eq!((e.parts.clone(), e.lines.len()), (vec![p], 0));
+    click(&mut e, pt(1400.0, 100.0));
+    assert!(e.parts.is_empty());
+}
+
+#[test]
+fn 大きさを変えている間は_縮尺があれば幅と高さが分かる() {
+    let (mut e, p) = boxed("100", "60");
+    let r = span(&e, p);
+    let v = e.view();
+    e.down(v.to_screen(r.max), Button::Left, Mods::default());
+    assert_eq!(e.sizing(), None);
+    e.moved(v.to_screen(r.max + pt(20.0, 0.0)), false);
+    let (w, h) = e.sizing().expect("大きさ");
+    assert!(
+        (w - 120.0).abs() < 1e-6 && (h - 60.0).abs() < 1e-6,
+        "{w} {h}"
+    );
+    e.up(v.to_screen(r.max + pt(20.0, 0.0)));
+    assert_eq!(e.sizing(), None);
+    // 縮尺が決まっていない画像の線では出さない
+    let mut e = editor();
+    let p = open(&mut e, "型紙.png", card());
+    draw_on(&mut e, p);
+    e.pick(Tool::Lines);
+    let grab = knob(&e, 1, 1);
+    let v = e.view();
+    e.down(v.to_screen(grab), Button::Left, Mods::default());
+    e.moved(v.to_screen(grab + pt(40.0, 40.0)), false);
+    assert!(e.dragging());
+    assert_eq!(e.sizing(), None);
+}
+
+/// 画像の部品 (外形の四角と円) と、線だけの部品 (四角)。
+fn two_kinds() -> (Editor, Id, Id) {
+    let (mut e, p) = ready();
+    let f = frame(&mut e);
+    e.pick(Tool::Sweep);
+    (e, p, f)
+}
+
+#[test]
+fn 囲んで消すは_掛かる線だけを消し_画像は残る() {
+    let (mut e, p, f) = two_kinds();
+    let before = json(&e);
+    let undo = e.undo.len();
+    // 線に触れない内側、ただのクリック
+    let (a, b) = (at(&e, p, 250.0, 250.0), at(&e, p, 300.0, 300.0));
+    drag(&mut e, a, b);
+    let c = at(&e, p, 80.0, 250.0);
+    click(&mut e, c);
+    assert_eq!((json(&e), e.undo.len()), (before.clone(), undo));
+    let (a, b) = (at(&e, p, 40.0, 250.0), at(&e, p, 120.0, 300.0));
+    drag(&mut e, a, b);
+    assert_eq!((lines(&e, p), lines(&e, f)), (1, 1));
+    assert_eq!(e.message, "線を 1 本消しました。");
+    assert_eq!((e.tool, e.undo.len()), (Tool::Sweep, undo + 1));
+    e.run(Cmd::Undo, 0);
+    assert_eq!(json(&e), before);
+}
+
+#[test]
+fn 囲んで消すは_全部の部品から消し_線だけの部品は部品ごと消える() {
+    let (mut e, p, f) = two_kinds();
+    let before = json(&e);
+    let v = e.view();
+    e.down(v.to_screen(pt(-50.0, -50.0)), Button::Left, Mods::default());
+    e.moved(v.to_screen(pt(3000.0, 3000.0)), false);
+    assert_eq!(e.swept().len(), 3);
+    e.up(v.to_screen(pt(3000.0, 3000.0)));
+    assert_eq!(lines(&e, p), 0);
+    assert!(e.doc.part(f).is_none());
+    assert!(e.doc.picture(e.doc.part(p).unwrap()).is_some());
+    assert_eq!(e.message, "線を 3 本消しました。");
+    e.run(Cmd::Undo, 0);
+    assert_eq!(json(&e), before);
+}
+
+#[test]
+fn カット線をすべて消すは_選んでいる部品か_全部の部品の線を消す() {
+    let (mut e, p, f) = two_kinds();
+    e.pick(Tool::Lines);
+    // 使わない線も消える
+    e.select(p, false);
+    e.lines = vec![e.doc.part(p).unwrap().lines[0].id];
+    e.run(Cmd::LineOff, 0);
+    e.run(Cmd::LinesClear, 0);
+    assert_eq!((lines(&e, p), lines(&e, f)), (0, 1));
+    assert!(e.message.contains("「元に戻す」"), "{}", e.message);
+    e.run(Cmd::Undo, 0);
+    assert_eq!(lines(&e, p), 2);
+    e.parts.clear();
+    e.run(Cmd::LinesClear, 0);
+    assert_eq!(lines(&e, p), 0);
+    assert!(e.doc.part(p).is_some() && e.doc.part(f).is_none());
+    let undo = e.undo.len();
+    e.run(Cmd::LinesClear, 0);
+    assert_eq!(e.message, "消す線がありません。");
+    assert_eq!(e.undo.len(), undo);
+}
+
+// ---- PDF の線の取り込み ----
+
+/// `body` を中身にした 1 ページの PDF。
+fn pdf_of(body: &str) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 300] /Contents 4 0 R >>".into(),
+        format!(
+            "<< /Length {} >>\nstream\n{body}\nendstream",
+            body.len() + 1
+        ),
+    ];
+    let mut out = String::from("%PDF-1.7\n");
+    let mut at = vec![];
+    for (i, o) in objects.iter().enumerate() {
+        at.push(out.len());
+        out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+    }
+    let x = out.len();
+    out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    at.iter()
+        .for_each(|a| out += &format!("{a:010} 00000 n \n"));
+    out += &format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n",
+        objects.len() + 1
+    );
+    out.into_bytes()
+}
+/// 二重の四角、開いた線、離れた所の破線の四角。
+const DOUBLE: &str =
+    "50 50 200 150 re S 80 80 50 50 re S 20 20 m 390 20 l S [4 4] 0 d 300 100 80 60 re S";
+
+fn take_lines(e: &mut Editor, body: &str) -> usize {
+    e.import_bytes("図面.pdf", pdf_of(body)).unwrap();
+    e.run(Cmd::PdfLines, 0);
+    assert_eq!(e.dialog, Dialog::None, "{}", e.message);
+    e.part().expect("部品").lines.len()
+}
+
+#[test]
+fn pdf_の線は_既定ではいちばん外の閉じた実線だけを取り込む() {
+    let mut e = editor();
+    assert_eq!(take_lines(&mut e, DOUBLE), 1);
+    assert_eq!(
+        e.message,
+        "中の線など 3 本は取り込みませんでした。要るときは「中の線も取り込む」を付けて開き直してください。"
+    );
+    assert!(e.part().unwrap().lines[0].on);
+    e.run(Cmd::PdfInner, 0);
+    assert_eq!(take_lines(&mut e, DOUBLE), 4);
+    // 起動の間は覚えている
+    assert_eq!(take_lines(&mut e, DOUBLE), 4);
+    e.run(Cmd::PdfInner, 0);
+    assert_eq!(take_lines(&mut e, DOUBLE), 1);
+}
+
+#[test]
+fn 閉じた線のない_pdf_は_全部取り込んで知らせる() {
+    let mut e = editor();
+    assert_eq!(
+        take_lines(&mut e, "20 20 m 390 20 l S 20 80 m 390 80 l S"),
+        2
+    );
+    assert_eq!(
+        e.message,
+        "閉じた外形がないので、線を全部（2 本）取り込みました。"
+    );
+}
+
+/// 既定のロール紙のまま開いた、400 × 300 mm の四角。
+fn rolled() -> Editor {
+    let mut e = editor();
+    e.set(Field::ShapeW, 0, "400");
+    e.set(Field::ShapeH, 0, "300");
+    e.run(Cmd::PutRect, 0);
+    e.go(Step::Output);
+    e.run(Cmd::OutPdf, 0);
+    assert!(!e.alert, "{}", e.message);
+    e
+}
+
+#[test]
+fn 線のない画像も_そのまま_pdf_に保存できる() {
+    use katagami_core::print::{Paper, Shown};
+    let dir = folder("線なし");
+    let mut e = editor();
+    open(&mut e, "型紙.png", card());
+    e.go(Step::Arrange);
+    e.set(Field::Width, 0, "450");
+    e.go(Step::Output);
+    // DXF は今まで通り、カット線が要る
+    assert!(crate::state::state(&mut e).hint.contains("カット線を作る"));
+    e.run(Cmd::OutPdf, 0);
+    assert_eq!(
+        (e.doc.print.kind, e.doc.print.picture),
+        (Paper::Roll(850.0), Shown::Original)
+    );
+    assert!(!e.print_view().blocked(), "{:?}", e.print_view().issues);
+    let s = crate::state::state(&mut e);
+    assert!(!s.hint.contains("カット線を作る"), "{}", s.hint);
+    let summary = s.print_summary.as_str();
+    assert!(
+        summary.starts_with("1 枚: ロール 850 × ") && summary.ends_with(" mm"),
+        "{summary}"
+    );
+    let file = dir.join("型紙.pdf");
+    e.save_pdf(&file).unwrap();
+    let page = &katagami_core::pdf::pages(&std::fs::read(&file).unwrap()).unwrap()[0];
+    assert!((page.w_mm - 850.0).abs() < 0.01 && !page.images.is_empty());
+}
+
+#[test]
+fn 刷る物の_3_つの選択は_まとめて変わり_今の設定を示す() {
+    use katagami_core::print::Shown;
+    let mut e = rolled();
+    let now = |e: &mut Editor| {
+        let p = &e.doc.print;
+        let v = (p.picture, p.outline, p.cut, p.label);
+        (v, crate::state::state(e).print_preset)
+    };
+    assert_eq!(now(&mut e), ((Shown::Original, false, true, true), 0));
+    e.run(Cmd::PrintPreset, 1);
+    assert_eq!(now(&mut e), ((Shown::Original, false, false, true), 1));
+    e.run(Cmd::PrintPreset, 2);
+    assert_eq!(now(&mut e), ((Shown::None, false, true, true), 2));
+    e.run(Cmd::PrintOutline, 0);
+    assert_eq!(now(&mut e), ((Shown::None, true, true, true), -1));
+    e.run(Cmd::PrintPreset, 0);
+    assert_eq!(now(&mut e), ((Shown::Original, false, true, true), 0));
+    e.run(Cmd::Undo, 0);
+    assert_eq!(now(&mut e), ((Shown::None, true, true, true), -1));
+}
+
+#[test]
+fn 足した紙と_a4_a3_のボタンは_横向きになる() {
+    let mut e = printed();
+    e.sheet = Some(0);
+    let paper = |e: &Editor| e.doc.print.sheets[e.sheet.unwrap()].paper;
+    for (cmd, want) in [
+        (Cmd::SheetA4, (297.0, 210.0)),
+        (Cmd::SheetA3, (420.0, 297.0)),
+    ] {
+        e.run(cmd, 0);
+        assert_eq!(paper(&e), want);
+        e.run(Cmd::SheetTurn, 0);
+        assert_eq!(paper(&e), (want.1, want.0));
+        e.run(cmd, 0);
+        assert_eq!(paper(&e), want);
+    }
+    // 縦の紙しかなくても、足す紙は横
+    for (kind, want) in [(2, (297.0, 210.0)), (3, (420.0, 297.0))] {
+        let mut e = printed();
+        e.run(Cmd::PrintKind, kind);
+        e.sheet = Some(0);
+        e.doc.print.sheets = vec![katagami_core::print::Sheet {
+            at: pt(0.0, 0.0),
+            paper: (want.1, want.0),
+        }];
+        e.doc.print.moved = true;
+        e.run(Cmd::SheetAdd, 0);
+        assert_eq!(paper(&e), want, "{}", e.message);
+    }
+}
+
+#[test]
+fn ロール紙を足すと_今ある紙と同じ長さと向きになる() {
+    let mut e = rolled();
+    let papers = |e: &Editor| {
+        let l = e.doc.print.sheets.iter().map(|s| s.paper);
+        l.collect::<Vec<_>>()
+    };
+    let first = papers(&e)[0];
+    assert_eq!(first.0, 850.0);
+    e.run(Cmd::SheetAdd, 0);
+    assert_eq!(papers(&e), [first, first]);
+    e.sheet = Some(1);
+    e.run(Cmd::SheetTurn, 0);
+    e.run(Cmd::SheetAdd, 0);
+    assert_eq!(papers(&e)[2], (first.1, first.0));
+    let summary = crate::state::state(&mut e).print_summary;
+    assert!(summary.contains("ロール 850 × "), "{summary}");
+    // 紙がなければ、中身に合わせる
+    for _ in 0..3 {
+        e.sheet = Some(0);
+        e.run(Cmd::Delete, 0);
+    }
+    e.run(Cmd::SheetAdd, 0);
+    assert_eq!(papers(&e), [first], "{}", e.message);
+    assert!(e.print_view().missing.is_empty());
+    assert!(e.print_view().issues.is_empty());
+}
+
+#[test]
+fn ロールの幅は_登録して選び_上書きして消せる() {
+    use katagami_core::print::Paper;
+    let mut e = rolled();
+    e.set(Field::RollW, 0, "99");
+    assert!(e.alert && e.message.contains("ロールの幅"), "{}", e.message);
+    assert_eq!(e.doc.print.kind, Paper::Roll(850.0));
+    e.set(Field::RollW, 0, "1100");
+    assert_eq!(e.doc.print.kind, Paper::Roll(1100.0));
+    assert_eq!(e.doc.print.sheets[0].paper.0, 1100.0);
+    let add = |e: &mut Editor, w: &str, name: &str| {
+        e.set(Field::RollW, 0, w);
+        e.set(Field::RollName, 0, name);
+        e.run(Cmd::RollAdd, 0);
+    };
+    add(&mut e, "1100", "帆布");
+    assert!(!e.alert, "{}", e.message);
+    let s = crate::state::state(&mut e);
+    assert!(s.print_roll && !s.print_custom && s.roll_registered);
+    assert_eq!((s.print_kind, s.roll_w.as_str()), (5, "1100"));
+    add(&mut e, "1000", "");
+    assert_eq!(
+        e.print_kinds()[4..],
+        ["自由な大きさ", "ロール: 帆布（1100 mm）", "ロール: 1000 mm"]
+    );
+    assert_eq!(e.print_kinds()[0], "ロール紙");
+    assert!(!e.paper_choices().iter().any(|c| c.contains("ロール")));
+    add(&mut e, "900", "帆布");
+    assert_eq!(e.dialog, Dialog::SizeOverwrite, "{}", e.message);
+    e.run(Cmd::CloseDialog, 0);
+    assert_eq!(e.set.rolls[0].w, 1100.0);
+    add(&mut e, "900", "帆布");
+    e.run(Cmd::SizeOverwrite, 0);
+    assert_eq!((e.set.rolls.len(), e.set.rolls[0].w), (2, 900.0));
+    assert!(e.set.sizes.is_empty());
+
+    let mut new = restart(&e, "ロールの登録");
+    new.run(Cmd::PrintKind, 5);
+    assert_eq!(new.doc.print.kind, Paper::Roll(900.0));
+    assert_eq!((new.print_kind_index(), new.roll_entry()), (5, Some(0)));
+    new.run(Cmd::KeepPdf, 0);
+    let mut new = restart(&new, "ロールの初期値");
+    assert_eq!(new.doc.print.kind, Paper::Roll(900.0));
+    new.run(Cmd::RollRemove, 0);
+    assert_eq!(new.set.rolls.len(), 1, "{}", new.message);
+    assert_eq!(new.roll_entry(), None);
+    new.run(Cmd::RollRemove, 0);
+    assert!(new.alert);
+    // ロール紙を選び直しても、幅は変えない
+    new.run(Cmd::PrintKind, 0);
+    assert_eq!(new.doc.print.kind, Paper::Roll(900.0));
+    new.run(Cmd::PrintKind, 2);
+    new.run(Cmd::PrintKind, 0);
+    assert_eq!(new.doc.print.kind, Paper::Roll(850.0));
+}
+
+#[test]
+fn 画像だけを刷るとき_線だけの部品が抜けることを知らせる() {
+    let (mut e, _) = ready();
+    e.parts.clear();
+    e.run(Cmd::PutRect, 0);
+    e.go(Step::Output);
+    e.run(Cmd::OutPdf, 0);
+    e.run(Cmd::PrintTarget, 1);
+    let told = |e: &mut Editor| {
+        let v = e.print_view();
+        v.issues
+            .iter()
+            .any(|i| i.text.contains("画像のない部品 1 個"))
+    };
+    assert!(!told(&mut e));
+    e.run(Cmd::PrintPreset, 1);
+    assert!(told(&mut e));
+    assert!(!e.print_view().blocked());
 }

@@ -3,6 +3,8 @@
 use crate::{Cmd, Dialog, Field, Out, Step, Tool, update};
 
 mod config;
+mod lines;
+
 mod paper;
 mod pattern;
 mod recognize;
@@ -28,7 +30,7 @@ use std::time::{Duration, Instant};
 
 /// 出力の画面で、部品や線を変えようとしたときの知らせ
 const FIXED: &str =
-    "出力の画面では部品は変わりません。「切り抜き・配置」か「外形・寸法」で直してください。";
+    "出力の画面では部品は変わりません。「切り抜き・配置」か「カット線」で直してください。";
 
 /// 画像・部品・線を変える命令。出力の画面では受け付けない。
 fn changes_shapes(cmd: Cmd) -> bool {
@@ -69,6 +71,7 @@ fn changes_shapes(cmd: Cmd) -> bool {
             | Cmd::LineOn
             | Cmd::LineOff
             | Cmd::LineKind
+            | Cmd::LinesClear
             | Cmd::Straighten
             | Cmd::PatternAdd
             | Cmd::PatternOverwrite
@@ -82,6 +85,12 @@ fn changes_shapes(cmd: Cmd) -> bool {
             | Cmd::Label
             | Cmd::LabelDirection
             | Cmd::LabelOutput
+    )
+}
+
+fn erased_note(parts: usize) -> String {
+    format!(
+        "大きさを変えたので、{parts} 個の部品のカット線を消しました。「カット線」で作り直してください。"
     )
 }
 
@@ -155,6 +164,30 @@ enum Drag {
         from: Pt,
         start: Pt,
         on: bool,
+    },
+    /// 線の移動。`click` は、動かさずに離したときに 1 本だけ選ぶ線
+    Lines {
+        part: Id,
+        from: Pt,
+        start: lines::Held,
+        click: Option<Id>,
+        on: bool,
+    },
+    /// 線の大きさを、つまみで変える。`k` は今の横と縦の倍率
+    Size {
+        part: Id,
+        hx: i8,
+        hy: i8,
+        rect: Rect,
+        off: Pt,
+        start: lines::Held,
+        k: Pt,
+        on: bool,
+    },
+    /// 「囲んで消す」の四角と、掛かっている線
+    Sweep {
+        from: Pt,
+        hit: Arc<Vec<(Id, Id)>>,
     },
 }
 
@@ -262,6 +295,8 @@ pub struct Editor {
     pub others: usize,
     pub left_over: Vec<PathBuf>,
     pub pdf: Option<PdfOpen>,
+    /// PDF の中の線も取り込むか。起動の間だけ覚える
+    pub pdf_inner: bool,
     pub waiting_dxf: Option<(String, Vec<u8>)>,
     pub lens_result: Option<Result<Lens, String>>,
     /// 最新版の確かめ
@@ -362,6 +397,7 @@ impl Editor {
             others: 0,
             left_over: vec![],
             pdf: None,
+            pdf_inner: false,
             waiting_dxf: None,
             lens_result: None,
             update: Default::default(),
@@ -457,9 +493,9 @@ impl Editor {
     }
     /// 作業を書き換える。失敗したら元のままにして、理由を知らせる。
     fn edit<T>(&mut self, f: impl FnOnce(&mut Doc) -> Result<T, String>) -> Option<T> {
+        self.let_go();
         let before = self.doc.clone();
         self.merge = None;
-        self.let_go();
         // 保存できない作業になる操作は、その場で断る。後で保存のときに困らないようにする
         match f(&mut self.doc).and_then(|v| self.doc.check().map(|_| v)) {
             Ok(v) => {
@@ -473,13 +509,53 @@ impl Editor {
             }
         }
     }
+    /// 縮尺を変える操作。線を消したら、その線を選んだままにしない。
+    fn rescale<T>(&mut self, f: impl FnOnce(&mut Doc) -> Result<T, String>) -> Option<(T, usize)> {
+        let done = self.edit(|d| d.rescale(f))?;
+        if done.1 > 0 {
+            self.lines.clear();
+            self.points.clear();
+        }
+        Some(done)
+    }
+    /// 線を消したときは、それを先に知らせる。下の欄は 1 行で、長いと後ろが切れる。
+    fn say_sized(&mut self, erased: usize, done: &str) {
+        if erased > 0 {
+            self.say(erased_note(erased));
+        } else {
+            self.say(done);
+        }
+    }
     /// つかんでいる点・紙・つなぎ目を放す。引いている間にキーで番号がずれると、別の物が動く。
     fn let_go(&mut self) {
+        self.settle();
         if matches!(
             self.drag,
-            Drag::Vertex { .. } | Drag::Sheet { .. } | Drag::Joint { .. }
+            Drag::Vertex { .. }
+                | Drag::Sheet { .. }
+                | Drag::Joint { .. }
+                | Drag::Lines { .. }
+                | Drag::Size { .. }
+                | Drag::Sweep { .. }
         ) {
             self.drag = Drag::None;
+        }
+    }
+    /// 大きさを変えている途中の粗い形を、細かく作り直す。
+    fn settle(&mut self) {
+        if let Drag::Size {
+            part,
+            hx,
+            hy,
+            rect,
+            start,
+            k,
+            on: true,
+            ..
+        } = self.drag.clone()
+        {
+            self.size_lines(part, (hx, hy), rect, &start, k, 1e-3);
+            self.touched();
         }
     }
     /// スライダーのように続けて変わる物は、元に戻すときに 1 回にまとめる。
@@ -697,7 +773,7 @@ impl Editor {
         }
         let was = self.in_image();
         self.step = step;
-        self.pick(Tool::Select);
+        self.pick(first_tool(step));
         if was != self.in_image() {
             self.fit();
         }
@@ -718,10 +794,14 @@ impl Editor {
             return;
         }
         let tilt = self.tool == Tool::Tilt || tool == Tool::Tilt;
+        self.let_go();
         self.tool = tool;
         self.draft.clear();
         self.points.clear();
         self.drag = Drag::None;
+        if tool == Tool::Sweep {
+            self.lines.clear();
+        }
         if tool != Tool::Measure {
             self.measure.clear();
         } else if self.measure.is_empty() {
@@ -985,14 +1065,31 @@ impl Editor {
         match cmd {
             Cmd::PdfLines => {
                 let r = pdf::lines(&bytes, page)?;
-                let (count, texts) = (r.paths.len(), r.texts);
+                let (all, texts) = (r.paths.len(), r.texts);
                 let k = Affine::scale(ratio, ratio);
                 // 破線は中心線や折り線のことが多いので、初めはカット線にしない
-                let paths = r
+                let mut paths: Vec<(Path, bool)> = r
                     .paths
                     .into_iter()
                     .map(|(p, dashed)| (p.transform(&k, 0.005), p.closed && !dashed))
                     .collect();
+                // 閉じた外形が 1 つもなければ、何も残らないので全部取り込む
+                let mut none_closed = false;
+                if !self.pdf_inner {
+                    let shut: Vec<Path> =
+                        paths.iter().filter(|p| p.1).map(|p| p.0.clone()).collect();
+                    none_closed = shut.is_empty();
+                    if !none_closed {
+                        let inside = katagami_core::doc::inside_others(&shut);
+                        paths = shut
+                            .into_iter()
+                            .zip(inside)
+                            .filter(|p| !p.1)
+                            .map(|p| (p.0, true))
+                            .collect();
+                    }
+                }
+                let count = paths.len();
                 let id = self.edit(|d| {
                     d.add_lines(&name, paths, false)
                         .ok_or("このページには線がありません。".into())
@@ -1006,7 +1103,15 @@ impl Editor {
                 } else {
                     ""
                 };
-                self.say(format!("線を {count} 本取り込みました。いちばん外の線だけをカット線にしました。{note}要る線は「外形・寸法」で選べます。"));
+                if none_closed {
+                    self.say(format!(
+                        "閉じた外形がないので、線を全部（{count} 本）取り込みました。"
+                    ));
+                } else if count < all {
+                    self.say(format!("中の線など {} 本は取り込みませんでした。要るときは「中の線も取り込む」を付けて開き直してください。", all - count));
+                } else {
+                    self.say(format!("線を {count} 本取り込みました。いちばん外の線だけをカット線にしました。{note}要る線は「カット線」で選べます。"));
+                }
             }
             Cmd::PdfImages => {
                 let list = pdf::images(&bytes, page)?;
@@ -1086,7 +1191,9 @@ impl Editor {
         // 変更の番号は戻さない。戻すと、前の作業と同じ番号の変更が自動保存されない
         let rev = self.rev + 1;
         let (home, measure_dir) = (self.pattern_home.clone(), self.measure_dir);
+        let pdf_inner = self.pdf_inner;
         *self = Editor {
+            pdf_inner,
             pattern_home: home,
             measure_dir,
             rev,
@@ -1098,11 +1205,14 @@ impl Editor {
             trash,
             ..Editor::keep(set)
         };
-        self.step = if self.doc.parts.iter().any(|p| !p.lines.is_empty()) {
+        let parts = &self.doc.parts;
+        let open = parts.iter().any(|p| !p.origin && !self.doc.decided(p));
+        self.step = if !open && parts.iter().any(|p| !p.lines.is_empty()) {
             Step::Shape
         } else {
             Step::Arrange
         };
+        self.tool = first_tool(self.step);
         self.sync_patterns();
         if restored {
             // まだどのファイルにも保存していない扱いにする
@@ -1279,18 +1389,13 @@ impl Editor {
             Tool::Select if self.printing() => self.down_paper(q),
             Tool::Select if self.in_image() => self.drag = Drag::Pan,
             Tool::Select => self.down_select(q, near, mods),
-            Tool::Lines => match self.line_at(q, near) {
-                Some((part, line)) => self.pick_line(part, line, mods.ctrl || mods.shift),
-                None => {
-                    if !(mods.ctrl || mods.shift) {
-                        self.lines.clear();
-                    }
-                    self.drag = Drag::Band {
-                        from: q,
-                        add: mods.ctrl || mods.shift,
-                    };
+            Tool::Lines => self.down_lines(q, near, mods),
+            Tool::Sweep => {
+                self.drag = Drag::Sweep {
+                    from: q,
+                    hit: Arc::default(),
                 }
-            },
+            }
             Tool::Points => self.down_points(q, near, double, mods.ctrl || mods.shift),
             Tool::AddPoint => self.down_add_point(q, near),
             Tool::CropRect | Tool::CropFree | Tool::Rect | Tool::Circle => {
@@ -1341,6 +1446,15 @@ impl Editor {
         }
     }
 
+    /// カット線の画面では、画像のある部品は動かさない。大きさと配置は前の手順で決める。
+    fn pinned(&self, id: Id) -> bool {
+        self.step == Step::Shape
+            && self
+                .doc
+                .part(id)
+                .is_some_and(|p| self.doc.picture(p).is_some())
+    }
+
     fn down_select(&mut self, q: Pt, near: f64, mods: Mods) {
         // 出力の画面で動かせるのは、DXF の分ける線だけ
         let fixed = self.step == Step::Output;
@@ -1384,15 +1498,20 @@ impl Editor {
                     self.drag = Drag::Pan;
                     return;
                 }
-                let start = self
+                let start: Vec<(Id, Pt)> = self
                     .parts
                     .iter()
+                    .filter(|p| !self.pinned(**p))
                     .filter_map(|p| Some((*p, self.doc.part(*p)?.pos)))
                     .collect();
-                self.drag = Drag::Move {
-                    from: q,
-                    start,
-                    on: false,
+                self.drag = if start.is_empty() {
+                    Drag::Pan
+                } else {
+                    Drag::Move {
+                        from: q,
+                        start,
+                        on: false,
+                    }
                 };
             }
             None if fixed => {
@@ -1550,6 +1669,8 @@ impl Editor {
             | Drag::Rotate { on: false, .. }
             | Drag::Joint { on: false, .. }
             | Drag::Sheet { on: false, .. }
+            | Drag::Lines { on: false, .. }
+            | Drag::Size { on: false, .. }
             | Drag::Blank
                 if still => {}
             Drag::None => {}
@@ -1683,6 +1804,53 @@ impl Editor {
                 self.drag = Drag::Joint { x, i, on: true };
             }
             Drag::Band { .. } => {}
+            Drag::Lines {
+                part,
+                from,
+                start,
+                click,
+                on,
+            } => {
+                self.begin(on);
+                self.move_lines(part, &start, q - from);
+                self.drag = Drag::Lines {
+                    part,
+                    from,
+                    start,
+                    click,
+                    on: true,
+                };
+            }
+            Drag::Size {
+                part,
+                hx,
+                hy,
+                rect,
+                off,
+                start,
+                on,
+                ..
+            } => {
+                let Some(k) = self.ratio_to(part, (hx, hy), rect, q + off, shift) else {
+                    return;
+                };
+                self.begin(on);
+                self.size_lines(part, (hx, hy), rect, &start, k, self.rough(part));
+                self.drag = Drag::Size {
+                    part,
+                    hx,
+                    hy,
+                    rect,
+                    off,
+                    start,
+                    k,
+                    on: true,
+                };
+            }
+            Drag::Sweep { from, .. } => {
+                let hit = Arc::new(self.lines_in(Rect::new(from, q)));
+                self.drag = Drag::Sweep { from, hit };
+            }
         }
     }
 
@@ -1708,7 +1876,14 @@ impl Editor {
 
     pub fn up(&mut self, at: Pt) {
         let q = self.view().to_sheet(at);
+        self.settle();
         match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Sweep { from, .. } => self.sweep(Rect::new(from, q)),
+            Drag::Lines {
+                click: Some(line),
+                on: false,
+                ..
+            } => self.lines = vec![line],
             Drag::Band { from, add } => self.band(Rect::new(from, q), add),
             Drag::Draw { .. } => self.finish_draft(),
             Drag::Blank if self.printing() => self.sheet = None,
@@ -1735,7 +1910,7 @@ impl Editor {
 
     pub fn band_rect(&self) -> Option<Rect> {
         match self.drag {
-            Drag::Band { from, .. } => Some(Rect::new(from, self.hover)),
+            Drag::Band { from, .. } | Drag::Sweep { from, .. } => Some(Rect::new(from, self.hover)),
             _ => None,
         }
     }
@@ -1748,6 +1923,12 @@ impl Editor {
             return;
         }
         if self.tool == Tool::Lines {
+            if click {
+                if !add {
+                    self.click_blank(r.min);
+                }
+                return;
+            }
             // 囲みの中に全体が入った線を選ぶ
             let inside = |d: &Doc, p: &Part| -> Vec<Id> {
                 let m = d.to_sheet(p);
@@ -1767,9 +1948,6 @@ impl Editor {
             let found = order
                 .filter_map(|id| Some((id, inside(&self.doc, self.doc.part(id)?))))
                 .find(|f| !f.1.is_empty());
-            if click {
-                return;
-            }
             if let Some((part, ids)) = found {
                 let keep = if add && self.parts.first() == Some(&part) {
                     self.lines.clone()
@@ -1877,6 +2055,7 @@ impl Editor {
             || self.parts.len() != 1
             || self.step == Step::Output
             || self.in_image()
+            || self.pinned(self.part()?.id)
         {
             return None;
         }
@@ -2004,6 +2183,7 @@ impl Editor {
                     self.edit(|d| d.add_line(id, &path).ok_or("線を足せませんでした。".into()))
                 {
                     self.pick_line(id, line, false);
+                    self.edit_drawn(vec![line]);
                     self.say("部品に線を足しました。大きさは右の欄で直せます。");
                 }
             }
@@ -2034,11 +2214,21 @@ impl Editor {
         });
         if let Some(id) = id {
             self.select(id, false);
+            let new = self.part().map(|p| p.lines.iter().map(|l| l.id).collect());
+            self.edit_drawn(new.unwrap_or_default());
             self.say(if open {
                 "閉じていない線を置きました。型紙の外形には、閉じた線を使ってください。"
             } else {
                 "枠を置きました。"
             });
+        }
+    }
+
+    /// 書いた線は、選んだ状態にしてすぐ動かせるようにする。
+    fn edit_drawn(&mut self, lines: Vec<Id>) {
+        if self.step == Step::Shape {
+            self.pick(Tool::Lines);
+            self.lines = lines;
         }
     }
 
@@ -2317,6 +2507,7 @@ impl Editor {
                     p.page = index.min(p.pages.len().saturating_sub(1));
                 }
             }
+            Cmd::PdfInner => self.pdf_inner = !self.pdf_inner,
             Cmd::PdfReal => {
                 if let Some(p) = &mut self.pdf {
                     p.real = !p.real;
@@ -2476,10 +2667,17 @@ impl Editor {
             Cmd::Lock => self.settings(|s| s.lock_ratio = !s.lock_ratio),
             Cmd::Dims => self.settings(|s| s.show_dims = !s.show_dims),
             Cmd::FollowGlobal => {
-                self.each(|d, id| {
-                    d.follow_global(id);
+                let ids = self.parts.clone();
+                if ids.is_empty() {
+                    return Err("先に部品を選んでください。".into());
+                }
+                if let Some((_, erased)) = self.rescale(|d| {
+                    ids.iter().for_each(|id| d.follow_global(*id));
                     Ok(())
-                });
+                }) && erased > 0
+                {
+                    self.say(erased_note(erased));
+                }
             }
             Cmd::MeasureAll | Cmd::MeasureSource | Cmd::MeasurePart => self.scale(cmd)?,
             Cmd::LineOn | Cmd::LineOff | Cmd::LineKind => {
@@ -2512,6 +2710,7 @@ impl Editor {
                 });
             }
             Cmd::Smooth | Cmd::Tidy => self.tidy(cmd == Cmd::Smooth)?,
+            Cmd::LinesClear => self.clear_lines(),
             Cmd::PutRect => {
                 let (w, h) = (
                     self.size_of(Field::ShapeW, "幅")?,
@@ -2600,6 +2799,9 @@ impl Editor {
                 Ok(())
             }),
             Cmd::PrintKind
+            | Cmd::PrintPreset
+            | Cmd::RollAdd
+            | Cmd::RollRemove
             | Cmd::PrintArrange
             | Cmd::PrintTarget
             | Cmd::PrintPicture
@@ -2707,6 +2909,7 @@ impl Editor {
                         material: std::mem::take(&mut s.material),
                         lenses: std::mem::take(&mut s.lenses),
                         sizes: std::mem::take(&mut s.sizes),
+                        rolls: std::mem::take(&mut s.rolls),
                         folder: std::mem::take(&mut s.folder),
                         ranges: std::mem::take(&mut s.ranges),
                         range_default: std::mem::take(&mut s.range_default),
@@ -2792,30 +2995,37 @@ impl Editor {
                 });
                 ok.then_some(()).ok_or("これ以上点を消すと、形がなくなります。線ごと消すときは「線を選ぶ」を使ってください。".into())
             });
-        } else if matches!(self.tool, Tool::Lines | Tool::Points | Tool::AddPoint)
+        } else if (matches!(self.tool, Tool::Lines | Tool::Points | Tool::AddPoint)
+            || self.parts.first().is_some_and(|p| self.pinned(*p)))
             && !self.lines.is_empty()
         {
-            let (Some(part), lines) = (self.parts.first().copied(), self.lines.clone()) else {
+            let Some(part) = self.parts.first().copied() else {
                 return;
             };
-            self.edit(|d| {
-                let p = d.part_mut(part).ok_or("部品がありません。")?;
-                Arc::make_mut(&mut p.lines).retain(|l| !lines.contains(&l.id));
-                Ok(())
-            });
-            self.say(format!("線を {} 本消しました。", lines.len()));
+            let list: Vec<(Id, Id)> = self.lines.iter().map(|l| (part, *l)).collect();
+            if let Some(n) = self.erase(&list) {
+                self.say(format!("線を {n} 本消しました。"));
+            }
         } else if self.tool == Tool::Points {
             self.warn("消す点か線を選んでください。");
         } else if !self.parts.is_empty() {
-            let ids = self.parts.clone();
-            self.edit(|d| {
-                ids.iter().for_each(|id| d.remove_part(*id));
-                Ok(())
-            });
-            self.say(format!(
-                "部品を {} 個消しました。画像は一覧に残っています。",
-                ids.len()
-            ));
+            let mut ids = self.parts.clone();
+            ids.retain(|id| !self.pinned(*id));
+            let pinned = ids.len() < self.parts.len();
+            const LATER: &str = "部品を消すのは「切り抜き・配置」でできます。";
+            if ids.is_empty() {
+                self.say(LATER);
+            } else {
+                self.edit(|d| {
+                    ids.iter().for_each(|id| d.remove_part(*id));
+                    Ok(())
+                });
+                let note = if pinned { LATER } else { "" };
+                self.say(format!(
+                    "部品を {} 個消しました。画像は一覧に残っています。{note}",
+                    ids.len()
+                ));
+            }
         }
         self.clean();
     }
@@ -2931,14 +3141,18 @@ impl Editor {
         let part = self.parts.first().copied();
         match cmd {
             Cmd::MeasureAll => {
-                let kept = self.edit(|d| Ok(d.scale_all(mm / now)));
-                if let Some(kept) = kept {
+                let done = self.rescale(|d| Ok(d.scale_all(mm / now)));
+                if let Some((kept, erased)) = done {
                     let note = if kept > 0 {
                         format!(" 個別に決めた {kept} 個は変えていません。")
                     } else {
                         String::new()
                     };
-                    self.say(format!("全体の縮尺を決めました。{note}"));
+                    if erased > 0 {
+                        self.say(format!("{}{note}", erased_note(erased)));
+                    } else {
+                        self.say(format!("全体の縮尺を決めました。{note}"));
+                    }
                 }
                 self.measure.clear();
             }
@@ -2957,16 +3171,24 @@ impl Editor {
                     .to_sheet(p)
                     .inverse()
                     .ok_or("部品の大きさが 0 です。")?;
-                self.edit(|d| d.scale_source(source, back.apply(a), back.apply(b), mm));
+                let done =
+                    self.rescale(|d| d.scale_source(source, back.apply(a), back.apply(b), mm));
                 self.measure.clear();
                 self.recall_measure();
-                self.say("この画像の縮尺を決めました。2 点を動かしてもう一度押すと、直せます。");
+                if let Some((_, erased)) = done {
+                    self.say_sized(
+                        erased,
+                        "この画像の縮尺を決めました。2 点を動かしてもう一度押すと、直せます。",
+                    );
+                }
             }
             _ => {
                 let part = part.ok_or("寸法を変える部品を選んでください。")?;
-                self.edit(|d| d.resize_by_points(part, now, mm));
+                let done = self.rescale(|d| d.resize_by_points(part, now, mm));
                 self.measure.clear();
-                self.say("選んだ部品だけの寸法を決めました。");
+                if let Some((_, erased)) = done {
+                    self.say_sized(erased, "選んだ部品だけの寸法を決めました。");
+                }
             }
         }
         self.after_import();
@@ -3030,7 +3252,7 @@ impl Editor {
         let id = self.part_id()?;
         let p = self.doc.part(id).ok_or("部品がありません。")?;
         if !self.doc.decided(p) {
-            return Err("先に縮尺を決めてください。".into());
+            return Err("先に縮尺を「切り抜き・配置」で決めてください。".into());
         }
         let lines = output::final_lines(&self.doc, p);
         let region = cut::Region::new(lines.iter().map(|(l, p)| (p, *l == dxf::Layer::Hole)));
@@ -3112,6 +3334,7 @@ impl Editor {
             | Field::PrintMargin
             | Field::CustomW
             | Field::CustomH
+            | Field::RollW
             | Field::PaperX
             | Field::PaperY => self.print_field(f, text)?,
             Field::Threshold if self.recog.is_some() => {
@@ -3205,8 +3428,14 @@ impl Editor {
                 } else {
                     (None, v)
                 };
-                if self.each(|d, id| d.resize(id, w, h, lock)) {
-                    self.say("選んだ部品だけの寸法を決めました。");
+                let ids = self.parts.clone();
+                if ids.is_empty() {
+                    return Err("先に部品を選んでください。".into());
+                }
+                let done =
+                    self.rescale(|d| ids.iter().try_for_each(|id| d.resize(*id, w, h, lock)));
+                if let Some((_, erased)) = done {
+                    self.say_sized(erased, "選んだ部品だけの寸法を決めました。");
                 }
             }
             Field::LineW | Field::LineH => {
@@ -3419,8 +3648,12 @@ impl Editor {
             self.warn(e);
             return;
         }
-        if !self.parts.is_empty() && !self.in_image() && self.tool == Tool::Select {
-            let ids = self.parts.clone();
+        if self.tool == Tool::Lines && !self.lines.is_empty() && !self.in_image() {
+            return self.nudge_lines(by);
+        }
+        let mut ids = self.parts.clone();
+        ids.retain(|id| !self.pinned(*id));
+        if !ids.is_empty() && !self.in_image() && self.tool == Tool::Select {
             self.edit_run(Field::PosX, |d| {
                 for id in &ids {
                     if let Some(p) = d.part_mut(*id) {
@@ -3452,6 +3685,15 @@ impl Editor {
         };
         self.say(format!("「{first}」{more}を保存しました。"));
         Ok(files)
+    }
+}
+
+/// その手順に入ったときの道具。「カット線」では、線をすぐ動かせるようにする。
+fn first_tool(step: Step) -> Tool {
+    if step == Step::Shape {
+        Tool::Lines
+    } else {
+        Tool::Select
     }
 }
 

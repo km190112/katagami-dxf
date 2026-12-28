@@ -161,7 +161,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
     if parts.is_empty() {
         add(
             Level::Stop,
-            "カット線がありません。「外形・寸法」で外形を認識するか、枠を書いてください。".into(),
+            "カット線がありません。「カット線」で外形を認識するか、枠を書いてください。".into(),
             None,
         );
         return job;
@@ -186,7 +186,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
             add(
                 Level::Stop,
                 format!(
-                    "「{}」の実寸が決まっていません。「外形・寸法」で長さを mm で入れてください。",
+                    "「{}」の実寸が決まっていません。「切り抜き・配置」で長さを mm で入れてください。",
                     p.name
                 ),
                 Some(p.pos),

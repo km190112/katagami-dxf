@@ -1,7 +1,8 @@
 //! 分けて切るときの紙の大きさ。登録と、紙に合わせた最適な分け方。
 
 use super::*;
-use katagami_core::store::{MAX_SIZE_NAME, MAX_SIZES, PaperSize, SIZE_SIDE};
+use katagami_core::print::Paper;
+use katagami_core::store::{MAX_SIZE_NAME, MAX_SIZES, PaperSize, RollWidth, SIZE_SIDE};
 
 pub const AUTO: &str = "自動";
 pub const RANGE: &str = "カット範囲";
@@ -83,12 +84,17 @@ impl Editor {
                 }
             }
             Cmd::SizeAdd => self.add_size()?,
-            Cmd::SizeOverwrite => {
-                if let Some(Pending::Size(size)) = self.pending.take() {
+            Cmd::SizeOverwrite => match self.pending.take() {
+                Some(Pending::Size(size)) => {
                     self.dialog = Dialog::None;
                     self.put_size(size);
                 }
-            }
+                Some(Pending::Roll(roll)) => {
+                    self.dialog = Dialog::None;
+                    self.put_roll(roll);
+                }
+                _ => {}
+            },
             Cmd::SizeRemove => {
                 let name = self.paper_choice();
                 if !self.set.sizes.iter().any(|s| s.name == name) {
@@ -178,6 +184,58 @@ impl Editor {
         self.say(format!("大きさ「{name}」を登録しました。"));
     }
 
+    /// PDF の今のロールの幅を、名前を付けて登録する。
+    pub(super) fn add_roll(&mut self) -> Result<(), String> {
+        let Paper::Roll(w) = self.doc.print.kind else {
+            return Err("紙の種類を「ロール紙」にしてください。".into());
+        };
+        let typed = self.form(Field::RollName);
+        let name = match typed.trim() {
+            "" => format!("{} mm", input::show(w)),
+            t => t.to_string(),
+        };
+        if name.chars().count() > MAX_SIZE_NAME {
+            return Err(format!("名前は {MAX_SIZE_NAME} 文字までにしてください。"));
+        }
+        let roll = RollWidth { name, w };
+        if self.set.rolls.iter().any(|r| r.name == roll.name) {
+            self.pending = Some(Pending::Roll(roll));
+            self.dialog = Dialog::SizeOverwrite;
+        } else if self.set.rolls.len() >= MAX_SIZES {
+            return Err(format!(
+                "登録できるのは {MAX_SIZES} 件までです。使わない物を消してください。"
+            ));
+        } else {
+            self.put_roll(roll);
+        }
+        Ok(())
+    }
+
+    fn put_roll(&mut self, roll: RollWidth) {
+        let name = roll.name.clone();
+        self.settings(|s| {
+            s.roll_choice = roll.name.clone();
+            match s.rolls.iter_mut().find(|x| x.name == roll.name) {
+                Some(x) => *x = roll,
+                None => s.rolls.push(roll),
+            }
+        });
+        self.say(format!("ロールの幅「{name}」を登録しました。"));
+    }
+
+    pub(super) fn remove_roll(&mut self) -> Result<(), String> {
+        let i = self
+            .roll_entry()
+            .ok_or("消せるのは、登録した幅だけです。")?;
+        let name = self.set.rolls[i].name.clone();
+        self.settings(|s| {
+            s.rolls.remove(i);
+            s.roll_choice.clear();
+        });
+        self.say(format!("ロールの幅「{name}」の登録を消しました。"));
+        Ok(())
+    }
+
     /// 紙の名前と向き。結果の文に使う。
     fn paper_words(&self, paper: (f64, f64)) -> String {
         let name = if same(paper, self.set.range) {
@@ -200,7 +258,7 @@ impl Editor {
         let id = self.part_id()?;
         let p = self.doc.part(id).ok_or("部品がありません。")?;
         if !self.doc.decided(p) {
-            return Err("先に縮尺を決めてください。".into());
+            return Err("先に縮尺を「切り抜き・配置」で決めてください。".into());
         }
         let lines = output::final_lines(&self.doc, p);
         let region = cut::Region::new(lines.iter().map(|(l, p)| (p, *l == dxf::Layer::Hole)));

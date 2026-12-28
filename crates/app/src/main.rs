@@ -52,6 +52,70 @@ fn clipboard_number() -> u32 {
     GetClipboardSequenceNumber()
 }
 
+/// Windows の SYSTEMTIME と同じ並び。
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Now {
+    year: u16,
+    month: u16,
+    weekday: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milli: u16,
+}
+
+/// この PC の時刻。
+fn local_time() -> Now {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        safe fn GetLocalTime(time: &mut Now);
+    }
+    let mut now = Now::default();
+    GetLocalTime(&mut now);
+    now
+}
+
+/// `name` が使われていれば、拡張子の前に日時を付ける。それも使われていれば秒、さらに連番。
+fn free_name(name: &str, now: Now, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.into();
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let dot = if ext.is_empty() { "" } else { "." };
+    let with = |tail: String| format!("{stem}_{tail}{dot}{ext}");
+    let minute = format!(
+        "{:04}{:02}{:02}-{:02}{:02}",
+        now.year, now.month, now.day, now.hour, now.minute
+    );
+    let second = format!("{minute}{:02}", now.second);
+    [with(minute), with(second.clone())]
+        .into_iter()
+        .chain((2..).map(|n| with(format!("{second}_{n}"))))
+        .find(|c| !taken(c))
+        .expect("番号は尽きない")
+}
+
+/// 上書きの確認で、進めると答えたか。自分で付けたボタンの名前が出ない作りでは `Ok` が返る。
+fn agreed(answer: &rfd::MessageDialogResult) -> bool {
+    match answer {
+        rfd::MessageDialogResult::Ok => true,
+        rfd::MessageDialogResult::Custom(t) => t == OVERWRITE,
+        _ => false,
+    }
+}
+
+const OVERWRITE: &str = "上書きする";
+
+/// 小窓を出している間の目印。やめても失敗しても、落とすと戻る。
+struct Hold(Shared);
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.modal.set(false);
+    }
+}
+
 struct Main {
     ui: slint::Weak<MainWindow>,
     ed: RefCell<Editor>,
@@ -68,6 +132,8 @@ struct Main {
     settings: PathBuf,
     /// 画面の撮影中は、設定と自動保存に触らない
     quiet: bool,
+    /// 保存などの小窓を出している間は、ほかの操作を受け付けない
+    modal: Cell<bool>,
 }
 
 type Shared = Rc<Main>;
@@ -183,8 +249,8 @@ impl Main {
         }
     }
 
-    fn dialog(&self, title: &str) -> rfd::FileDialog {
-        let mut d = rfd::FileDialog::new().set_title(title);
+    fn dialog(&self, title: &str) -> rfd::AsyncFileDialog {
+        let mut d = rfd::AsyncFileDialog::new().set_title(title);
         let folder = self.ed.borrow().set.folder.clone();
         if folder.is_dir() {
             d = d.set_directory(folder);
@@ -203,6 +269,9 @@ impl Main {
     }
 
     fn run(self: &Rc<Self>, cmd: Cmd, n: i32) {
+        if self.modal.get() {
+            return;
+        }
         self.flush();
         self.focus();
         {
@@ -215,47 +284,28 @@ impl Main {
             }
         }
         let result = match cmd {
-            Cmd::OpenFiles => {
-                let all: Vec<&str> = IMAGES
-                    .into_iter()
-                    .chain(["pdf", "dxf", store::EXT])
-                    .collect();
-                let d = self
-                    .dialog("写真・PDF・DXF を開く")
-                    .add_filter("使えるファイル", &all)
-                    .add_filter("すべてのファイル", &["*"]);
-                d.pick_files().map_or(Ok(()), |f| self.open(&f))
-            }
-            Cmd::OpenWork => {
-                let d = self
-                    .dialog("保存した作業を開く")
-                    .add_filter("型紙DXF の作業", &[store::EXT]);
-                d.pick_file().map_or(Ok(()), |f| self.open(&[f]))
-            }
+            Cmd::OpenFiles
+            | Cmd::OpenWork
+            | Cmd::Save
+            | Cmd::SaveAs
+            | Cmd::Export
+            | Cmd::PrintSave
+            | Cmd::PdirChange
+            | Cmd::ChecksSave
+            | Cmd::SquareSave
+            | Cmd::LensSheet
+            | Cmd::LensPhotos
+            | Cmd::AnswerSave => return self.ask(cmd, n),
             Cmd::Copy => self.copy(),
             Cmd::Paste => self.paste(),
-            Cmd::Save => self.save(false).map(|_| ()),
-            Cmd::SaveAs => self.save(true).map(|_| ()),
-            Cmd::Export => self.export(),
-            Cmd::PrintSave => self.export_pdf(),
             Cmd::PatternFolder => self.open_patterns(),
-            Cmd::PdirChange => self.pick_pattern_dir(),
             Cmd::SettingsFolder => self.open_settings_folder(),
-            Cmd::ChecksSave => self.save_checks(),
-            Cmd::SquareSave => self.save_square(),
-            Cmd::LensSheet => self.save_sheet(n),
             Cmd::Github => self.open_page(update::REPO),
             Cmd::UpdatePage => self.open_update_page(),
             Cmd::UpdateCheck => {
                 self.check_update();
                 Ok(())
             }
-            Cmd::LensPhotos => self.lens(),
-            Cmd::AnswerSave => match self.save(false) {
-                Ok(true) => self.go_on(),
-                Ok(false) => Ok(()),
-                Err(e) => Err(e),
-            },
             Cmd::AnswerDiscard => self.go_on(),
             Cmd::RestoreOpen => self.restore(),
             Cmd::RestoreDrop => {
@@ -273,6 +323,62 @@ impl Main {
             }
         };
         self.report(result);
+    }
+    /// 小窓を出す操作。クリックの処理の中で開くと固まるので、後で、待ちながら開く。
+    fn ask(self: &Rc<Self>, cmd: Cmd, n: i32) {
+        self.modal.set(true);
+        let hold = Hold(self.clone());
+        let task = slint::spawn_local(async move {
+            let app = &hold.0;
+            let result = app.asked(cmd, n).await;
+            app.report(result);
+        });
+        if task.is_err() {
+            self.report(Err("小窓を開けませんでした。".into()));
+        }
+    }
+    async fn asked(self: &Rc<Self>, cmd: Cmd, n: i32) -> Result<(), String> {
+        match cmd {
+            Cmd::OpenFiles => {
+                let all: Vec<&str> = IMAGES
+                    .into_iter()
+                    .chain(["pdf", "dxf", store::EXT])
+                    .collect();
+                let d = self
+                    .dialog("写真・PDF・DXF を開く")
+                    .add_filter("使えるファイル", &all)
+                    .add_filter("すべてのファイル", &["*"]);
+                match d.pick_files().await {
+                    Some(f) => self.open(&paths(&f)),
+                    None => Ok(()),
+                }
+            }
+            Cmd::OpenWork => {
+                let d = self
+                    .dialog("保存した作業を開く")
+                    .add_filter("型紙DXF の作業", &[store::EXT]);
+                match d.pick_file().await {
+                    Some(f) => self.open(&[f.path().into()]),
+                    None => Ok(()),
+                }
+            }
+            Cmd::Save => self.save(false).await.map(|_| ()),
+            Cmd::SaveAs => self.save(true).await.map(|_| ()),
+            Cmd::Export => self.export().await,
+            Cmd::PrintSave => self.export_pdf().await,
+            Cmd::PdirChange => self.pick_pattern_dir().await,
+            Cmd::ChecksSave => self.save_checks().await,
+            Cmd::SquareSave => self.save_square().await,
+            Cmd::LensSheet => self.save_sheet(n).await,
+            Cmd::LensPhotos => self.lens().await,
+            // 保存できたときだけ、続きをする
+            Cmd::AnswerSave => match self.save(false).await {
+                Ok(true) => self.go_on(),
+                Ok(false) => Ok(()),
+                Err(e) => Err(e),
+            },
+            _ => Ok(()),
+        }
     }
     fn report(self: &Rc<Self>, r: Result<(), String>) {
         if let Err(t) = r {
@@ -371,7 +477,7 @@ impl Main {
     }
 
     /// 保存したら true。やめたら false。
-    fn save(&self, other: bool) -> Result<bool, String> {
+    async fn save(&self, other: bool) -> Result<bool, String> {
         let old = self.ed.borrow().path.clone().filter(|_| !other);
         let file = match old {
             Some(f) => f,
@@ -381,10 +487,14 @@ impl Main {
                     .dialog("作業を保存")
                     .add_filter("型紙DXF の作業", &[store::EXT])
                     .set_file_name(name);
-                match d.save_file() {
+                match d.save_file().await {
                     Some(chosen) => {
+                        let chosen = chosen.path();
                         let file = chosen.with_extension(store::EXT);
-                        if !self.may_overwrite(&chosen, std::slice::from_ref(&file)) {
+                        if !self
+                            .may_overwrite(chosen, std::slice::from_ref(&file))
+                            .await
+                        {
                             return Ok(false);
                         }
                         file
@@ -454,21 +564,40 @@ impl Main {
         }
     }
 
-    fn export(&self) -> Result<(), String> {
-        let name = {
+    /// 保存の小窓に最初に入れる名前。保存先に同じ名前があれば、日時を付ける。
+    /// `files` は、その名前で保存するときに書くファイル。
+    fn fresh(&self, name: &str, files: impl Fn(&str) -> Vec<String>) -> String {
+        let folder = self.ed.borrow().set.folder.clone();
+        if !folder.is_dir() {
+            return name.into();
+        }
+        free_name(name, local_time(), |n| {
+            files(n).iter().any(|f| folder.join(f).exists())
+        })
+    }
+
+    async fn export(&self) -> Result<(), String> {
+        let (name, job) = {
             let mut e = self.ed.borrow_mut();
             if e.job().blocked() {
                 return Err("直していない問題があります。点検の結果を確かめてください。".into());
             }
-            format!("{}.dxf", e.base_name())
+            (format!("{}.dxf", e.base_name()), e.job())
         };
+        // 分割して書くファイルと、小窓に出す名前の両方を見る
+        let name = self.fresh(&name, |n| {
+            let mut files = output::file_names(&job, n.strip_suffix(".dxf").unwrap_or(n));
+            files.push(n.into());
+            files
+        });
         let d = self
             .dialog("DXF を保存")
             .add_filter("DXF", &["dxf"])
             .set_file_name(name);
-        let Some(file) = d.save_file() else {
+        let Some(chosen) = d.save_file().await else {
             return Ok(());
         };
+        let file = chosen.path().to_path_buf();
         // 分割すると、選んだ名前とは別の名前で、いくつものファイルになる
         let targets: Vec<PathBuf> = {
             let e = &mut self.ed.borrow_mut();
@@ -481,14 +610,14 @@ impl Main {
             let names = output::file_names(&e.job(), &base);
             names.into_iter().map(|n| dir.join(n)).collect()
         };
-        if !self.may_overwrite(&file, &targets) {
+        if !self.may_overwrite(&file, &targets).await {
             return Ok(());
         }
         self.ed.borrow_mut().export_to(&file).map(|_| ())
     }
 
     /// 保存の小窓で確かめていない名前の上書きがあれば、ここで訊く。
-    fn may_overwrite(&self, chosen: &Path, targets: &[PathBuf]) -> bool {
+    async fn may_overwrite(&self, chosen: &Path, targets: &[PathBuf]) -> bool {
         let exists = unconfirmed(chosen, targets);
         if exists.is_empty() {
             return true;
@@ -511,19 +640,19 @@ impl Main {
             exists.len(),
             names.join("\n")
         );
-        let ask = rfd::MessageDialog::new()
+        let ask = rfd::AsyncMessageDialog::new()
             .set_title("上書きの確認")
             .set_description(text)
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                "上書きする".into(),
+                OVERWRITE.into(),
                 "上書きをやめる".into(),
             ));
         let ask = match self.ui.upgrade() {
             Some(ui) => ask.set_parent(&ui.window().window_handle()),
             None => ask,
         };
-        ask.show() == rfd::MessageDialogResult::Custom("上書きする".into())
+        agreed(&ask.show().await)
     }
 
     fn open_patterns(&self) -> Result<(), String> {
@@ -534,11 +663,11 @@ impl Main {
         Ok(())
     }
 
-    fn pick_pattern_dir(&self) -> Result<(), String> {
-        let Some(dir) = self.dialog("パターンの保存先を選ぶ").pick_folder() else {
+    async fn pick_pattern_dir(&self) -> Result<(), String> {
+        let Some(dir) = self.dialog("パターンの保存先を選ぶ").pick_folder().await else {
             return Ok(());
         };
-        self.ed.borrow_mut().change_pattern_dir(&dir)
+        self.ed.borrow_mut().change_pattern_dir(dir.path())
     }
 
     fn open_settings_folder(&self) -> Result<(), String> {
@@ -579,7 +708,7 @@ impl Main {
         self.jobs.borrow_mut().push(rx);
     }
 
-    fn export_pdf(&self) -> Result<(), String> {
+    async fn export_pdf(&self) -> Result<(), String> {
         let name = {
             let mut e = self.ed.borrow_mut();
             let view = e.print_view();
@@ -588,21 +717,26 @@ impl Main {
             }
             format!("{}.pdf", e.base_name())
         };
+        let name = self.fresh(&name, |n| vec![n.into()]);
         let d = self
             .dialog("PDF を保存")
             .add_filter("PDF", &["pdf"])
             .set_file_name(name);
-        let Some(chosen) = d.save_file() else {
+        let Some(chosen) = d.save_file().await else {
             return Ok(());
         };
+        let chosen = chosen.path();
         let file = chosen.with_extension("pdf");
-        if !self.may_overwrite(&chosen, std::slice::from_ref(&file)) {
+        if !self
+            .may_overwrite(chosen, std::slice::from_ref(&file))
+            .await
+        {
             return Ok(());
         }
         self.ed.borrow_mut().save_pdf(&file)
     }
 
-    fn write(
+    async fn write(
         &self,
         title: &str,
         kind: &str,
@@ -610,15 +744,20 @@ impl Main {
         name: String,
         bytes: &[u8],
     ) -> Result<(), String> {
+        let name = self.fresh(&name, |n| vec![n.into()]);
         let d = self
             .dialog(title)
             .add_filter(kind, &[ext])
             .set_file_name(name);
-        let Some(chosen) = d.save_file() else {
+        let Some(chosen) = d.save_file().await else {
             return Ok(());
         };
+        let chosen = chosen.path();
         let file = chosen.with_extension(ext);
-        if !self.may_overwrite(&chosen, std::slice::from_ref(&file)) {
+        if !self
+            .may_overwrite(chosen, std::slice::from_ref(&file))
+            .await
+        {
             return Ok(());
         }
         store::write_file(&file, bytes)?;
@@ -629,7 +768,7 @@ impl Main {
         ));
         Ok(())
     }
-    fn save_checks(&self) -> Result<(), String> {
+    async fn save_checks(&self) -> Result<(), String> {
         let (name, text) = {
             let mut e = self.ed.borrow_mut();
             (
@@ -638,8 +777,9 @@ impl Main {
             )
         };
         self.write("測る場所の一覧を保存", "CSV", "csv", name, text.as_bytes())
+            .await
     }
-    fn save_square(&self) -> Result<(), String> {
+    async fn save_square(&self) -> Result<(), String> {
         let (name, text) = {
             let e = self.ed.borrow();
             let m = e.set.material();
@@ -652,8 +792,9 @@ impl Main {
             name,
             text.as_bytes(),
         )
+        .await
     }
-    fn save_sheet(&self, n: i32) -> Result<(), String> {
+    async fn save_sheet(&self, n: i32) -> Result<(), String> {
         let (name, bytes) = if n == 1 {
             (
                 "レンズ補正の格子_A3.pdf",
@@ -666,10 +807,11 @@ impl Main {
             )
         };
         self.write("格子を PDF で保存", "PDF", "pdf", name.into(), &bytes)
+            .await
     }
 
     /// 格子の写真から、レンズの設定を作る。時間がかかるので別のスレッドで計算する。
-    fn lens(&self) -> Result<(), String> {
+    async fn lens(&self) -> Result<(), String> {
         let name = self.ed.borrow().form(Field::LensName).trim().to_string();
         if name.is_empty() {
             self.ed.borrow_mut().lens_result =
@@ -677,9 +819,10 @@ impl Main {
             return Ok(());
         }
         let d = self.dialog("格子の写真を選ぶ").add_filter("写真", &IMAGES);
-        let Some(files) = d.pick_files() else {
+        let Some(files) = d.pick_files().await else {
             return Ok(());
         };
+        let files = paths(&files);
         let (tx, rx) = channel();
         *self.busy.borrow_mut() = format!("写真 {} 枚から計算しています…", files.len());
         self.ed.borrow_mut().lens_result = None;
@@ -763,6 +906,9 @@ impl Main {
 
     fn key(self: &Rc<Self>, text: &str, ctrl: bool, shift: bool) -> bool {
         use slint::platform::Key;
+        if self.modal.get() {
+            return true;
+        }
         let is = |k: Key| text == slint::SharedString::from(k).as_str();
         let typing = self
             .ui
@@ -799,6 +945,10 @@ impl Main {
         self.run(cmd, 0);
         true
     }
+}
+
+fn paths(files: &[rfd::FileHandle]) -> Vec<PathBuf> {
+    files.iter().map(|f| f.path().into()).collect()
 }
 
 /// エクスプローラーでフォルダやページを開く。
@@ -870,6 +1020,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_go({
         let app = app.clone();
         move |s| {
+            if app.modal.get() {
+                return;
+            }
             app.flush();
             app.focus();
             app.ed.borrow_mut().go(s);
@@ -882,6 +1035,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_pick({
         let app = app.clone();
         move |t| {
+            if app.modal.get() {
+                return;
+            }
             app.flush();
             app.focus();
             app.ed.borrow_mut().pick(t);
@@ -891,6 +1047,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_set({
         let app = app.clone();
         move |f, n, t| {
+            if app.modal.get() {
+                return;
+            }
             app.ed.borrow_mut().set(f, n, &t);
             app.refresh();
         }
@@ -908,6 +1067,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_down({
         let (app, at) = (app.clone(), at.clone());
         move |x, y, b, ctrl, shift| {
+            if app.modal.get() {
+                return;
+            }
             app.flush();
             app.focus();
             let b = if b == 0 { Button::Left } else { Button::Other };
@@ -918,6 +1080,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_moved({
         let (app, at) = (app.clone(), at.clone());
         move |x, y, shift| {
+            if app.modal.get() {
+                return;
+            }
             let mut e = app.ed.borrow_mut();
             e.moved(at(x, y), shift);
             // 何も書いていないときは、動かしただけで描き直さない
@@ -931,6 +1096,7 @@ fn connect(ui: &MainWindow, app: &Shared) {
             }
         }
     });
+    // 離した知らせは、小窓の間も通す。止めると、引いたままになる
     g.on_up({
         let (app, at) = (app.clone(), at.clone());
         move |x, y| {
@@ -941,6 +1107,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_wheel({
         let (app, at) = (app.clone(), at.clone());
         move |x, y, d| {
+            if app.modal.get() {
+                return;
+            }
             app.ed.borrow_mut().wheel(at(x, y), d as f64);
             app.refresh();
         }
@@ -952,6 +1121,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     g.on_paste_key({
         let app = app.clone();
         move |typing| {
+            if app.modal.get() {
+                return true;
+            }
             let has_text = || {
                 arboard::Clipboard::new()
                     .is_ok_and(|mut c| c.get_text().is_ok_and(|t| !t.is_empty()))
@@ -973,7 +1145,7 @@ fn connect(ui: &MainWindow, app: &Shared) {
                 let (app, dropped) = (app.clone(), dropped.clone());
                 Timer::single_shot(Duration::from_millis(80), move || {
                     let files = std::mem::take(&mut *dropped.borrow_mut());
-                    if !files.is_empty() {
+                    if !files.is_empty() && !app.modal.get() {
                         let r = app.open(&files);
                         app.report(r);
                     }
@@ -985,6 +1157,9 @@ fn connect(ui: &MainWindow, app: &Shared) {
     ui.window().on_close_requested({
         let app = app.clone();
         move || {
+            if app.modal.get() {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             app.flush();
             let mut e = app.ed.borrow_mut();
             // 下書きを変えていれば、先に決めるかやめるかを選んでもらう
@@ -1033,6 +1208,7 @@ fn start(quiet: bool, dir: &Path) -> Result<(MainWindow, Shared), Box<dyn std::e
         auto_busy: Cell::new(false),
         settings,
         quiet,
+        modal: Cell::new(false),
     });
     let g = ui.global::<App>();
     g.set_version(env!("CARGO_PKG_VERSION").into());
@@ -1120,5 +1296,52 @@ mod save_tests {
         // 拡張子を付け直すと重なる場合は、確かめていない
         assert_eq!(unconfirmed(&dir.join("a"), &files[..1]), files[..1]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const NOW: Now = Now {
+        year: 2026,
+        month: 1,
+        weekday: 0,
+        day: 5,
+        hour: 9,
+        minute: 7,
+        second: 3,
+        milli: 0,
+    };
+
+    #[test]
+    fn 使われていない名前は_そのまま() {
+        assert_eq!(free_name("型紙.pdf", NOW, |_| false), "型紙.pdf");
+    }
+
+    #[test]
+    fn 使われている名前には_日時を付けて空きにする() {
+        let used = |list: &'static [&str]| move |n: &str| list.contains(&n);
+        let a = used(&["a.v2.pdf"]);
+        assert_eq!(free_name("a.v2.pdf", NOW, a), "a.v2_20260105-0907.pdf");
+        let b = used(&["a.pdf", "a_20260105-0907.pdf"]);
+        assert_eq!(free_name("a.pdf", NOW, b), "a_20260105-090703.pdf");
+        let c = used(&[
+            "a.pdf",
+            "a_20260105-0907.pdf",
+            "a_20260105-090703.pdf",
+            "a_20260105-090703_2.pdf",
+        ]);
+        assert_eq!(free_name("a.pdf", NOW, c), "a_20260105-090703_3.pdf");
+    }
+
+    #[test]
+    fn 今の時刻が取れる() {
+        let now = local_time();
+        assert!(now.year >= 2026 && (1..=12).contains(&now.month) && now.day >= 1);
+    }
+
+    #[test]
+    fn 上書きは_進めると答えたときだけ() {
+        use rfd::MessageDialogResult as R;
+        assert!(agreed(&R::Ok));
+        assert!(agreed(&R::Custom("上書きする".into())));
+        assert!(!agreed(&R::Cancel));
+        assert!(!agreed(&R::Custom("上書きをやめる".into())));
     }
 }

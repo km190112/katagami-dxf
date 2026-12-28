@@ -328,6 +328,7 @@ impl Editor {
             Paper::A4 => "A4".into(),
             Paper::A3 => "A3".into(),
             Paper::Custom(w, h) => format!("{} × {} mm", show(w), show(h)),
+            Paper::Roll(w) => format!("ロール紙 (幅 {} mm)", show(w)),
         };
         let picture = match p.picture {
             Shown::None => "なし",

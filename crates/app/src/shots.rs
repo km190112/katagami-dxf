@@ -109,17 +109,11 @@ fn scenes() -> Vec<(&'static str, Run)> {
             e.pick(Tool::Select);
         }),
     );
+    add("09_カット線_縮尺なし", Box::new(|e| e.go(Step::Shape)));
     add(
-        "09_外形_縮尺なし",
+        "10_配置_2点",
         Box::new(|e| {
-            e.go(Step::Shape);
-            e.run(Cmd::TraceAll, 0);
-            e.run(Cmd::Holes, 0);
-        }),
-    );
-    add(
-        "10_外形_2点",
-        Box::new(|e| {
+            e.go(Step::Arrange);
             let first = e.doc.parts[1].id;
             e.select(first, false);
             e.pick(Tool::Measure);
@@ -128,11 +122,25 @@ fn scenes() -> Vec<(&'static str, Run)> {
         }),
     );
     add(
-        "11_外形_決定",
+        "11_配置_縮尺決定",
         Box::new(|e| {
             e.run(Cmd::MeasureAll, 0);
             e.run(Cmd::Arrange, 0);
             e.pick(Tool::Select);
+            let other = e.doc.parts[0].id;
+            e.select(other, false);
+            e.set(Field::Width, 0, "210");
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "11b_カット線_認識",
+        Box::new(|e| {
+            e.go(Step::Shape);
+            e.run(Cmd::TraceAll, 0);
+            let first = e.doc.parts[1].id;
+            e.select(first, false);
+            e.run(Cmd::Holes, 0);
             e.set(Field::Outer, 0, "5");
             e.set(Field::Name, 0, "仕切り A");
             e.run(Cmd::Label, 0);
@@ -140,7 +148,11 @@ fn scenes() -> Vec<(&'static str, Run)> {
         }),
     );
     add(
-        "12_外形_点",
+        "11c_カット線_部品は消せない",
+        Box::new(|e| e.run(Cmd::Delete, 0)),
+    );
+    add(
+        "12_カット線_点",
         Box::new(|e| {
             e.pick(Tool::Points);
             e.lines = vec![e.part().expect("部品").lines[0].id];
@@ -148,26 +160,26 @@ fn scenes() -> Vec<(&'static str, Run)> {
         }),
     );
     add(
-        "13_外形_線",
+        "13_カット線_線",
         Box::new(|e| {
             e.pick(Tool::Lines);
-            let last = e
-                .doc
-                .parts
-                .iter()
-                .find(|p| p.name.starts_with("部品"))
-                .expect("部品")
-                .id;
+            let last = e.doc.parts[0].id;
             e.select(last, false);
-            e.lines = vec![e.part().expect("部品").lines[0].id];
-            e.set(Field::Width, 0, "210");
             e.lines = vec![e.part().expect("部品").lines[0].id];
             e.run(Cmd::Fit, 0);
         }),
     );
     add(
+        "13b_配置_大きさを変えた知らせ",
+        Box::new(|e| {
+            e.go(Step::Arrange);
+            e.set(Field::Width, 0, "200");
+        }),
+    );
+    add(
         "14_出力_問題あり",
         Box::new(|e| {
+            e.run(Cmd::Undo, 0);
             e.go(Step::Output);
             e.set(Field::RangeW, 0, "500");
         }),
@@ -236,7 +248,7 @@ fn scenes() -> Vec<(&'static str, Run)> {
     add(
         "16c_出力_PDF_刷り漏れ",
         Box::new(|e| {
-            e.sheet = Some(1);
+            e.sheet = Some(0);
             for _ in 0..12 {
                 e.nudge(pt(10.0, 0.0));
             }
@@ -444,6 +456,8 @@ fn scenes() -> Vec<(&'static str, Run)> {
         Box::new(|e| {
             open_sample(e);
             e.go(Step::Arrange);
+            e.set(Field::Width, 0, "300");
+            e.go(Step::Shape);
             e.run(Cmd::Recognize, 0);
         }),
     );
@@ -501,6 +515,8 @@ fn scenes() -> Vec<(&'static str, Run)> {
             e.run(Cmd::RecogDiscard, 0);
             open_sample(e);
             e.go(Step::Arrange);
+            e.set(Field::Width, 0, "300");
+            e.go(Step::Shape);
             e.run(Cmd::Recognize, 0);
         }),
     );
@@ -516,7 +532,143 @@ fn scenes() -> Vec<(&'static str, Run)> {
             e.run(Cmd::TraceAll, 0);
         }),
     );
+    add(
+        "60_線のつまみ",
+        Box::new(|e| {
+            e.run(Cmd::CloseDialog, 0);
+            fresh(e, "200", "120");
+            e.run(Cmd::SelectAll, 0);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "61_線の大きさを変える途中",
+        Box::new(|e| {
+            let r = e.doc.bounds(&e.doc.parts[0]).expect("範囲");
+            let v = e.view();
+            e.down(v.to_screen(r.max), Button::Left, Mods::default());
+            e.moved(v.to_screen(r.max + pt(80.0, 40.0)), false);
+        }),
+    );
+    add(
+        "62_囲んで消す途中",
+        Box::new(|e| {
+            let v = e.view();
+            e.up(v.to_screen(e.hover));
+            open_sample(e);
+            e.go(Step::Arrange);
+            e.set(Field::Width, 0, "300");
+            e.go(Step::Shape);
+            e.run(Cmd::TraceAll, 0);
+            e.pick(Tool::Sweep);
+            e.run(Cmd::Fit, 0);
+            let r = e.doc.bounds(&e.doc.parts[0]).expect("範囲");
+            let v = e.view();
+            let from = r.min - pt(10.0, 10.0);
+            e.down(v.to_screen(from), Button::Left, Mods::default());
+            e.moved(v.to_screen(r.min.lerp(r.max, 0.4)), false);
+        }),
+    );
+    add(
+        "63_カット線をすべて消した後",
+        Box::new(|e| {
+            let v = e.view();
+            e.up(v.to_screen(e.hover));
+            e.run(Cmd::LinesClear, 0);
+        }),
+    );
+    add(
+        "64_小窓_PDF_画像のあるページ",
+        Box::new(|e| {
+            e.import_bytes("見本の図面.pdf", image_pdf()).expect("PDF");
+        }),
+    );
+    add(
+        "65_PDF_中の線を除いて取り込む",
+        Box::new(|e| e.run(Cmd::PdfLines, 0)),
+    );
+    add(
+        "66_出力_PDF_画像だけ",
+        Box::new(|e| {
+            e.close_dialog();
+            open_sample(e);
+            e.go(Step::Arrange);
+            e.set(Field::Width, 0, "600");
+            e.go(Step::Output);
+            e.run(Cmd::OutPdf, 0);
+            e.run(Cmd::PrintPreset, 1);
+            e.sheet = Some(0);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "67_出力_PDF_ロールの帯",
+        Box::new(|e| {
+            e.go(Step::Arrange);
+            e.set(Field::Width, 0, "2000");
+            e.go(Step::Output);
+            e.run(Cmd::PrintPreset, 0);
+            e.sheet = Some(1);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "68_出力_PDF_ロールの登録",
+        Box::new(|e| {
+            e.sheet = None;
+            e.set(Field::RollW, 0, "1100");
+            e.set(Field::RollName, 0, "帆布の反物");
+            e.run(Cmd::RollAdd, 0);
+            e.set(Field::RollName, 0, "");
+            e.run(Cmd::Fit, 0);
+        }),
+    );
+    add(
+        "69_小窓_ロールの上書き",
+        Box::new(|e| {
+            e.set(Field::RollName, 0, "帆布の反物");
+            e.run(Cmd::RollAdd, 0);
+        }),
+    );
+    add(
+        "70_出力_PDF_小さい窓",
+        Box::new(|e| {
+            e.close_dialog();
+            e.set(Field::RollName, 0, "");
+            e.sheet = Some(0);
+            e.run(Cmd::Fit, 0);
+        }),
+    );
     v
+}
+
+/// 画像が 1 枚と、二重の四角が入った PDF。
+fn image_pdf() -> Vec<u8> {
+    let body = "q 100 0 0 60 30 30 cm /I Do Q 60 120 200 120 re S 90 150 60 40 re S";
+    let image = "00FF".repeat(400) + ">";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 300] /Contents 4 0 R /Resources << /XObject << /I 5 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len() + 1),
+        format!("<< /Type /XObject /Subtype /Image /Width 40 /Height 20 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{image}\nendstream", image.len() + 1),
+    ];
+    let mut out = String::from("%PDF-1.7\n");
+    let mut at = vec![];
+    for (i, o) in objects.iter().enumerate() {
+        at.push(out.len());
+        out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+    }
+    let x = out.len();
+    out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for a in at {
+        out += &format!("{a:010} 00000 n \n");
+    }
+    out += &format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n",
+        objects.len() + 1
+    );
+    out.into_bytes()
 }
 
 fn open_sample(e: &mut Editor) {

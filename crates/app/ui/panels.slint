@@ -207,38 +207,12 @@ export component ArrangePanel inherits VerticalLayout {
             Pick { text: "なぞる"; tool: Tool.crop-free; }
         }
         Note { text: "画像の上を囲むと、その中が新しい部品になります。"; }
-        if App.s.is-crop: Do { text: "切り抜いた枠をカット線にする"; cmd: Cmd.frame-to-line; }
     }
     if App.s.part-count == 0: Note { text: "部品を選ぶと、位置や向きを変えられます。"; }
     if App.s.part-count > 0: PlacePanel { }
-    Section {
-        title: "外形を認識";
-        Do { text: "外形を認識…"; cmd: Cmd.recognize; }
-    }
     SizePanel { }
     Section {
-        title: "作業シート";
-        Choose { model: App.sheet-choices; index: App.s.sheet-choice; cmd: Cmd.sheet-choose; }
-        Do { text: "重ならないように並べ直す"; cmd: Cmd.arrange; }
-        Num { label: "幅"; value: App.s.sheet-w; field: Field.sheet-w; }
-        Num { label: "高さ"; value: App.s.sheet-h; field: Field.sheet-h; }
-    }
-}
-
-export component ShapePanel inherits VerticalLayout {
-    spacing: 10px;
-    Section {
-        title: "外形を認識";
-        HorizontalLayout {
-            spacing: 6px;
-            Do { text: "外形を認識…"; primary: true; cmd: Cmd.recognize; }
-            Do { text: "全部まとめて"; cmd: Cmd.trace-all; }
-        }
-        Check { text: "内側の穴もカット線にする"; on: App.s.holes; cmd: Cmd.holes; enabled: App.s.part-count > 0; }
-    }
-    SizePanel { }
-    Section {
-        title: "寸法を決める";
+        title: "縮尺と寸法を決める";
         if !App.s.measure-ready: Note { text: "「2 点を測る」で長さの分かる 2 点を選ぶか、幅か高さを入れます。"; }
         if App.s.measure-ready: VerticalLayout {
             spacing: 7px;
@@ -256,13 +230,29 @@ export component ShapePanel inherits VerticalLayout {
             if App.s.own: Note { text: "この部品は、個別に寸法を決めています。"; }
             if App.s.own: Do { text: "全体の縮尺に戻す"; cmd: Cmd.follow-global; }
         }
+        Note { text: "大きさを変えると、画像のある部品のカット線は消えます。"; }
     }
-    if App.s.part-count > 0: Section {
-        title: "カット線を広げる・縮める";
-        Num { label: "外形を外側へ"; value: App.s.outer; field: Field.outer; }
-        Num { label: "穴を外側へ"; value: App.s.hole; field: Field.hole; }
-        Note { text: "内側へ縮めるときは、−1 のように入れます。"; }
-        Check { text: "角を丸くする（外すと、とがったまま）"; on: App.s.round; cmd: Cmd.round; }
+    Section {
+        title: "作業シート";
+        Choose { model: App.sheet-choices; index: App.s.sheet-choice; cmd: Cmd.sheet-choose; }
+        Do { text: "重ならないように並べ直す"; cmd: Cmd.arrange; }
+        Num { label: "幅"; value: App.s.sheet-w; field: Field.sheet-w; }
+        Num { label: "高さ"; value: App.s.sheet-h; field: Field.sheet-h; }
+    }
+}
+
+export component ShapePanel inherits VerticalLayout {
+    spacing: 10px;
+    if App.s.part-count > 0 && !App.s.decided: Text { text: "縮尺が決まっていません。「切り抜き・配置」で決めてください。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
+    Section {
+        title: "外形を認識";
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: "外形を認識…"; primary: true; cmd: Cmd.recognize; }
+            Do { text: "全部まとめて"; cmd: Cmd.trace-all; }
+        }
+        Check { text: "内側の穴もカット線にする"; on: App.s.holes; cmd: Cmd.holes; enabled: App.s.part-count > 0; }
+        if App.s.is-crop: Do { text: "切り抜いた枠をカット線にする"; cmd: Cmd.frame-to-line; }
     }
     Section {
         title: "線を直す";
@@ -272,6 +262,13 @@ export component ShapePanel inherits VerticalLayout {
             Pick { text: "点を動かす"; tool: Tool.points; }
             Pick { text: "角を足す"; tool: Tool.add-point; }
         }
+        HorizontalLayout {
+            spacing: 6px;
+            Pick { text: "囲んで消す"; tool: Tool.sweep; }
+            Do { text: "カット線をすべて消す"; cmd: Cmd.lines-clear; }
+        }
+        Note { text: App.s.part-count > 0 ? "「すべて消す」は、選んでいる部品の線を消します。" : "「すべて消す」は、全部の部品の線を消します。"; }
+        if App.s.tool == Tool.sweep: Note { text: "ドラッグした四角に掛かる線を消します。画像は消えません。"; }
         if App.s.tool == Tool.points && App.s.line-count > 0: VerticalLayout {
             spacing: 7px;
             Note { text: App.s.point-count > 0 ? "点を " + App.s.point-count + " 個選んでいます。" : "何もない所からドラッグして点を囲み、下のボタンを押します。Ctrl か Shift で足せます。"; }
@@ -298,7 +295,7 @@ export component ShapePanel inherits VerticalLayout {
         Do { text: "線を滑らかにする"; cmd: Cmd.smooth; enabled: App.s.part-count > 0 && App.s.decided; }
         Num { label: "動いてよい幅"; value: App.s.tidy; field: Field.tidy; }
         Do { text: "形を整える（直線・直角・円）"; cmd: Cmd.tidy; enabled: App.s.part-count > 0 && App.s.decided; }
-        if App.s.part-count > 0 && !App.s.decided: Text { text: "滑らかにする・形を整えるは、先に縮尺を決めると使えます。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
+        if App.s.part-count > 0 && !App.s.decided: Text { text: "滑らかにする・形を整えるは、「切り抜き・配置」で縮尺を決めると使えます。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
     }
     Section {
         title: "枠を書く";
@@ -326,6 +323,13 @@ export component ShapePanel inherits VerticalLayout {
             Entry { box: 60px; value: App.s.shape-d; field: Field.shape-d; }
             Do { text: "円を置く"; cmd: Cmd.put-circle; }
         }
+    }
+    if App.s.part-count > 0: Section {
+        title: "カット線を広げる・縮める";
+        Num { label: "外形を外側へ"; value: App.s.outer; field: Field.outer; }
+        Num { label: "穴を外側へ"; value: App.s.hole; field: Field.hole; }
+        Note { text: "内側へ縮めるときは、−1 のように入れます。"; }
+        Check { text: "角を丸くする（外すと、とがったまま）"; on: App.s.round; cmd: Cmd.round; }
     }
     Section {
         title: "パターン";
@@ -374,6 +378,7 @@ export component ShapePanel inherits VerticalLayout {
             Check { text: "DXF にも出す（文字も切れるので注意）"; on: App.s.label-output; cmd: Cmd.label-output; }
         }
     }
+    SizePanel { }
 }
 
 // 点検の結果。DXF と PDF で同じ見た目にする
@@ -400,7 +405,17 @@ component PrintPanel inherits VerticalLayout {
     Section {
         title: "紙";
         Choose { model: App.print-kinds; index: App.s.print-kind; cmd: Cmd.print-kind; }
-        if App.s.print-kind >= 3: VerticalLayout {
+        if App.s.print-roll: VerticalLayout {
+            spacing: 7px;
+            Num { label: "ロールの幅"; value: App.s.roll-w; field: Field.roll-w; }
+            HorizontalLayout {
+                spacing: 4px;
+                Entry { number: false; value: App.s.roll-name; field: Field.roll-name; hint: "登録の名前（空でもよい）"; }
+                Do { text: "この幅を登録"; cmd: Cmd.roll-add; horizontal-stretch: 0; }
+            }
+            if App.s.roll-registered: Do { text: "登録を消す"; cmd: Cmd.roll-remove; }
+        }
+        if App.s.print-custom: VerticalLayout {
             spacing: 7px;
             Num { label: "紙の幅"; value: App.s.custom-w; field: Field.custom-w; }
             Num { label: "紙の高さ"; value: App.s.custom-h; field: Field.custom-h; }
@@ -433,6 +448,9 @@ component PrintPanel inherits VerticalLayout {
     }
     Section {
         title: "刷る物";
+        Do { text: "画像とカット線"; primary: App.s.print-preset == 0; cmd: Cmd.print-preset; n: 0; }
+        Do { text: "画像だけ（鋏で切る）"; primary: App.s.print-preset == 1; cmd: Cmd.print-preset; n: 1; }
+        Do { text: "カット線だけ"; primary: App.s.print-preset == 2; cmd: Cmd.print-preset; n: 2; }
         HorizontalLayout {
             spacing: 6px;
             Do { text: "選んだ部品"; primary: !App.s.print-all; cmd: Cmd.print-target; n: 0; }

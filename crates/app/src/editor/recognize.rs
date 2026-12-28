@@ -255,8 +255,8 @@ impl Editor {
         self.dialog = Dialog::None;
         self.drag = Drag::None;
         self.draft.clear();
-        self.tool = Tool::Select;
         self.step = r.back.step;
+        self.tool = first_tool(self.step);
         self.sheet_view = r.back.view;
         self.auto_fit = r.back.auto_fit;
         self.parts = r.back.parts;

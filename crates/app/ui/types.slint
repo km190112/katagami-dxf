@@ -7,7 +7,7 @@ export enum Out { dxf, pdf }
 
 export enum Tool {
     select, crop-rect, crop-poly, crop-free,
-    lines, points, add-point, rect, circle, poly, polyline, measure,
+    lines, sweep, points, add-point, rect, circle, poly, polyline, measure,
     tilt, paint, erase,
 }
 
@@ -19,6 +19,7 @@ export enum Cmd {
     pattern-add, pattern-overwrite, pattern-pick, pattern-place, pattern-remove, pattern-remove-yes,
     pattern-reload, pattern-folder,
     paper-choice, size-auto, size-add, size-overwrite, size-remove, split-best,
+    roll-add, roll-remove, print-preset,
     settings-open, settings-tab, entry-pick, entry-add, entry-save, entry-remove, entry-default,
     entry-use, entry-overwrite, sheet-choose, keep-dxf, keep-pdf, pdir-change, pdir-default,
     settings-folder, reset-ask, measure-dir,
@@ -28,17 +29,17 @@ export enum Cmd {
     github, update-check, update-page,
     select-source, select-part, place-source, delete-source,
     // 取り込み
-    pdf-page, pdf-lines, pdf-images, pdf-whole, pdf-real, dxf-unit,
+    pdf-page, pdf-lines, pdf-images, pdf-whole, pdf-real, pdf-inner, dxf-unit,
     // 補正
     auto, invert, flatten, mask, clear-strokes, tilt-paper, tilt-apply, tilt-clear,
     lens-choose, lens-dialog, lens-photos, lens-sheet, lens-delete,
     // 切り抜き・配置
     duplicate, flip-x, flip-y, flip-copy, turn-left, turn-right, arrange,
     align-left, align-center, align-right, align-top, align-middle, align-bottom, frame-to-line,
-    // 外形・寸法
+    // カット線
     dims, trace, trace-all, holes, round, lock, follow-global,
     measure-all, measure-source, measure-part,
-    line-on, line-off, line-kind, smooth, tidy, put-rect, put-circle,
+    line-on, line-off, line-kind, lines-clear, smooth, tidy, put-rect, put-circle,
     label, label-direction, label-output,
     // 点検・出力
     out-dxf, out-pdf,
@@ -62,7 +63,7 @@ export enum Field {
     range-w, range-h, sheet-w, sheet-h, min-len,
     material-name, want-w, want-h, got-w, got-h,
     pdf-ratio, pdf-dpi, lens-name, pattern-name, size-name, entry-name, entry-w, entry-h,
-    print-overlap, print-margin, custom-w, custom-h, paper-x, paper-y,
+    print-overlap, print-margin, custom-w, custom-h, paper-x, paper-y, roll-w, roll-name,
 }
 
 export struct PatternRow {
@@ -228,6 +229,13 @@ export struct State {
     print-margin: string,
     custom-w: string,
     custom-h: string,
+    print-custom: bool,
+    print-roll: bool,
+    roll-w: string,
+    roll-name: string,
+    roll-registered: bool,
+    // 0 は画像とカット線、1 は画像だけ、2 はカット線だけ、-1 はどれでもない
+    print-preset: int,
     print-summary: string,
     sheet-title: string,
     paper-x: string,
@@ -260,6 +268,7 @@ export struct State {
     pdf-ratio: string,
     pdf-dpi: string,
     pdf-real: bool,
+    pdf-inner: bool,
     lens-name: string,
     lens-result: string,
     update-text: string,

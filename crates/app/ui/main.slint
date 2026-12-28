@@ -100,7 +100,7 @@ export component MainWindow inherits Window {
                             StepTab { no: 1; text: "取り込み"; step: Step.import; }
                             StepTab { no: 2; text: "補正"; step: Step.correct; }
                             StepTab { no: 3; text: "切り抜き・配置"; step: Step.arrange; }
-                            StepTab { no: 4; text: "外形・寸法"; step: Step.shape; }
+                            StepTab { no: 4; text: "カット線"; step: Step.shape; }
                             StepTab { no: 5; text: "点検・出力"; step: Step.output; }
                         }
                     }
@@ -207,8 +207,8 @@ export component MainWindow inherits Window {
                             text: App.s.recog
                                 ? "外形の認識の画面です。赤い線を確かめて、右の「この外形で決める」を押してください"
                                 : App.s.out == Out.pdf
-                                ? "紙に印刷する画面です。動くのは紙だけです。形を直すときは「外形・寸法」へ"
-                                : "出力の画面です。部品は動きません。形を直すときは「外形・寸法」へ";
+                                ? "紙に印刷する画面です。動くのは紙だけです。形を直すときは「カット線」へ"
+                                : "出力の画面です。部品は動きません。形を直すときは「カット線」へ";
                             color: white;
                             font-weight: 700;
                             horizontal-alignment: center;

@@ -22,6 +22,10 @@ use std::sync::OnceLock;
 pub const MAX_SHEETS: usize = 500;
 /// 紙の 1 辺の上限と下限 (mm)
 const PAPER_SIDE: std::ops::RangeInclusive<f64> = 20.0..=5_000.0;
+/// ロール紙の幅の上限と下限 (mm)
+pub const ROLL_SIDE: std::ops::RangeInclusive<f64> = 100.0..=5_000.0;
+/// ロール紙の幅の初期値 (mm)
+pub const ROLL_WIDTH: f64 = 850.0;
 /// 線の中心の外側に取る幅。刷れる範囲の縁に中心が来る線は、刷れたものとする
 const SLACK: f64 = 0.5;
 /// 重なりがこれより狭いと、貼り合わせにくい
@@ -63,6 +67,8 @@ pub enum Paper {
     A4,
     A3,
     Custom(f64, f64),
+    /// ロール紙。幅だけを決め、長さは中身から決める
+    Roll(f64),
 }
 
 /// 刷る画像。
@@ -108,11 +114,11 @@ impl Default for Print {
     fn default() -> Self {
         Print {
             sheets: vec![],
-            kind: Paper::Auto,
+            kind: Paper::Roll(ROLL_WIDTH),
             overlap: 10.0,
             margin: 5.0,
             all: false,
-            picture: Shown::None,
+            picture: Shown::Original,
             outline: false,
             cut: true,
             label: true,
@@ -131,6 +137,15 @@ impl Print {
     pub fn check(&self) -> Result<(), String> {
         if self.sheets.len() > MAX_SHEETS {
             return Err(format!("紙が {MAX_SHEETS} 枚を超えています。"));
+        }
+        if let Paper::Roll(w) = self.kind
+            && !ROLL_SIDE.contains(&w)
+        {
+            return Err(format!(
+                "ロールの幅は、{}〜{} mm にしてください。",
+                ROLL_SIDE.start(),
+                ROLL_SIDE.end()
+            ));
         }
         let side = |p: (f64, f64)| PAPER_SIDE.contains(&p.0) && PAPER_SIDE.contains(&p.1);
         let at = |p: Pt| p.x.abs() < 1e9 && p.y.abs() < 1e9;
@@ -157,12 +172,17 @@ pub fn corrected(content: &Region, m: &Material) -> Region {
     content.scaled(m.x, m.y)
 }
 
-fn chosen<'a>(doc: &'a Doc, parts: &[Id], o: &Print) -> Vec<&'a Part> {
+/// 刷る部品。
+pub fn chosen<'a>(doc: &'a Doc, parts: &[Id], o: &Print) -> Vec<&'a Part> {
     if o.all {
-        doc.parts.iter().filter(|p| !p.origin).collect()
-    } else {
-        parts.iter().filter_map(|id| doc.part(*id)).collect()
+        return doc.parts.iter().filter(|p| !p.origin).collect();
     }
+    let mut list: Vec<&Part> = parts.iter().filter_map(|id| doc.part(*id)).collect();
+    // 元の写真は、切り抜いた部品と一緒に刷ると二重になる
+    if o.picture != Shown::None && list.iter().any(|p| !p.origin) {
+        list.retain(|p| !p.origin);
+    }
+    list
 }
 
 /// 画像を切り抜いた枠 (元の画素)。
@@ -262,8 +282,8 @@ pub fn content(doc: &Doc, parts: &[Id], o: &Print) -> Region {
     Region::from_polygons(polys)
 }
 
-/// 線分が四角に掛かるか。
-fn crosses(a: Pt, b: Pt, r: Rect) -> bool {
+/// 線分のうち、四角の中にある範囲 (線分の上の割合)。
+fn clip(a: Pt, b: Pt, r: Rect) -> Option<(f64, f64)> {
     let d = b - a;
     let (mut t0, mut t1) = (0.0f64, 1.0f64);
     for (p, q) in [
@@ -274,7 +294,7 @@ fn crosses(a: Pt, b: Pt, r: Rect) -> bool {
     ] {
         if p == 0.0 {
             if q < 0.0 {
-                return false;
+                return None;
             }
         } else if p < 0.0 {
             t0 = t0.max(q / p);
@@ -282,7 +302,12 @@ fn crosses(a: Pt, b: Pt, r: Rect) -> bool {
             t1 = t1.min(q / p);
         }
     }
-    t0 < t1
+    (t0 <= t1).then_some((t0, t1))
+}
+
+/// 線分が四角に掛かるか。
+fn crosses(a: Pt, b: Pt, r: Rect) -> bool {
+    clip(a, b, r).is_some_and(|(t0, t1)| t0 < t1)
 }
 
 /// 紙の格子 1 つ。
@@ -351,16 +376,144 @@ impl Grid {
     }
 }
 
+/// 1 方向に何枚要るか。
+fn count(len: f64, size: f64, step: f64) -> f64 {
+    if len <= size + 1e-6 {
+        1.0
+    } else {
+        ((len - size) / step - 1e-9).ceil() + 1.0
+    }
+}
+
+/// 真ん中に置くのを先に試し、左右・上下へ寄せると減るかも調べる
+const SHIFTS: [f64; 5] = [0.5, 0.0, 1.0, 0.25, 0.75];
+
+fn too_many() -> String {
+    format!("紙が {MAX_SHEETS} 枚を超えます。大きい紙にするか、刷る部品を減らしてください。")
+}
+
+/// ロール紙の帯。縦に流すのと横に流すのを比べ、枚数、全長の順に少ないほうを選ぶ。
+fn roll(content: &Region, o: &Print, width: f64) -> Result<Vec<Sheet>, String> {
+    const IN: f64 = 0.4;
+    const FAR: f64 = 1e12;
+    let across = width - 2.0 * o.margin;
+    let step = across - o.overlap;
+    if step < 10.0 {
+        return Err(
+            "重ね幅か余白が大きすぎて、刷れる範囲が残りません。小さくするか、幅の広いロールにしてください。"
+                .into(),
+        );
+    }
+    // 1 枚の長さは、紙の上限まで
+    let longest = PAPER_SIDE.end() - 2.0 * o.margin;
+    let mut best: Option<(usize, f64, Vec<Sheet>)> = None;
+    for sideways in [false, true] {
+        // 横に流すときは縦横を入れ替えて、同じ計算をする。x が幅、y が長さの向き
+        let turn = |p: Pt| if sideways { pt(p.y, p.x) } else { p };
+        let rings: Vec<Vec<Pt>> = content
+            .polygons()
+            .into_iter()
+            .map(|r| r.into_iter().map(turn).collect())
+            .collect();
+        let Some(bounds) = Rect::of(rings.iter().flatten().copied()) else {
+            continue;
+        };
+        let edges = || {
+            rings
+                .iter()
+                .flat_map(|r| (0..r.len()).map(move |k| (r[k], r[(k + 1) % r.len()])))
+        };
+        let core = (bounds.w() - 2.0 * SLACK).max(0.0);
+        let n = count(core, across, step);
+        if n > 20_000.0 {
+            continue;
+        }
+        // 1 枚目は、目盛りが入る長さにする
+        let least = match (o.ruler, sideways) {
+            (false, _) => *PAPER_SIDE.start(),
+            (true, false) => o.overlap + 12.0 + 2.0 * o.margin,
+            (true, true) => 110.0 + 2.0 * o.margin,
+        };
+        let free = across + (n - 1.0) * step - core;
+        for f in SHIFTS {
+            let start = bounds.center().x - core * 0.5 - free * f;
+            let mut sheets: Vec<Sheet> = Vec::new();
+            for i in 0..n as usize {
+                let x = start + i as f64 * step;
+                // 縁の外にある線の太りだけでは、紙を使わない
+                let inner = Rect::new(pt(x + IN, -FAR), pt(x + across - IN, FAR));
+                if !edges().any(|(a, b)| crosses(a, b, inner)) {
+                    continue;
+                }
+                let band = Rect::new(pt(x, -FAR), pt(x + across, FAR));
+                let (mut top, mut bottom) = (f64::MAX, f64::MIN);
+                for (a, b) in edges() {
+                    if let Some((t0, t1)) = clip(a, b, band) {
+                        for t in [t0, t1] {
+                            let y = a.y + (b.y - a.y) * t;
+                            (top, bottom) = (top.min(y), bottom.max(y));
+                        }
+                    }
+                }
+                let m = count(bottom - top, longest, longest - o.overlap);
+                if m > MAX_SHEETS as f64 {
+                    return Err(too_many());
+                }
+                for j in 0..m as usize {
+                    let y = top + j as f64 * (longest - o.overlap);
+                    let end = (y + longest).min(bottom);
+                    let part = Rect::new(pt(x + IN, y + IN), pt(x + across - IN, end - IN));
+                    // 分けた区間に何もなければ、飛ばす。丸ごと中身の内なら、縁は掛からない
+                    if m > 1.0
+                        && !edges().any(|(a, b)| crosses(a, b, part))
+                        && !content.contains(turn(part.center()))
+                    {
+                        continue;
+                    }
+                    let mut len = (end - y + 2.0 * o.margin - 1e-6).ceil();
+                    if sheets.is_empty() {
+                        len = len.max(least);
+                    }
+                    let len = len.clamp(*PAPER_SIDE.start(), *PAPER_SIDE.end());
+                    let at = pt(x - o.margin, (y + end - len) / 2.0);
+                    sheets.push(Sheet {
+                        at: turn(at),
+                        paper: if sideways { (len, width) } else { (width, len) },
+                    });
+                }
+            }
+            let total: f64 = sheets
+                .iter()
+                .map(|s| if sideways { s.paper.0 } else { s.paper.1 })
+                .sum();
+            let better = best
+                .as_ref()
+                .is_none_or(|b| sheets.len() < b.0 || (sheets.len() == b.0 && total < b.1 - 1e-6));
+            if better {
+                best = Some((sheets.len(), total, sheets));
+            }
+        }
+    }
+    match best {
+        Some((n, _, sheets)) if n <= MAX_SHEETS => Ok(sheets),
+        _ => Err(too_many()),
+    }
+}
+
 /// 枚数が最も少ない並び。同じなら、紙の面積の合計が小さいもの。
+/// ロール紙は [`roll`] の決まりで並べる。
 pub fn arrange(content: &Region, o: &Print) -> Result<Vec<Sheet>, String> {
     o.check()?;
     let bounds = content.bounds().ok_or("刷るものがありません。")?;
     let both = |p: (f64, f64)| [p, (p.1, p.0)];
+    // A4 と A3 は、同じなら横を選ぶ
+    let wide = |p: (f64, f64)| both((p.1, p.0));
     let papers: Vec<(f64, f64)> = match o.kind {
-        Paper::Auto => [both(A4), both(A3)].concat(),
-        Paper::A4 => both(A4).to_vec(),
-        Paper::A3 => both(A3).to_vec(),
+        Paper::Auto => [wide(A4), wide(A3)].concat(),
+        Paper::A4 => wide(A4).to_vec(),
+        Paper::A3 => wide(A3).to_vec(),
         Paper::Custom(w, h) => both((w, h)).to_vec(),
+        Paper::Roll(w) => return roll(content, o, w),
     };
     let rings = content.polygons();
     // 線の中心が収まればよい範囲
@@ -378,13 +531,6 @@ pub fn arrange(content: &Region, o: &Print) -> Result<Vec<Sheet>, String> {
             continue;
         }
         no_room = false;
-        let count = |len: f64, size: f64, step: f64| {
-            if len <= size + 1e-6 {
-                1.0
-            } else {
-                ((len - size) / step - 1e-9).ceil() + 1.0
-            }
-        };
         let (nx, ny) = (count(core.x, size.x, step.x), count(core.y, size.y, step.y));
         if nx * ny > 20_000.0 {
             continue;
@@ -393,10 +539,8 @@ pub fn arrange(content: &Region, o: &Print) -> Result<Vec<Sheet>, String> {
             size.x + (nx - 1.0) * step.x - core.x,
             size.y + (ny - 1.0) * step.y - core.y,
         );
-        // 真ん中に置くのを先に試し、左右・上下へ寄せると減るかも調べる
-        let shifts = [0.5, 0.0, 1.0, 0.25, 0.75];
-        for fy in shifts {
-            for fx in shifts {
+        for fy in SHIFTS {
+            for fx in SHIFTS {
                 let grid = Grid {
                     origin: from - pt(free.x * fx, free.y * fy),
                     step,
@@ -431,9 +575,7 @@ pub fn arrange(content: &Region, o: &Print) -> Result<Vec<Sheet>, String> {
     }
     match best {
         Some((n, _, sheets)) if n <= MAX_SHEETS => Ok(sheets),
-        _ => Err(format!(
-            "紙が {MAX_SHEETS} 枚を超えます。大きい紙にするか、刷る部品を減らしてください。"
-        )),
+        _ => Err(too_many()),
     }
 }
 
@@ -464,13 +606,18 @@ fn shared(a: Rect, b: Rect) -> (Rect, f64, f64) {
 
 pub fn narrow(o: &Print) -> Vec<Narrow> {
     let r: Vec<Rect> = o.sheets.iter().map(|s| s.printable(o.margin)).collect();
+    // ロールの帯は長さがそろわないので、重ね幅の角どうしが触れるだけの組も出る
+    let least = match o.kind {
+        Paper::Roll(_) => o.overlap.max(NARROW) + 1e-6,
+        _ => NARROW,
+    };
     let mut out = Vec::new();
     for a in 0..r.len() {
         for b in a + 1..r.len() {
             let (area, w, h) = shared(r[a], r[b]);
             let (thin, long) = (w.min(h), w.max(h));
             // 角だけが近い組は、となりとは数えない
-            if thin > -NARROW && thin < NARROW - 1e-6 && long >= NARROW {
+            if thin > -NARROW && thin < NARROW - 1e-6 && long >= least {
                 out.push(Narrow {
                     a,
                     b,
@@ -1025,9 +1172,13 @@ pub fn write(doc: &Doc, parts: &[Id], o: &Print, material: &Material) -> Result<
             .iter()
             .map(|i| format!("/Im{i} {} 0 R ", 3 + i))
             .collect();
+        // 横に流した帯は回して、開いたときの幅をロールの幅にする
+        let same = |v: f64, w: f64| (v - w).abs() < 1e-6;
+        let turned = matches!(o.kind, Paper::Roll(w) if same(s.paper.1, w) && !same(s.paper.0, w));
+        let rotate = if turned { " /Rotate 90" } else { "" };
         objects.push(
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.4} {:.4}] /Contents {} 0 R /Resources << /XObject << {xobjects}>> >> >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.4} {:.4}]{rotate} /Contents {} 0 R /Resources << /XObject << {xobjects}>> >> >>",
                 s.paper.0 * PT,
                 s.paper.1 * PT,
                 first_page + n * 2 + 1
@@ -1094,7 +1245,14 @@ mod tests {
             (390.0, 270.0, (420.0, 297.0)),
         ] {
             let (d, ids) = drawing(vec![rect(50.0, 60.0, w, h)]);
-            let o = laid(&d, &ids, Print::default());
+            let o = laid(
+                &d,
+                &ids,
+                Print {
+                    kind: Paper::Auto,
+                    ..Print::default()
+                },
+            );
             let got: Vec<_> = o.sheets.iter().map(|s| s.paper).collect();
             assert_eq!(got, [paper], "{w} × {h}");
             assert!(missing(&content(&d, &ids, &o), &o).is_empty());
@@ -1209,15 +1367,19 @@ mod tests {
     #[test]
     fn 使えない条件は_日本語の理由を返す() {
         let (d, ids) = drawing(vec![rect(0.0, 0.0, 100.0, 100.0)]);
-        let c = content(&d, &ids, &Print::default());
+        let auto = Print {
+            kind: Paper::Auto,
+            ..Print::default()
+        };
+        let c = content(&d, &ids, &auto);
         let fails = |c: &Region, o: Print, word: &str| {
             let e = arrange(c, &o).unwrap_err();
             assert!(e.contains(word), "{e}");
         };
-        fails(&Region::default(), Print::default(), "ありません");
+        fails(&Region::default(), auto.clone(), "ありません");
         let o = Print {
             overlap: 500.0,
-            ..Print::default()
+            ..auto.clone()
         };
         fails(&c, o, "刷れる範囲");
         let o = Print {
@@ -1231,7 +1393,7 @@ mod tests {
             .iter()
             .map(|v| v.p)
             .collect()]);
-        fails(&huge, Print::default(), "500 枚");
+        fails(&huge, auto, "500 枚");
         assert!(write(&d, &ids, &Print::default(), &Material::plain()).is_err());
     }
 
@@ -1291,7 +1453,14 @@ mod tests {
     #[test]
     fn 番号_枠_十字_目盛りは_消せる() {
         let (d, ids) = drawing(vec![rect(0.0, 0.0, 500.0, 180.0)]);
-        let all = laid(&d, &ids, Print::default());
+        let all = laid(
+            &d,
+            &ids,
+            Print {
+                kind: Paper::Auto,
+                ..Print::default()
+            },
+        );
         assert!(all.sheets.len() > 1);
         let full = count(&pdf(&d, &ids, &all), &all);
         let mut none = all.clone();
@@ -1326,7 +1495,14 @@ mod tests {
             rect(100.0, 100.0, 800.0, 600.0),
             Path::circle(pt(500.0, 400.0), 200.0),
         ]);
-        let o = laid(&d, &ids, bare());
+        let o = laid(
+            &d,
+            &ids,
+            Print {
+                kind: Paper::Auto,
+                ..bare()
+            },
+        );
         assert!(o.sheets.len() > 1);
         let f = pdf(&d, &ids, &o);
         let mut back = Vec::new();
@@ -1596,5 +1772,265 @@ mod tests {
             );
             std::fs::write(dir.join(format!("print-{name}.pdf")), f).unwrap();
         }
+    }
+    #[test]
+    fn 初めは_元の画像を_幅_850_mm_のロール紙に刷る() {
+        let o = Print::default();
+        assert_eq!(o.kind, Paper::Roll(850.0));
+        assert_eq!(o.picture, Shown::Original);
+        assert!(o.cut && !o.outline);
+    }
+
+    #[test]
+    fn a4_と_a3_は_枚数も余りも同じなら横にする() {
+        for (kind, paper) in [
+            (Paper::Auto, (297.0, 210.0)),
+            (Paper::A4, (297.0, 210.0)),
+            (Paper::A3, (420.0, 297.0)),
+        ] {
+            let (d, ids) = drawing(vec![rect(0.0, 0.0, 100.0, 100.0)]);
+            let o = laid(
+                &d,
+                &ids,
+                Print {
+                    kind,
+                    ..Print::default()
+                },
+            );
+            let got: Vec<_> = o.sheets.iter().map(|s| s.paper).collect();
+            assert_eq!(got, [paper], "{kind:?}");
+        }
+    }
+
+    fn roll(w: f64) -> Print {
+        Print {
+            kind: Paper::Roll(w),
+            label: false,
+            ..Print::default()
+        }
+    }
+    fn papers(o: &Print) -> Vec<(f64, f64)> {
+        o.sheets.iter().map(|s| s.paper).collect()
+    }
+    fn covers(d: &Doc, ids: &[Id], o: &Print) {
+        let gap = missing(&content(d, ids, o), o);
+        assert!(gap.area() < 0.01, "漏れ {}", gap.area());
+        assert_eq!(narrow(o), []);
+    }
+
+    #[test]
+    fn ロールに収まる中身は_1_枚で_長さは中身と余白になる() {
+        let (d, ids) = drawing(vec![rect(50.0, 60.0, 100.0, 100.0)]);
+        let o = laid(&d, &ids, roll(850.0));
+        // 線の太り 1 mm と、両端の余白 5 mm
+        assert_eq!(papers(&o), [(850.0, 111.0)]);
+        covers(&d, &ids, &o);
+        let c = content(&d, &ids, &o).bounds().unwrap().center();
+        assert!(o.sheets[0].rect().center().dist(c) < 1e-6);
+    }
+
+    #[test]
+    fn 幅の広い中身は_横に流して_1_枚にする() {
+        let (d, ids) = drawing(vec![rect(0.0, 0.0, 1000.0, 200.0)]);
+        let o = laid(&d, &ids, roll(850.0));
+        assert_eq!(papers(&o), [(1011.0, 850.0)]);
+        covers(&d, &ids, &o);
+    }
+
+    #[test]
+    fn ロールに入らなければ_枚数の少ない向きの帯に分ける() {
+        for (w, h, paper) in [
+            (2000.0, 1500.0, (2011.0, 850.0)),
+            (1500.0, 2000.0, (850.0, 2011.0)),
+        ] {
+            let (d, ids) = drawing(vec![rect(100.0, 100.0, w, h)]);
+            let o = laid(&d, &ids, roll(850.0));
+            assert_eq!(papers(&o), [paper, paper], "{w} × {h}");
+            covers(&d, &ids, &o);
+        }
+    }
+
+    #[test]
+    fn 帯は_それぞれ中身のある長さに詰める() {
+        // 縦に長い腕と、横に短い腕
+        let l = Path::poly(
+            [
+                (0.0, 0.0),
+                (1500.0, 0.0),
+                (1500.0, 200.0),
+                (200.0, 200.0),
+                (200.0, 3000.0),
+                (0.0, 3000.0),
+            ]
+            .map(|p| pt(p.0, p.1)),
+            true,
+        );
+        let (d, ids) = drawing(vec![l]);
+        let o = laid(&d, &ids, roll(850.0));
+        assert_eq!(papers(&o), [(850.0, 3011.0), (850.0, 211.0)]);
+        covers(&d, &ids, &o);
+    }
+
+    #[test]
+    fn 離れた部品の間は_重なりの注意を出さない() {
+        let (d, ids) = drawing(vec![
+            rect(0.0, 0.0, 700.0, 2000.0),
+            rect(1000.0, 1999.0, 500.0, 900.0),
+        ]);
+        let o = laid(&d, &ids, roll(850.0));
+        covers(&d, &ids, &o);
+    }
+
+    #[test]
+    fn 紙の上限を超える長さは_重ねて分ける() {
+        let (d, ids) = drawing(vec![rect(0.0, 0.0, 500.0, 12_000.0)]);
+        let o = laid(&d, &ids, roll(850.0));
+        assert_eq!(o.sheets.len(), 3);
+        assert!(
+            o.sheets
+                .iter()
+                .all(|s| s.paper.0 == 850.0 && s.paper.1 <= 5000.0)
+        );
+        covers(&d, &ids, &o);
+        let f = pdf(&d, &ids, &o);
+        for p in pages(&f).unwrap() {
+            assert!((p.w_mm - 850.0).abs() < 0.01 && p.h_mm <= 5000.01, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn 塗りつぶされた帯の中ほどの紙も_抜けない() {
+        // 線のない画像だと、中ほどの紙には縁が掛からない
+        let poly = vec![
+            pt(0.0, 0.0),
+            pt(700.0, 0.0),
+            pt(700.0, 16_000.0),
+            pt(0.0, 16_000.0),
+        ];
+        let c = Region::from_polygons([poly]);
+        let mut o = roll(850.0);
+        o.sheets = arrange(&c, &o).unwrap();
+        assert_eq!(o.sheets.len(), 4);
+        assert!(missing(&c, &o).area() < 0.01);
+    }
+
+    #[test]
+    fn 横に流した帯の_pdf_は_開くと幅がロールの幅で_等倍() {
+        let (d, ids) = drawing(vec![
+            rect(0.0, 0.0, 1000.0, 200.0),
+            rect(100.0, 250.0, 100.0, 100.0),
+        ]);
+        let o = laid(&d, &ids, roll(850.0));
+        assert_eq!(papers(&o), [(1011.0, 850.0)]);
+        let f = pdf(&d, &ids, &o);
+        assert!(String::from_utf8_lossy(&f).contains("/Rotate 90"));
+        let p = &pages(&f).unwrap()[0];
+        assert!(
+            (p.w_mm - 850.0).abs() < 0.01 && (p.h_mm - 1011.0).abs() < 0.01,
+            "{p:?}"
+        );
+        let got = lines(&f, 0).unwrap().paths;
+        assert!(
+            sizes(&got)
+                .iter()
+                .any(|s| (s.0 - 100.0).abs() < 0.05 && (s.1 - 100.0).abs() < 0.05),
+            "{:?}",
+            sizes(&got)
+        );
+        // 縦に流すページは、回さない
+        let (d, ids) = drawing(vec![rect(0.0, 0.0, 100.0, 100.0)]);
+        let o = laid(&d, &ids, roll(850.0));
+        let f = pdf(&d, &ids, &o);
+        assert!(!String::from_utf8_lossy(&f).contains("/Rotate"));
+        assert!((pages(&f).unwrap()[0].w_mm - 850.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn 短いロール紙でも_目盛りが入る長さにする() {
+        let (d, ids) = drawing(vec![rect(0.0, 0.0, 60.0, 700.0)]);
+        let o = laid(&d, &ids, roll(850.0));
+        assert_eq!(papers(&o), [(120.0, 850.0)]);
+        let off = laid(
+            &d,
+            &ids,
+            Print {
+                ruler: false,
+                ..roll(850.0)
+            },
+        );
+        assert_eq!(papers(&off), [(71.0, 850.0)]);
+    }
+
+    #[test]
+    fn ロールの幅は_100_から_5000_mm() {
+        for w in [99.0, 5001.0, f64::NAN] {
+            let why = roll(w).check().unwrap_err();
+            assert!(why.contains("ロールの幅"), "{why}");
+        }
+        for w in [100.0, 5000.0] {
+            assert!(roll(w).check().is_ok());
+        }
+        let (d, _) = drawing(vec![rect(0.0, 0.0, 10.0, 10.0)]);
+        let mut d = d;
+        d.print.kind = Paper::Roll(600.0);
+        let again: Doc = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(again.print, d.print);
+        // ロール紙のない版で保存した作業
+        let old: Print = serde_json::from_str(r#"{"kind":"Auto","picture":"None"}"#).unwrap();
+        assert_eq!((old.kind, old.picture), (Paper::Auto, Shown::None));
+    }
+
+    #[test]
+    fn 画像だけの設定では_線を入れない() {
+        let (d, ids) = pictured();
+        let o = laid(
+            &d,
+            &ids,
+            Print {
+                cut: false,
+                ..bare()
+            },
+        );
+        let o = Print { label: false, ..o };
+        let f = pdf(&d, &ids, &o);
+        assert_eq!(count(&f, &o), 0);
+        assert!(!pages(&f).unwrap()[0].images.is_empty());
+        covers(&d, &ids, &o);
+    }
+
+    #[test]
+    fn 画像だけのロール紙は_画像の端を欠かさない() {
+        let (d, ids) = pictured();
+        let o = laid(
+            &d,
+            &ids,
+            Print {
+                cut: false,
+                ..roll(850.0)
+            },
+        );
+        assert_eq!(papers(&o), [(850.0, 110.0)]);
+    }
+
+    #[test]
+    fn 切り抜いた後の元の写真は_二重に刷らない() {
+        let (mut d, ids) = pictured();
+        let origin = ids[0];
+        let at = d.to_sheet(d.part(origin).unwrap());
+        let area = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
+            .map(|p| at.apply(pt(p.0, p.1)));
+        let cut = d.crop(origin, &area).unwrap();
+        assert!(d.part(origin).unwrap().origin);
+        let names = |parts: &[Id], o: &Print| -> Vec<Id> {
+            chosen(&d, parts, o).iter().map(|p| p.id).collect()
+        };
+        let all = Print {
+            all: true,
+            ..Print::default()
+        };
+        assert_eq!(names(&[], &all), [cut]);
+        let some = Print::default();
+        assert_eq!(names(&[origin, cut], &some), [cut]);
+        assert_eq!(names(&[origin], &some), [origin]);
     }
 }

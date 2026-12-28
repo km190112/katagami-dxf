@@ -1,4 +1,4 @@
-//! 「外形・寸法」のパターン。部品の外形を 1 ファイルにして残し、ほかの作業で実寸のまま置く。
+//! 「カット線」のパターン。部品の外形を 1 ファイルにして残し、ほかの作業で実寸のまま置く。
 
 use super::*;
 use katagami_core::pattern::{self, SaveError, Shape};
@@ -13,6 +13,8 @@ pub enum Pending {
     Delete(PathBuf),
     /// 同じ名前の紙の大きさを上書きする
     Size(katagami_core::store::PaperSize),
+    /// 同じ名前のロールの幅を上書きする
+    Roll(katagami_core::store::RollWidth),
     /// 設定画面の登録の上書き。`from` は直していた登録の番号
     Entry {
         from: Option<usize>,
@@ -177,7 +179,7 @@ impl Editor {
         let p = self.part().ok_or("登録する部品を選んでください。")?;
         if !self.doc.decided(p) {
             return Err(
-                "縮尺が決まっていないので登録できません。先に寸法を決めてください。".into(),
+                "縮尺が決まっていないので登録できません。先に「切り抜き・配置」で寸法を決めてください。".into(),
             );
         }
         let used: Vec<_> = p.lines.iter().filter(|l| l.on).collect();
