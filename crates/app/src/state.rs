@@ -489,6 +489,7 @@ fn recog_state(e: &mut Editor, s: &mut State) {
 }
 
 pub fn state(e: &mut Editor) -> State {
+    e.sync_guide();
     let mut s = State {
         step: e.step,
         out: e.out,
@@ -508,6 +509,13 @@ pub fn state(e: &mut Editor) -> State {
         square_adjust: e.square_adjust,
         ..State::default()
     };
+    if let Some((tip, i, count)) = e.tip() {
+        s.guide_spot = tip.spot;
+        s.guide_title = tip.title.into();
+        s.guide_text = tip.text.into();
+        s.guide_no = i as i32 + 1;
+        s.guide_count = count as i32;
+    }
     let name = e
         .path
         .as_ref()

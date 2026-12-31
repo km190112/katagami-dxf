@@ -1,11 +1,12 @@
 // 手順ごとの右側の欄。
 import { ScrollView } from "std-widgets.slint";
-import { App, Cmd, Field, Out, Step, Tool } from "types.slint";
+import { App, Cmd, Field, Out, Spot, Step, Tool } from "types.slint";
+import { Spotted } from "guide.slint";
 import { Look, Note, Section, Entry, Num, Do, Pick, Check, Choose, Slide, PatternItem, Blink } from "parts.slint";
 
 export component ImportPanel inherits VerticalLayout {
     spacing: 10px;
-    Do { text: "写真・PDF・DXF を開く"; primary: true; cmd: Cmd.open-files; height: 38px; }
+    Spotted { spot: Spot.open; Do { text: "写真・PDF・DXF を開く"; primary: true; cmd: Cmd.open-files; height: 38px; } }
     Do { text: "貼り付け（Ctrl+V）"; cmd: Cmd.paste; }
     Do { text: "保存した作業を開く"; cmd: Cmd.open-work; }
     Note { text: "ファイルは、この画面へドラッグしても開けます。まとめて選ぶこともできます。"; }
@@ -258,7 +259,7 @@ component ScaleGuide inherits Rectangle {
 export component ArrangePanel inherits VerticalLayout {
     spacing: 10px;
     if App.s.measure-stage > 0 || App.s.scale-open: ScaleGuide { }
-    Section {
+    Spotted { spot: Spot.crop; Section {
         title: "切り抜く";
         HorizontalLayout {
             spacing: 6px;
@@ -267,12 +268,12 @@ export component ArrangePanel inherits VerticalLayout {
             Pick { text: "なぞる"; tool: Tool.crop-free; }
         }
         Note { text: "画像の上を囲むと、その中が新しい部品になります。"; }
-    }
+    } }
     TextPanel { title: "文字を入れる（印刷用）"; note: "黒い文字で刷ります。DXF には出ません。"; }
     if App.s.part-count == 0: Note { text: "部品を選ぶと、位置や向きを変えられます。"; }
     if App.s.part-count > 0: PlacePanel { }
     SizePanel { }
-    Section {
+    Spotted { spot: Spot.scale; Section {
         title: "縮尺と寸法を決める";
         if App.s.scale-open: Note { text: "上の「寸法を決める」で 2 点を測るか、ここで幅か高さを入れます。"; }
         if App.s.part-count > 0: VerticalLayout {
@@ -285,7 +286,7 @@ export component ArrangePanel inherits VerticalLayout {
             if App.s.own: Do { text: "全体の縮尺に戻す"; cmd: Cmd.follow-global; }
         }
         Note { text: "大きさを変えると、画像のある部品のカット線は消えます。"; }
-    }
+    } }
     Section {
         title: "作業シート";
         Choose { model: App.sheet-choices; index: App.s.sheet-choice; cmd: Cmd.sheet-choose; }
@@ -433,7 +434,7 @@ export component PenPanel inherits VerticalLayout {
 export component ShapePanel inherits VerticalLayout {
     spacing: 10px;
     if App.s.part-count > 0 && !App.s.decided: Text { text: "縮尺が決まっていません。「切り抜き・配置」で決めてください。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
-    Section {
+    Spotted { spot: Spot.trace; Section {
         title: "外形を認識";
         HorizontalLayout {
             spacing: 6px;
@@ -442,8 +443,8 @@ export component ShapePanel inherits VerticalLayout {
         }
         Check { text: "内側の穴もカット線にする"; on: App.s.holes; cmd: Cmd.holes; enabled: App.s.part-count > 0; }
         if App.s.is-crop: Do { text: "切り抜いた枠をカット線にする"; cmd: Cmd.frame-to-line; }
-    }
-    DrawLines { }
+    } }
+    Spotted { spot: Spot.draw; DrawLines { } }
     EditLines { }
     if App.s.half: InsetLines { }
     if App.s.line-count > 0: RepeatLines { }
@@ -608,8 +609,8 @@ export component OutputPanel inherits VerticalLayout {
     if App.s.out == Out.pdf: PrintPanel { }
     if App.s.out == Out.dxf: VerticalLayout {
         spacing: 10px;
-        Checks { }
-        Section {
+        Spotted { spot: Spot.checks; Checks { } }
+        Spotted { spot: Spot.works; Section {
             title: "出す線";
             HorizontalLayout {
                 spacing: 12px;
@@ -619,8 +620,8 @@ export component OutputPanel inherits VerticalLayout {
             }
             Note { text: App.s.rule-text; }
             Do { text: "線の分け方の設定…"; cmd: Cmd.settings-tab; n: 5; }
-        }
-        Section {
+        } }
+        Spotted { spot: Spot.export; Section {
             title: "DXF を保存";
             Check { text: "選んだ部品だけ出す"; on: App.s.only-selected; cmd: Cmd.only-selected; }
             Text { text: "材料の実測補正"; }
@@ -632,7 +633,7 @@ export component OutputPanel inherits VerticalLayout {
                 if App.s.material-index > 0: Do { text: "消す"; cmd: Cmd.material-delete; }
             }
             Do { text: "DXF を保存…"; primary: true; height: 38px; cmd: Cmd.export; enabled: !App.s.blocked; }
-        }
+        } }
         Section {
             title: "分けて切り、つなぐ";
             if App.s.part-count != 1: Note { text: "分ける部品を 1 つ選んでください。"; }

@@ -4652,3 +4652,101 @@ fn ハーフカットとペンは_パターンに登録しない() {
     assert!(e.message.contains("1 本は入れていません"), "{}", e.message);
     assert_eq!(read(&dir.join("パターン/板.dxf")).paths.len(), 1);
 }
+
+/// 案内を出す設定の画面
+fn guided() -> Editor {
+    let mut e = editor();
+    e.guide.on = true;
+    crate::state::state(&mut e);
+    e
+}
+/// 描き直して、出ている吹き出しの題を返す
+fn shown(e: &mut Editor) -> String {
+    crate::state::state(e).guide_title.to_string()
+}
+
+#[test]
+fn 案内は_初めの画面と_初めて開いた手順で_一度だけ出る() {
+    let mut e = guided();
+    let first = shown(&mut e);
+    assert_eq!(first, "作業の流れ");
+    e.run(Cmd::GuideNext, 0);
+    assert_ne!(shown(&mut e), first);
+    e.run(Cmd::GuideBack, 0);
+    assert_eq!(shown(&mut e), first);
+    // 初めの 1 つから戻っても、消えない
+    e.run(Cmd::GuideBack, 0);
+    assert_eq!(shown(&mut e), first);
+    e.set_dirty = false;
+    for _ in 0..tips(Step::Import).len() {
+        assert_ne!(shown(&mut e), "");
+        e.run(Cmd::GuideNext, 0);
+    }
+    assert_eq!(shown(&mut e), "");
+    assert!(e.set_dirty, "見終えたことを設定に残す");
+    // 手順を飛ばして開いても、その手順の案内だけが出る
+    e.go(Step::Shape);
+    assert_eq!(shown(&mut e), "画像から線を作る");
+    e.go(Step::Import);
+    assert_eq!(shown(&mut e), "");
+    // 途中で離れた案内は、次に開いたときに出し直す
+    e.go(Step::Shape);
+    assert_eq!(shown(&mut e), "画像から線を作る");
+    // 次に起動したときは、見終えた分は出ない
+    let text = serde_json::to_string(&e.set).unwrap();
+    let mut e = Editor::new(serde_json::from_str(&text).unwrap());
+    e.guide.on = true;
+    assert_eq!(shown(&mut e), "");
+}
+
+#[test]
+fn 案内を終えると_どの手順でも出ず_もう一度見ると出る() {
+    let mut e = guided();
+    e.run(Cmd::GuideQuit, 0);
+    for step in [
+        Step::Import,
+        Step::Correct,
+        Step::Arrange,
+        Step::Pen,
+        Step::Shape,
+        Step::Output,
+    ] {
+        e.go(step);
+        assert_eq!(shown(&mut e), "");
+    }
+    // 設定を初期値に戻しても、案内は出し直さない
+    e.run(Cmd::ResetSettings, 0);
+    assert_eq!(shown(&mut e), "");
+    e.run(Cmd::About, 0);
+    e.run(Cmd::GuideAgain, 0);
+    assert!(e.dialog == Dialog::None && e.step == Step::Import);
+    assert_eq!(shown(&mut e), "作業の流れ");
+}
+
+#[test]
+fn 案内は_小窓が閉じるのを待ち_間はほかの操作を受けない() {
+    let mut e = editor();
+    e.run(Cmd::PutRect, 0);
+    let parts = e.doc.parts.len();
+    assert!(parts > 0);
+    e.go(Step::Import);
+    e.dialog = Dialog::Restore;
+    e.guide.on = true;
+    assert_eq!(shown(&mut e), "");
+    e.close_dialog();
+    assert_eq!(shown(&mut e), "作業の流れ");
+    for cmd in [Cmd::SelectAll, Cmd::Delete, Cmd::Undo] {
+        e.run(cmd, 0);
+        assert_eq!(e.doc.parts.len(), parts);
+    }
+    // PDF の画面には指す物がないので、DXF に切り替えてから出す
+    e.run(Cmd::GuideQuit, 0);
+    e.set.guide_seen.clear();
+    e.guide.on = false;
+    e.go(Step::Output);
+    e.run(Cmd::OutPdf, 0);
+    e.guide.on = true;
+    assert_eq!(shown(&mut e), "");
+    e.run(Cmd::OutDxf, 0);
+    assert_eq!(shown(&mut e), "切る前の点検");
+}

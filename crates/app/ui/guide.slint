@@ -1,0 +1,124 @@
+// 初めて使う人への案内。画面を暗くし、指す場所だけを明るく残して、横に吹き出しを出す
+import { App, Cmd, Spot } from "types.slint";
+import { Look, Do } from "parts.slint";
+
+// 案内で指される物を包む。自分の番になったら、場所を知らせる
+export component Spotted inherits VerticalLayout {
+    in property <Spot> spot;
+    // 出たばかりのときは変化が届かないので、一拍おいて自分の番かを見る
+    property <bool> ready;
+    Timer { interval: 1ms; running: !root.ready; triggered => { root.ready = true; } }
+    property <bool> mine: root.ready && App.s.guide-spot == root.spot;
+    property <length> left: root.absolute-position.x;
+    property <length> top: root.absolute-position.y;
+    changed mine => { root.tell(); }
+    changed left => { root.tell(); }
+    changed top => { root.tell(); }
+    changed width => { root.tell(); }
+    changed height => { root.tell(); }
+    function tell() {
+        if (root.mine) {
+            App.spot-x = root.left;
+            App.spot-y = root.top;
+            App.spot-w = root.width;
+            App.spot-h = root.height;
+            App.spot-of = root.spot;
+        }
+    }
+    @children
+}
+
+component Shade inherits Rectangle { background: #0b1018b0; }
+
+export component GuideLayer inherits Rectangle {
+    // 下の欄の上の端。右の欄の続きに重なる所は、明るくしない
+    in property <length> floor;
+    property <Spot> spot: App.s.guide-spot;
+    // 場所が分からないときも、吹き出しは真ん中に出して、先へ進めるようにする
+    property <bool> known: App.spot-of == root.spot;
+    property <length> gap: 14px;
+    property <color> edge: #ffb020;
+    property <length> lowest: root.spot == Spot.hint ? root.height : root.floor;
+    property <length> l: max(0px, App.spot-x - 4px);
+    property <length> t: max(0px, App.spot-y - 4px);
+    property <length> r: min(root.width, App.spot-x + App.spot-w + 4px);
+    property <length> b: max(root.t, min(root.lowest, App.spot-y + App.spot-h + 4px));
+    property <bool> below: root.spot == Spot.steps || root.spot == Spot.tools;
+    property <bool> above: root.spot == Spot.hint;
+    property <bool> right: root.spot == Spot.lists;
+    property <bool> inside: root.spot == Spot.sheet || !root.known;
+    property <bool> upright: root.below || root.above;
+
+    // 後ろの画面は、案内の間は押せない
+    TouchArea { scroll-event(e) => { accept } }
+    if !root.known: Shade { }
+    if root.known: Rectangle {
+        Shade { x: 0; y: 0; width: 100%; height: root.t; }
+        Shade { x: 0; y: root.b; width: 100%; height: parent.height - root.b; }
+        Shade { x: 0; y: root.t; width: root.l; height: root.b - root.t; }
+        Shade { x: root.r; y: root.t; width: parent.width - root.r; height: root.b - root.t; }
+        Rectangle {
+            x: root.l; y: root.t; width: root.r - root.l; height: root.b - root.t;
+            border-width: 2px;
+            border-color: root.edge;
+        }
+    }
+
+    bubble := Rectangle {
+        width: 348px;
+        height: body.preferred-height;
+        x: root.inside ? (root.known ? (root.l + root.r - self.width) / 2 : (root.width - self.width) / 2)
+            : root.upright ? clamp((root.l + root.r - self.width) / 2, 12px, root.width - self.width - 12px)
+            : root.right ? root.r + root.gap
+            : root.l - root.gap - self.width;
+        y: root.inside ? (root.height - self.height) / 2
+            : root.below ? root.b + root.gap
+            : root.above ? root.t - root.gap - self.height
+            : clamp((root.t + root.b - self.height) / 2, 12px, root.height - self.height - 12px);
+        // 吹き出しの矢印
+        if !root.inside: Path {
+            width: root.upright ? 22px : 12px;
+            height: root.upright ? 12px : 22px;
+            x: root.upright ? clamp((root.l + root.r) / 2 - bubble.x - 11px, 14px, bubble.width - 36px)
+                : root.right ? -11px : bubble.width - 1px;
+            y: !root.upright ? clamp((root.t + root.b) / 2 - bubble.y - 11px, 14px, bubble.height - 36px)
+                : root.below ? -11px : bubble.height - 1px;
+            viewbox-width: root.upright ? 22 : 12;
+            viewbox-height: root.upright ? 12 : 22;
+            fill: root.edge;
+            commands: root.below ? "M 0 12 L 11 0 L 22 12 Z"
+                : root.above ? "M 0 0 L 11 12 L 22 0 Z"
+                : root.right ? "M 12 0 L 0 11 L 12 22 Z"
+                : "M 0 0 L 12 11 L 0 22 Z";
+        }
+        Rectangle {
+            background: Look.card;
+            border-radius: 10px;
+            border-width: 2px;
+            border-color: root.edge;
+        }
+        body := VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: App.s.guide-title; font-size: 15px; font-weight: 700; color: Look.ink; horizontal-stretch: 1; wrap: word-wrap; }
+                Text { text: App.s.guide-no + " / " + App.s.guide-count; font-size: 12px; color: Look.soft; vertical-alignment: center; }
+            }
+            Text { text: App.s.guide-text; wrap: word-wrap; color: Look.ink; }
+            HorizontalLayout {
+                spacing: 6px;
+                Do { text: "案内を終える"; cmd: Cmd.guide-quit; horizontal-stretch: 0; }
+                Rectangle { horizontal-stretch: 1; }
+                if App.s.guide-no > 1: Do { text: "戻る"; cmd: Cmd.guide-back; least: 64px; horizontal-stretch: 0; }
+                Do {
+                    text: App.s.guide-no < App.s.guide-count ? "次へ" : "分かりました";
+                    primary: true;
+                    cmd: Cmd.guide-next;
+                    least: 84px;
+                    horizontal-stretch: 0;
+                }
+            }
+        }
+    }
+}

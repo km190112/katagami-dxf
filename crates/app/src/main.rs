@@ -13,7 +13,7 @@ mod state;
 mod trash;
 mod update;
 
-use editor::{BUSY, Button, Editor, Mods, SQUARES, Then, recog_allows};
+use editor::{BUSY, Button, Editor, Mods, SQUARES, Then, is_guide, recog_allows};
 use katagami_core::geom::pt;
 use katagami_core::photo::{self, Lens, Shot};
 use katagami_core::store::{self, AutoSave, Settings};
@@ -323,6 +323,9 @@ impl Main {
         {
             // 外形の認識の画面では、ほかの操作は効かせない
             let mut e = self.ed.borrow_mut();
+            if e.tip().is_some() && !is_guide(cmd) {
+                return;
+            }
             if e.recog.is_some() && !recog_allows(cmd) {
                 e.warn(BUSY);
                 drop(e);
@@ -1027,6 +1030,17 @@ impl Main {
             return true;
         }
         let is = |k: Key| text == slint::SharedString::from(k).as_str();
+        // 案内の間は、案内を進めるキーだけを効かせる
+        if self.ed.borrow().tip().is_some() {
+            if is(Key::Escape) {
+                self.run(Cmd::GuideQuit, 0);
+            } else if is(Key::Return) || is(Key::RightArrow) {
+                self.run(Cmd::GuideNext, 0);
+            } else if is(Key::LeftArrow) {
+                self.run(Cmd::GuideBack, 0);
+            }
+            return true;
+        }
         let typing = self.ui.upgrade().is_some_and(|u| {
             let g = u.global::<App>();
             g.get_typing() > 0 || g.get_renaming() > 0
@@ -1355,6 +1369,7 @@ fn start(quiet: bool, dir: &Path) -> Result<(MainWindow, Shared), Box<dyn std::e
     let (set, note) = Settings::load(&settings);
     let (auto, left) = AutoSave::start(&dir.join("autosave"));
     let mut ed = Editor::new(set);
+    ed.guide.on = !quiet;
     if let Some(t) = note {
         ed.warn(t);
     }
@@ -1400,7 +1415,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.get(1)
                 .ok_or("--shots の後に保存先を指定してください")?,
         );
-        return shots::run(&dir, args.get(2).is_some_and(|a| a == "--light"));
+        let only = args.iter().position(|a| a == "--only");
+        let only = only.and_then(|i| args.get(i + 1));
+        let light = args.iter().any(|a| a == "--light");
+        return shots::run(&dir, light, only.map_or("", |s| s));
     }
     if args.first().is_some_and(|a| a == "--speed") {
         shots::speed();

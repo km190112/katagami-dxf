@@ -1,10 +1,11 @@
 import { ScrollView, Palette } from "std-widgets.slint";
-import { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow, SortRow } from "types.slint";
+import { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow, SortRow, Spot } from "types.slint";
 import { Look, Note, Do, Row, PartLine } from "parts.slint";
 import { ImportPanel, CorrectPanel, ArrangePanel, PenPanel, ShapePanel, OutputPanel, RecogPanel } from "panels.slint";
 import { Dialogs } from "dialogs.slint";
+import { Spotted, GuideLayer } from "guide.slint";
 
-export { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow, SortRow }
+export { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow, SortRow, Spot }
 
 component StepTab inherits Rectangle {
     in property <Step> step;
@@ -69,6 +70,12 @@ export component MainWindow inherits Window {
     // 寸法の案内は右の欄の一番上に出るので、始まったら上まで戻す
     property <int> measuring: App.s.measure-stage;
     changed measuring => { if (self.measuring == 1 || self.measuring == 2) { panel.content-y = 0px; } }
+    // 案内が右の欄の中を指すときは、見える所まで送る
+    property <Spot> pointed: App.s.guide-spot;
+    changed pointed => { if (self.pointed != Spot.none) { panel.content-y = 0px; } }
+    property <length> beyond: App.spot-of != self.pointed || App.spot-of == Spot.hint || App.spot-of == Spot.none ? 0px
+        : min(App.spot-y + App.spot-h + 12px - panel.absolute-position.y - panel.height, App.spot-y - panel.absolute-position.y - 12px);
+    changed beyond => { if (self.beyond > 0.5px) { panel.content-y = max(panel.visible-height - panel.content-height, panel.content-y - self.beyond); } }
     out property <length> panel-hidden: max(0px, panel.content-height - panel.visible-height);
 
     public function focus-canvas() { keys.focus(); }
@@ -101,7 +108,7 @@ export component MainWindow inherits Window {
                     spacing: 4px;
                     VerticalLayout {
                         alignment: center;
-                        if !App.s.recog: HorizontalLayout {
+                        if !App.s.recog: Spotted { spot: Spot.steps; HorizontalLayout {
                             spacing: 2px;
                             StepTab { no: 1; text: "取り込み"; step: Step.import; }
                             StepTab { no: 2; text: "補正"; step: Step.correct; }
@@ -109,12 +116,12 @@ export component MainWindow inherits Window {
                             StepTab { no: 4; text: "ペン線"; step: Step.pen; }
                             StepTab { no: 5; text: "カット線"; step: Step.shape; }
                             StepTab { no: 6; text: "点検・出力"; step: Step.output; }
-                        }
+                        } }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
                         alignment: center;
-                        HorizontalLayout {
+                        Spotted { spot: Spot.tools; HorizontalLayout {
                             spacing: 6px;
                             Do { text: "元に戻す"; cmd: Cmd.undo; enabled: App.s.can-undo; }
                             Do { text: "やり直す"; cmd: Cmd.redo; enabled: App.s.can-redo; }
@@ -122,7 +129,7 @@ export component MainWindow inherits Window {
                             Do { text: "別名で保存"; cmd: Cmd.save-as; }
                             Do { text: "設定"; cmd: Cmd.settings-open; enabled: !App.s.recog; }
                             Do { text: "情報"; cmd: Cmd.about; enabled: !App.s.recog; }
-                        }
+                        } }
                     }
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Look.line; }
@@ -173,6 +180,8 @@ export component MainWindow inherits Window {
                         Do { text: "＋ ファイルを追加"; cmd: Cmd.open-files; }
                     }
                     Rectangle { x: parent.width - 1px; width: 1px; background: Look.line; }
+                    // 中身のない Spotted は高さの上限が 0 になり、画面が縮む。空の四角を入れておく
+                    Spotted { spot: Spot.lists; width: 100%; height: 100%; Rectangle { } }
                 }
 
                 canvas := Rectangle {
@@ -208,6 +217,7 @@ export component MainWindow inherits Window {
                             accept
                         }
                     }
+                    Spotted { spot: Spot.sheet; width: 100%; height: 100%; Rectangle { } }
                     // 出力の画面の帯。TouchArea を持たないので、下のシートの操作は遮らない
                     if App.s.step == Step.output || App.s.recog: Rectangle {
                         y: 0;
@@ -235,6 +245,7 @@ export component MainWindow inherits Window {
                     width: 304px;
                     background: Look.card;
                     Rectangle { x: 0; width: 1px; background: Look.line; }
+                    Spotted { spot: Spot.panel; width: 100%; height: 100%; Rectangle { } }
                     panel := ScrollView {
                         x: 1px;
                         width: parent.width - 1px;
@@ -255,9 +266,10 @@ export component MainWindow inherits Window {
                 }
             }
 
-            Rectangle {
+            foot := Rectangle {
                 height: 58px;
                 background: Look.card;
+                Spotted { spot: Spot.hint; width: 100%; height: 100%; Rectangle { } }
                 Rectangle { y: 0; height: 1px; background: Look.line; }
                 VerticalLayout {
                     padding-left: 12px;
@@ -283,5 +295,6 @@ export component MainWindow inherits Window {
             }
         }
         if App.s.dialog != Dialog.none: Dialogs { }
+        if App.s.guide-spot != Spot.none: GuideLayer { floor: foot.absolute-position.y; }
     }
 }

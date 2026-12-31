@@ -142,6 +142,8 @@ pub struct Settings {
     /// 線の分け方と、DXF に出す線 (カット、ハーフカット、ペン)
     pub rule: Rule,
     pub works: [bool; 3],
+    /// 見終えた案内の名前
+    pub guide_seen: Vec<String>,
 }
 
 impl Default for Settings {
@@ -176,6 +178,7 @@ impl Default for Settings {
             pdf_default: None,
             rule: Rule::default(),
             works: [true; 3],
+            guide_seen: vec![],
         }
     }
 }
@@ -240,6 +243,7 @@ impl Settings {
                 && s.name.chars().count() <= MAX_SIZE_NAME
         });
         self.sizes.truncate(MAX_SIZES);
+        self.guide_seen.truncate(20);
         // 補正の倍率が 0 などだと、寸法のつぶれた型紙ができる
         let fine = |v: f64| v > 0.5 && v < 2.0;
         self.materials.retain(|m| fine(m.x) && fine(m.y));

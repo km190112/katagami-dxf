@@ -370,6 +370,10 @@ component AboutDialog inherits Card {
                 Do { text: "GitHub のページを開く"; cmd: Cmd.github; }
                 Do { text: "最新版を確かめる"; enabled: !App.s.update-busy; cmd: Cmd.update-check; }
             }
+            HorizontalLayout {
+                alignment: start;
+                Do { text: "使い方の案内をもう一度見る"; cmd: Cmd.guide-again; }
+            }
             if App.s.update-text != "": Text { text: App.s.update-text; wrap: word-wrap; }
             if App.s.update-newer: HorizontalLayout {
                 alignment: start;

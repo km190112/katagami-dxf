@@ -2,7 +2,7 @@
 //! 使う人の設定や自動保存には触らない。
 
 use crate::editor::Editor;
-use crate::editor::{Button, Mods, Then};
+use crate::editor::{Button, Mods, Then, tips};
 use crate::update::{Check, Version};
 use crate::{Cmd, Dialog, Field, MainWindow, Shared, Step, Tool, start};
 use katagami_core::geom::{Affine, Pt, Rect, pt};
@@ -875,6 +875,32 @@ fn scenes() -> Vec<(&'static str, Run)> {
             e.run(Cmd::FitSelected, 0);
         }),
     );
+    // 案内の吹き出しを、ふつうの窓と小さい窓で 1 つずつ
+    for small in ["", "_小さい窓"] {
+        for step in [
+            Step::Import,
+            Step::Correct,
+            Step::Arrange,
+            Step::Pen,
+            Step::Shape,
+            Step::Output,
+        ] {
+            for i in 0..tips(step).len() {
+                let name = format!("99m_案内_{}_{}{small}", step as usize + 1, i + 1);
+                add(
+                    name.leak(),
+                    Box::new(move |e| {
+                        if i > 0 {
+                            return e.run(Cmd::GuideNext, 0);
+                        }
+                        e.guide.on = true;
+                        e.set.guide_seen.clear();
+                        e.go(step);
+                    }),
+                );
+            }
+        }
+    }
     v
 }
 
@@ -992,7 +1018,8 @@ fn save(ui: &MainWindow, dir: &Path, name: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-pub fn run(dir: &Path, light: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// `only` があれば、名前がそれで始まる場面だけを撮る。操作は全部通す。
+pub fn run(dir: &Path, light: bool, only: &str) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let (ui, app) = start(true, &dir.join("設定"))?;
     // パターンは撮影の保存先に置く。ソフトの横には作らない
@@ -1001,12 +1028,19 @@ pub fn run(dir: &Path, light: bool) -> Result<(), Box<dyn std::error::Error>> {
     ui.window().set_size(LogicalSize::new(1320.0, 840.0));
     let timer = Rc::new(Timer::default());
     let scenes = scenes();
+    let only = only.to_string();
     let (mut i, mut wait, mut part) = (0usize, 0u32, 0u32);
     let (weak, keep, out, shared): (_, _, _, Shared) =
         (ui.as_weak(), timer.clone(), dir.to_path_buf(), app.clone());
     // 操作 → 描画 → 右の欄を送りながら撮影、の順に進める
     timer.start(TimerMode::Repeated, Duration::from_millis(60), move || {
         let Some(ui) = weak.upgrade() else { return };
+        if part == 0 && wait == 4 {
+            while let Some((_, f)) = scenes.get(i).filter(|s| !s.0.starts_with(&only)) {
+                f(&mut shared.ed.borrow_mut());
+                i += 1;
+            }
+        }
         wait += 1;
         if wait < 5 {
             return;
@@ -1065,7 +1099,10 @@ pub fn run(dir: &Path, light: bool) -> Result<(), Box<dyn std::error::Error>> {
         // 右の欄に続きがあれば、送って撮る
         let hidden = ui.get_panel_hidden();
         let done = -ui.get_panel_scroll();
-        if hidden - done > 1.0 && shared.ed.borrow().dialog == Dialog::None {
+        if hidden - done > 1.0
+            && shared.ed.borrow().dialog == Dialog::None
+            && shared.ed.borrow().tip().is_none()
+        {
             part += 1;
             ui.set_panel_scroll(-(done + 620.0).min(hidden));
             wait = 6;

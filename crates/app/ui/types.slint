@@ -13,6 +13,9 @@ export enum Tool {
 
 export enum Dialog { none, pdf, dxf-unit, dxf-sort, lens, material, settings, settings-entry, settings-reset, recognize-discard, recognize-replace, trace-replace, about, confirm, restore, pattern-overwrite, pattern-delete, size-overwrite }
 
+// 案内の吹き出しが指す場所
+export enum Spot { none, steps, open, lists, sheet, panel, hint, tools, crop, scale, trace, draw, checks, works, export }
+
 export enum Cmd {
     // 共通
     open-files, open-work, copy, paste, save, save-as, undo, redo, delete, select-all, cancel, enter, straighten,
@@ -26,6 +29,7 @@ export enum Cmd {
     silhouette, recognize, recog-prev, recog-next, recog-apply, recog-replace, recog-keep,
     recog-quit, recog-discard,
     fit, fit-selected, zoom-in, zoom-out, close-dialog, about,
+    guide-next, guide-back, guide-quit, guide-again,
     github, update-check, update-page,
     select-source, select-part, place-source, delete-source,
     // 取り込み
@@ -325,6 +329,13 @@ export struct State {
     update-busy: bool,
     update-newer: bool,
     dialog-text: string,
+
+    // 初めて使う人への案内
+    guide-spot: Spot,
+    guide-title: string,
+    guide-text: string,
+    guide-no: int,
+    guide-count: int,
 }
 
 export global App {
@@ -351,6 +362,12 @@ export global App {
     in property <string> version;
     in property <image> canvas;
     in property <image> page;
+    // 案内で指す物の場所。どれの場所かを spot-of に入れる
+    in-out property <Spot> spot-of;
+    in-out property <length> spot-x;
+    in-out property <length> spot-y;
+    in-out property <length> spot-w;
+    in-out property <length> spot-h;
     // 文字の欄に入力している間は 1 以上
     in-out property <int> typing: 0;
     // 左の一覧で名前を書き換えている部品の番号。0 なら書き換えていない

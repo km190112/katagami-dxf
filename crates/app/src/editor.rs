@@ -3,6 +3,7 @@
 use crate::{Cmd, Dialog, Field, Out, Step, Tool, update};
 
 mod config;
+mod guide;
 mod lines;
 
 mod paper;
@@ -12,6 +13,7 @@ pub use recognize::{BUSY, Recog, recog_allows};
 mod sizes;
 mod texts;
 mod works;
+pub use guide::{Guide, is_guide, tips};
 use katagami_core::cut::{self, Joint, Split};
 use katagami_core::doc::{
     Clip, CutLine, Doc, Finish, Id, Image, Label, Line, LineKind, Part, ScaleBy,
@@ -301,6 +303,7 @@ pub struct Editor {
     pub set: Settings,
     /// 設定を変えたので、保存が要る
     pub set_dirty: bool,
+    pub guide: Guide,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
     merge: Option<(Field, Instant)>,
@@ -416,6 +419,7 @@ impl Editor {
             doc,
             set,
             set_dirty: false,
+            guide: Guide::default(),
             undo: vec![],
             redo: vec![],
             merge: None,
@@ -2595,6 +2599,14 @@ impl Editor {
     fn try_run(&mut self, cmd: Cmd, n: i32) -> Result<(), String> {
         let index = n.max(0) as usize;
         let id = n.max(0) as Id;
+        if is_guide(cmd) {
+            self.guide_command(cmd);
+            return Ok(());
+        }
+        // Tab キーで後ろのボタンへ移っても、案内の間は動かさない
+        if self.tip().is_some() {
+            return Ok(());
+        }
         if self.recog.is_some() || cmd == Cmd::Recognize {
             return self.recog_command(cmd, index);
         }
@@ -3237,6 +3249,7 @@ impl Editor {
                         sheets: std::mem::take(&mut s.sheets),
                         sheet_default: std::mem::take(&mut s.sheet_default),
                         pattern_dir: std::mem::take(&mut s.pattern_dir),
+                        guide_seen: std::mem::take(&mut s.guide_seen),
                         ..Settings::default()
                     };
                     // 大きさは、登録の初期値へ戻す
@@ -3251,6 +3264,10 @@ impl Editor {
             }
             // ファイルやクリップボードを使う命令は、main.rs で扱う
             Cmd::OpenFiles
+            | Cmd::GuideNext
+            | Cmd::GuideBack
+            | Cmd::GuideQuit
+            | Cmd::GuideAgain
             | Cmd::OpenWork
             | Cmd::Paste
             | Cmd::Save
