@@ -4653,6 +4653,21 @@ fn ハーフカットとペンは_パターンに登録しない() {
     assert_eq!(read(&dir.join("パターン/板.dxf")).paths.len(), 1);
 }
 
+#[test]
+fn 名前と始めの絵は_何も開いていないときに出る() {
+    let mut e = editor();
+    let s = crate::state::state(&mut e);
+    assert_eq!(s.title, "名前のない作業 - カタトリ");
+    assert!(s.blank);
+    // 取り込みの画面だけに出す
+    e.go(Step::Arrange);
+    assert!(!crate::state::state(&mut e).blank);
+    // 何か開いたら、取り込みの画面へ戻っても出さない
+    let (mut e, _) = board();
+    e.go(Step::Import);
+    assert!(!crate::state::state(&mut e).blank);
+}
+
 /// 案内を出す設定の画面
 fn guided() -> Editor {
     let mut e = editor();

@@ -1,4 +1,8 @@
-# 型紙DXF (katagami-dxf)
+<img src="docs/images/icon.svg" width="96" alt="カタトリのアイコン">
+
+# カタトリ
+
+0.17.0 までの名前は「型紙DXF」です。設定と保存した作業は、そのまま使えます。
 
 写真・PDF・DXF から、カッティングプロッタの制御ソフトへ渡せる**実寸の型紙 DXF** を作る Windows 用のソフトです。
 画面も説明もすべて日本語です。写真や図面を外部へ送ることはありません。接続するのは「情報」の「最新版を確かめる」を押したときだけです。
@@ -7,7 +11,7 @@
 
 ## ダウンロード
 
-[最新版のページ](https://github.com/km190112/katagami-dxf/releases/latest)から zip を保存し、全部を展開して `katagami-dxf.exe` を開きます。インストールは要りません。
+[最新版のページ](https://github.com/km190112/katagami-dxf/releases/latest)から zip を保存し、全部を展開して `katatori.exe` を開きます。インストールは要りません。
 署名を付けていないので、初めて開くときに Windows の警告が出ることがあります。
 
 ## できること
@@ -88,7 +92,7 @@
 
 ### パターンを渡す
 
-登録したパターンは、`katagami-dxf.exe` と同じ場所の `パターン` フォルダに、1 つずつ DXF で入っています。保存先は「設定」で変えられます。
+登録したパターンは、`katatori.exe` と同じ場所の `パターン` フォルダに、1 つずつ DXF で入っています。保存先は「設定」で変えられます。
 ファイルを渡し、相手の `パターン` フォルダに入れてもらえば、同じ形を使えます。
 
 ### 主なキー
@@ -132,7 +136,7 @@
 cargo run --release -p katagami-dxf
 ```
 
-実行ファイルは `target/release/katagami-dxf.exe` にできます。1 つのファイルだけで動きます。
+実行ファイルは `target/release/katatori.exe` にできます。1 つのファイルだけで動きます。
 人に配るときは `pwsh -File scripts/build-release.ps1` で `dist` に作ります (作った人のフォルダ名が中に残りません)。
 設定と自動保存は `%LOCALAPPDATA%\katagami-dxf` に入ります。
 
@@ -144,7 +148,7 @@ cargo test --workspace
 
 - `crates/katagami-core` — 計算と入出力。画面に依存しません
 - `crates/app` — 画面。編集の中身 `src/editor.rs` は、画面なしでテストできます
-- `katagami-dxf --shots <フォルダ>` で全部の画面を撮影し、`--speed` で大きい写真での速さを測ります
+- `katatori --shots <フォルダ>` で全部の画面を撮影し、`--speed` で大きい写真での速さを測ります
 - 画面を変えたら `python scripts/make-manual.py` で取扱説明書を作り直してください (手順はファイルの初めにあります)
 - 依存する部品を変えたら `python scripts/make-notices.py` でライセンスの一覧を作り直してください
 - 何をどう決めたかは [要件定義](docs/要件定義.html) と [業務と機能の地図](docs/業務と機能の地図.html) にあります

@@ -1,5 +1,5 @@
 ﻿# アプリを実際のマウス・キー・クリップボードで確かめる。
-#   pwsh -File scripts/check-real-input.ps1 -Exe target/release/katagami-dxf.exe -OutDir <保存先>
+#   pwsh -File scripts/check-real-input.ps1 -Exe target/release/katatori.exe -OutDir <保存先>
 # 実行中の約 25 秒はマウスとキーボードに触らないこと。
 # クリップボードは空か文字だけのときに使い、終わったら元に戻す。画像などが入っていれば貼り付けの確認を飛ばす。
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$OutDir)
@@ -75,7 +75,7 @@ $p = Start-Process $Exe -PassThru
 $src = $null
 try {
   $limit = (Get-Date).AddSeconds(10)
-  while (($h = [W]::Find($p.Id, '型紙DXF')) -eq 0) { if ((Get-Date) -gt $limit) { throw '窓が開きません' }; Start-Sleep -Milliseconds 100 }
+  while (($h = [W]::Find($p.Id, 'カタトリ')) -eq 0) { if ((Get-Date) -gt $limit) { throw '窓が開きません' }; Start-Sleep -Milliseconds 100 }
   [void][W]::SetWindowPos($h, [IntPtr](-1), 260, 40, 1500, 900, 0x40); Start-Sleep -Milliseconds 800   # 最前面
   # 窓の題名の帯を押して前に出す
   Invoke-Click 800 52

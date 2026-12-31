@@ -582,6 +582,12 @@ mod tests {
     use crate::print::{Facing, Paper};
     use crate::rule::Work;
 
+    /// ソフトの名前が変わっても、前の版の設定と自動保存をそのまま使う
+    #[test]
+    fn 設定の場所は_名前を変えても動かさない() {
+        assert!(data_dir().ends_with("katagami-dxf"));
+    }
+
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("katagami_store_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

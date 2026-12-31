@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>型紙DXF 取扱説明書</title>
+<title>カタトリ 取扱説明書</title>
 <style>
 :root{--bg:#f7f8f8;--panel:#fff;--ink:#1d2628;--sub:#566367;--line:#d3dadc;--key:#1b5fd0;--fill:#e9eff0;--mark:#fbeae6;--cut:#c2331f;color-scheme:light}
 @media (prefers-color-scheme:dark){:root{--bg:#141a1c;--panel:#1c2427;--ink:#e6ecee;--sub:#a3b0b4;--line:#38454a;--key:#8db8ff;--fill:#263135;--mark:#3a2521;--cut:#ff8a73;color-scheme:dark}}
@@ -78,8 +78,10 @@ figcaption{margin-top:6px;color:var(--sub);font-size:14px}
 </ol>
 </nav>
 <main>
-<h1>型紙DXF 取扱説明書</h1>
-<p class="sub">版 {{版}}　対象: Windows 11（64 ビット）</p>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="72" height="72" style="float:left;margin:4px 16px 4px 0" role="img" aria-label="カタトリのアイコン"><rect x="8" y="8" width="240" height="240" rx="54" fill="#2563d9"/><path d="M74 98 Q112 96 116 52 L172 70 Q152 122 194 134 L186 206 H74 Z" fill="#ffffff" transform="translate(-34 8)"/><g transform="translate(24 -10)"><path d="M74 98 Q112 96 116 52 L172 70 Q152 122 194 134 L186 206 H74 Z" fill="none" stroke="#2563d9" stroke-width="28" stroke-linejoin="round"/><path d="M74 98 Q112 96 116 52 L172 70 Q152 122 194 134 L186 206 H74 Z" fill="none" stroke="#ffb020" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/></g></svg>
+<h1>カタトリ 取扱説明書</h1>
+<p class="sub">版 {{版}}　対象: Windows 11（64 ビット）　0.17.0 までの名前は「型紙DXF」</p>
+<div style="clear:both"></div>
 
 <h2 id="about">このソフトでできること</h2>
 <p>写真・PDF・図面から、カッティングプロッタの制御ソフトへ渡せる<b>実寸の型紙</b>を作ります。プロッタがなくても、ふつうのプリンタで実寸の型紙を印刷できます。</p>
@@ -92,13 +94,13 @@ figcaption{margin-top:6px;color:var(--sub);font-size:14px}
 <h2 id="before">使う前に</h2>
 <h3>用意する</h3>
 <ol>
-<li><code>katagami-dxf.exe</code> を、「ドキュメント」などの自分が書き込めるフォルダに置きます。</li>
+<li><code>katatori.exe</code> を、「ドキュメント」などの自分が書き込めるフォルダに置きます。</li>
 <li>ダブルクリックで始めます。インストールは要りません。</li>
 </ol>
 <p>始めるときに「Windows によって PC が保護されました」と出ることがあります。発行元の署名を付けていないためです。入手元が正しいことを確かめてから、「詳細情報」→「実行」を選びます。</p>
 <div class="tip"><p><b>「Program Files」には置かないでください。</b>ソフトと同じ場所にパターンのフォルダを作るので、書き込めない場所では登録ができません。</p></div>
 <h3>やめるとき（取り除き方）</h3>
-<p><code>katagami-dxf.exe</code> と、設定の入ったフォルダ <code>%LOCALAPPDATA%\katagami-dxf</code> を消します。登録したパターンを残したいときは、先に「パターン」フォルダを別の場所へ移します。</p>
+<p><code>katatori.exe</code> と、設定の入ったフォルダ <code>%LOCALAPPDATA%\katagami-dxf</code> を消します。登録したパターンを残したいときは、先に「パターン」フォルダを別の場所へ移します。</p>
 
 <h2 id="screen">画面の見方</h2>
 {{図 11b_カット線_認識|手順 5 の画面||606:26 150:470 560:300 1270:85 640:800 1095:818}}
@@ -518,6 +520,7 @@ figcaption{margin-top:6px;color:var(--sub);font-size:14px}
 <li>画面の上の <b>情報</b> を押します。</li>
 <li><b>最新版を確かめる</b> を押します。新しい版があれば、その番号と <b>ダウンロードのページを開く</b> が出ます。</li>
 <li>zip を保存して展開し、古いフォルダの <code>パターン</code> を新しいフォルダへ写します。設定と自動の控えは、そのまま使えます。</li>
+<li>0.17.0 までの版から替えるときは、実行ファイルの名前が <code>katagami-dxf.exe</code> から <code>katatori.exe</code> に変わります。ショートカットやタスクバーのピン留めは、作り直してください。</li>
 </ol>
 <p>GitHub に接続するのは、このボタンを押したときだけです。自動では入れ替わりません。</p>
 

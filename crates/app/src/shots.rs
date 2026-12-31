@@ -335,6 +335,7 @@ fn scenes() -> Vec<(&'static str, Run)> {
             e.update = Check::Newer(Version::parse("999.0.0").expect("版"));
         }),
     );
+    add("25c_小窓_情報_小さい窓", Box::new(|_| {}));
     add("26_小窓_確かめ", Box::new(|e| e.dialog = Dialog::Confirm));
     add(
         "27_小窓_復旧",
@@ -1050,7 +1051,8 @@ pub fn run(dir: &Path, light: bool, only: &str) -> Result<(), Box<dyn std::error
                 Some((name, f)) => {
                     let g = ui.global::<crate::App>();
                     g.set_renaming(0);
-                    if name.starts_with('8') || name.starts_with('9') {
+                    // 小さい窓で撮った後は、ここで元の大きさに戻す
+                    if ["26", "8", "9"].iter().any(|n| name.starts_with(n)) {
                         ui.window().set_size(LogicalSize::new(1320.0, 840.0));
                     }
                     // 右の欄が切れないかを、小さい窓でも確かめる

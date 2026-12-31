@@ -523,7 +523,11 @@ pub fn state(e: &mut Editor) -> State {
         .map_or("名前のない作業".into(), |n| {
             n.to_string_lossy().into_owned()
         });
-    s.title = format!("{}{name} - 型紙DXF", if e.dirty() { "● " } else { "" }).into();
+    s.title = format!("{}{name} - カタトリ", if e.dirty() { "● " } else { "" }).into();
+    s.blank = e.step == Step::Import
+        && e.recog.is_none()
+        && e.doc.sources.is_empty()
+        && e.doc.parts.is_empty();
     let zoom = e.view().zoom;
     s.zoom = if e.in_image() || e.recog.is_some() {
         format!("{:.0}%", zoom * 100.0)

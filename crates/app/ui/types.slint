@@ -336,6 +336,8 @@ export struct State {
     guide-text: string,
     guide-no: int,
     guide-count: int,
+    // 何も開いていない、始めの画面
+    blank: bool,
 }
 
 export global App {
@@ -360,6 +362,7 @@ export global App {
     in property <[string]> saved-lenses;
     in property <string> notices;
     in property <string> version;
+    in property <string> released;
     in property <image> canvas;
     in property <image> page;
     // 案内で指す物の場所。どれの場所かを spot-of に入れる

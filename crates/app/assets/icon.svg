@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<title>カタトリ</title>
+<rect x="8" y="8" width="240" height="240" rx="54" fill="#2563d9"/>
+<path d="M74 98 Q112 96 116 52 L172 70 Q152 122 194 134 L186 206 H74 Z" fill="#ffffff" transform="translate(-34 8)"/>
+<g transform="translate(24 -10)">
+<path d="M74 98 Q112 96 116 52 L172 70 Q152 122 194 134 L186 206 H74 Z" fill="none" stroke="#2563d9" stroke-width="28" stroke-linejoin="round"/>
+<path d="M74 98 Q112 96 116 52 L172 70 Q152 122 194 134 L186 206 H74 Z" fill="none" stroke="#ffb020" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

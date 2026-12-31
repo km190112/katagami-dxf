@@ -217,6 +217,17 @@ export component MainWindow inherits Window {
                             accept
                         }
                     }
+                    // 始めの画面の名前。触っても、下のシートの操作を遮らない
+                    if App.s.blank: VerticalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        opacity: 0.6;
+                        HorizontalLayout {
+                            alignment: center;
+                            Image { source: @image-url("../assets/icon.svg"); width: 96px; height: 96px; }
+                        }
+                        Text { text: "カタトリ"; horizontal-alignment: center; font-size: 26px; font-weight: 700; color: Look.ink; }
+                    }
                     Spotted { spot: Spot.sheet; width: 100%; height: 100%; Rectangle { } }
                     // 出力の画面の帯。TouchArea を持たないので、下のシートの操作は遮らない
                     if App.s.step == Step.output || App.s.recog: Rectangle {

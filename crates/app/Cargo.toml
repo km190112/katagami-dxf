@@ -6,6 +6,11 @@ license.workspace = true
 publish.workspace = true
 description = "写真・PDF・DXF から、実寸の型紙 DXF を作る"
 
+# 使う人に見える実行ファイルの名前
+[[bin]]
+name = "katatori"
+path = "src/main.rs"
+
 [dependencies]
 katagami-core = { path = "../katagami-core" }
 slint = { version = "1.19.1", features = ["unstable-winit-030", "raw-window-handle-06"] }
@@ -25,3 +30,5 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 slint-build = "1.19.1"
+# exe にアイコンと名前を入れる
+winresource = "0.1.34"

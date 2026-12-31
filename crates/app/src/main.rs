@@ -1,8 +1,8 @@
 //! 写真・PDF・DXF から、実寸の型紙 DXF を作る。
 //!
-//! `katagami-dxf [ファイル…]`        開いて始める
-//! `katagami-dxf --shots <フォルダ> [--light]`  全部の画面を自分で操作して撮る (開発用)
-//! `katagami-dxf --speed`            大きい写真での速さを測る (開発用)
+//! `katatori [ファイル…]`        開いて始める
+//! `katatori --shots <フォルダ> [--light]`  全部の画面を自分で操作して撮る (開発用)
+//! `katatori --speed`            大きい写真での速さを測る (開発用)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod draw;
@@ -408,7 +408,7 @@ impl Main {
             Cmd::OpenWork => {
                 let d = self
                     .dialog("保存した作業を開く")
-                    .add_filter("型紙DXF の作業", &[store::EXT]);
+                    .add_filter("カタトリの作業", &[store::EXT]);
                 match d.pick_file().await {
                     Some(f) => self.open(&[f.path().into()]),
                     None => Ok(()),
@@ -540,7 +540,7 @@ impl Main {
                 let name = format!("{}.{}", self.ed.borrow().base_name(), store::EXT);
                 let d = self
                     .dialog("作業を保存")
-                    .add_filter("型紙DXF の作業", &[store::EXT])
+                    .add_filter("カタトリの作業", &[store::EXT])
                     .set_file_name(name);
                 match d.save_file().await {
                     Some(chosen) => {
@@ -1091,6 +1091,19 @@ fn owner_of(window: &slint::Window) -> isize {
         .unwrap_or(0)
 }
 
+/// 窓の左上とタスクバーの絵。exe に入れた物から、画面の拡大率に合う大きさを選ぶ。
+fn set_icon(window: &slint::Window) {
+    use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+    window.with_winit_window(|w| {
+        let icon = |points: f64| {
+            let n = (points * w.scale_factor()).round() as u32;
+            winit::window::Icon::from_resource(1, Some((n, n).into())).ok()
+        };
+        w.set_window_icon(icon(16.0));
+        w.set_taskbar_icon(icon(32.0));
+    });
+}
+
 /// 別のスレッドで走らせて、画面を止めずに終わるのを待つ。
 async fn aside<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -1319,7 +1332,11 @@ fn connect(ui: &MainWindow, app: &Shared) {
     // Slint 1.19 の winit 側はファイルのドロップを処理しないので、下の層から受け取る
     ui.window().on_winit_window_event({
         let (app, dropped) = (app.clone(), Rc::new(RefCell::new(Vec::new())));
-        move |_, event| {
+        move |window, event| {
+            // 拡大率の違うディスプレイへ移ったら、合う大きさの絵に替える
+            if let winit::event::WindowEvent::ScaleFactorChanged { .. } = event {
+                set_icon(window);
+            }
             if let winit::event::WindowEvent::DroppedFile(path) = event {
                 // まとめて落とすと 1 つずつ届くので、そろうのを待って開く
                 dropped.borrow_mut().push(path.clone());
@@ -1394,6 +1411,7 @@ fn start(quiet: bool, dir: &Path) -> Result<(MainWindow, Shared), Box<dyn std::e
     });
     let g = ui.global::<App>();
     g.set_version(env!("CARGO_PKG_VERSION").into());
+    g.set_released(update::RELEASED.into());
     // 全文は長いので、画面には一覧だけを出す
     let notices = include_str!("../../../THIRD-PARTY-NOTICES.txt");
     let list = notices.split("\n====").next().unwrap_or_default();
@@ -1448,6 +1466,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.save_backup(false);
         }
     });
+    // 窓は動き始めてから作られるので、できるのを待つ
+    let weak = ui.as_weak();
+    slint::spawn_local(async move {
+        if let Some(ui) = weak.upgrade()
+            && ui.window().winit_window().await.is_ok()
+        {
+            set_icon(ui.window());
+        }
+    })?;
     ui.run()?;
     Ok(())
 }

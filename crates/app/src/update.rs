@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 pub const REPO: &str = "https://github.com/km190112/katagami-dxf";
+/// この版を公開する日。版を上げるたびに直す。配布物を作る日と違うと、build-release.ps1 が止まる
+pub const RELEASED: &str = "2027-01-01";
 const API: &str = "https://api.github.com/repos/km190112/katagami-dxf/releases/latest";
 /// 応答として読む大きさの上限
 const LIMIT: u64 = 1_000_000;
@@ -138,6 +140,17 @@ pub fn latest() -> Option<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn リリース日は_年月日の形で書く() {
+        let n: Vec<u32> = RELEASED.split('-').map(|x| x.parse().unwrap()).collect();
+        assert_eq!(RELEASED.len(), 10);
+        assert!(n.len() == 3 && n[0] >= 2027, "{RELEASED}");
+        assert!(
+            (1..=12).contains(&n[1]) && (1..=31).contains(&n[2]),
+            "{RELEASED}"
+        );
+    }
 
     #[test]
     fn 版の番号を読む() {
