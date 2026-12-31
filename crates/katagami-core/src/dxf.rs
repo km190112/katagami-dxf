@@ -139,10 +139,15 @@ pub fn encode(text: &str) -> Vec<u8> {
     encoding_rs::SHIFT_JIS.encode(text).0.into_owned()
 }
 
+/// 改行などを _ にする。DXF は 1 行に 1 つの値なので、改行が混ざると続きが命令として読まれる。
+fn plain(name: &str) -> String {
+    name.replace(char::is_control, "_")
+}
+
 /// Shift_JIS に無い文字を、DXF の決まりの書き方 (\U+XXXX) にする。
 fn escaped(name: &str) -> String {
     let mut out = String::new();
-    for c in name.chars() {
+    for c in plain(name).chars() {
         let mut b = [0; 4];
         if encoding_rs::SHIFT_JIS.encode(c.encode_utf8(&mut b)).2 {
             let mut u = [0; 2];
@@ -172,7 +177,7 @@ fn unescaped(name: &str) -> String {
         }
     }
     out.extend(rest.encode_utf16());
-    String::from_utf16_lossy(&out)
+    plain(&String::from_utf16_lossy(&out))
 }
 
 /// ファイルの文字コードを決めて読む。UTF-8 でなければ、欧文と書いてあるとき以外は Shift_JIS とみなす。
@@ -1071,6 +1076,13 @@ impl Spline {
 /// 端が `tol` 以内でつながる開いた線を、1 本につなぐ。
 pub fn join(paths: Vec<Path>, tol: f64) -> Vec<Path> {
     let (mut done, open): (Vec<Path>, Vec<Path>) = paths.into_iter().partition(|p| p.closed);
+    done.extend(join_open(open, tol).into_iter().map(|l| l.0));
+    done
+}
+
+/// 開いた線をつなぐ。2 つめは、使った元の線の番号。
+pub(crate) fn join_open(open: Vec<Path>, tol: f64) -> Vec<(Path, Vec<usize>)> {
+    let mut done = Vec::new();
     let key = |p: Pt| {
         (
             (p.x / tol / 2.0).floor() as i64,
@@ -1111,6 +1123,7 @@ pub fn join(paths: Vec<Path>, tol: f64) -> Vec<Path> {
         let Some(mut path) = open[i].take() else {
             continue;
         };
+        let mut from = vec![i];
         for _ in 0..2 {
             loop {
                 let (first, last) = (path.v[0].p, path.v[path.v.len() - 1].p);
@@ -1124,6 +1137,7 @@ pub fn join(paths: Vec<Path>, tol: f64) -> Vec<Path> {
                 let Some((_, k, rev)) = find(&open, last, dir) else {
                     break;
                 };
+                from.push(k);
                 let next = open[k].take().expect("残っている線");
                 let next = if rev { next.reversed() } else { next };
                 path.v.pop();
@@ -1137,7 +1151,7 @@ pub fn join(paths: Vec<Path>, tol: f64) -> Vec<Path> {
             }
             path = path.reversed();
         }
-        done.push(path);
+        done.push((path, from));
     }
     done
 }
@@ -1481,5 +1495,19 @@ mod tests {
         }
         let plain = write_with(&[shape("A")], &Rule::default());
         assert!(plain.contains("ANSI_1252") && encode(&plain) == plain.as_bytes());
+    }
+
+    #[test]
+    fn レイヤー名の制御文字で_dxf_の行を増やせない() {
+        let line = Path::poly([pt(0.0, 0.0), pt(9.0, 0.0)], false);
+        let bad = "A\r\n  0\r\nLINE\u{85}";
+        let text = write_with(&[(Layer::Outer, line, Some(bad.into()))], &Rule::default());
+        let got = parse(&encode(&text), None).unwrap().found;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].layer, "A__  0__LINE_");
+        // 読むときも、\U+000A などを改行に戻さない
+        let text = text.replace("A__  0__LINE_", r"B\U+000D\U+000AC");
+        let got = parse(text.as_bytes(), None).unwrap().found;
+        assert_eq!(got[0].layer, "B__C");
     }
 }

@@ -1,8 +1,8 @@
 //! 線の分け方。カット・ハーフカット・ペンを、制御ソフトがレイヤー名・色・別ファイルのどれで見分けるか。
 
 use crate::doc::LineKind;
-use crate::dxf::{Found, Layer, Name, Shape, Style, join, write_styled};
-use crate::geom::{Path, Pt, Rect, pt};
+use crate::dxf::{Found, Layer, Name, Shape, Style, join, join_open, write_styled};
+use crate::geom::{Path, Rect, pt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -375,33 +375,15 @@ fn join_named(list: Vec<(String, Path)>) -> Vec<(Arc<str>, Path)> {
         .into_iter()
         .flat_map(|(n, g)| join(g, 0.02).into_iter().map(move |p| (n.clone(), p)));
     let (mut done, open): (Vec<_>, Vec<_>) = joined.partition(|l| l.1.closed);
-    // つないでも点は動かないので、始めと終わりの両方が輪の上にあれば、その輪に使った線
-    let key = |p: Pt| (p.x.to_bits(), p.y.to_bits());
     let mut used = vec![false; open.len()];
-    for ring in join(open.iter().map(|l| l.1.clone()).collect(), 0.02) {
+    for (ring, from) in join_open(open.iter().map(|l| l.1.clone()).collect(), 0.02) {
         if !ring.closed {
             continue;
         }
-        let on: std::collections::HashSet<_> = ring.v.iter().map(|v| key(v.p)).collect();
-        let mut from: Option<usize> = None;
-        for (i, (_, p)) in open.iter().enumerate() {
-            // 輪では、つなぎ目の 2 点のうち片方だけが残る
-            let n = p.v.len();
-            let mine = if n > 2 {
-                p.v[1..n - 1].iter().all(|v| on.contains(&key(v.p)))
-            } else {
-                true
-            };
-            let near = |q: Pt| ring.v.iter().any(|v| v.p.dist(q) <= 0.02);
-            if !used[i] && mine && near(p.v[0].p) && near(p.v[n - 1].p) {
-                used[i] = true;
-                if from.is_none_or(|k| p.length() > open[k].1.length()) {
-                    from = Some(i);
-                }
-            }
-        }
-        let name = from.map_or_else(|| "0".into(), |i| open[i].0.clone());
-        done.push((name, ring));
+        let long = |i: &usize| open[*i].1.length();
+        let longest = from.iter().max_by(|a, b| long(a).total_cmp(&long(b)));
+        done.push((open[*longest.expect("1 本はある")].0.clone(), ring));
+        from.iter().for_each(|i| used[*i] = true);
     }
     let left = open.into_iter().zip(used).filter(|l| !l.1);
     done.extend(left.map(|l| l.0));
@@ -809,5 +791,46 @@ mod tests {
             assert!(top.layer == mid.layer && top.color != mid.color);
             assert!(top.color == low.color && top.layer != low.layer);
         }
+    }
+
+    /// 左下が (x, 0) の 10 mm の四角を、2 つのレイヤーの半分ずつで書いた物
+    fn halves(x: f64) -> [Found; 2] {
+        let half = |p: [(f64, f64); 3], layer: &str| Found {
+            path: Path::poly(p.map(|(a, b)| pt(a + x, b)), false),
+            layer: layer.into(),
+            color: 7,
+        };
+        [
+            half([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], "A"),
+            half([(10.0, 10.0), (0.0, 10.0), (0.0, 0.0)], "B"),
+        ]
+    }
+
+    #[test]
+    fn 輪の角を結ぶ別のレイヤーの線は_消えずに残る() {
+        let rule = Rule::default();
+        let mut list = halves(0.0).to_vec();
+        list.push(Found {
+            path: Path::poly([pt(0.0, 0.0), pt(10.0, 10.0)], false),
+            layer: "C".into(),
+            color: 7,
+        });
+        let r = rows(&list, By::Layer, &rule, "");
+        let got = sort(list, By::Layer, &r, &rule);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].path.closed && got[0].layer.as_deref() != Some("C"));
+        assert!(!got[1].path.closed && got[1].layer.as_deref() == Some("C"));
+    }
+
+    #[test]
+    fn レイヤーをまたぐ輪が多くても_すぐにつなげる() {
+        let rule = Rule::default();
+        let list: Vec<Found> = (0..30_000).flat_map(|i| halves(i as f64 * 20.0)).collect();
+        let r = rows(&list, By::Layer, &rule, "");
+        let start = std::time::Instant::now();
+        let got = sort(list, By::Layer, &r, &rule);
+        assert!(got.len() == 30_000 && got.iter().all(|l| l.path.closed));
+        // 直す前は、輪の数 × 線の数の手間がかかった
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }
