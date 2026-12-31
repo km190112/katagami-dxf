@@ -1,4 +1,4 @@
-//! 設定画面。カット範囲と作業シートの登録、出力の初期値、パターンの保存先。
+//! 設定画面。カット範囲と作業シートの登録、出力の初期値、パターンの保存先、線の分け方。
 
 use super::*;
 use katagami_core::print::{Facing, Paper, Print, Shown};
@@ -52,7 +52,7 @@ impl Editor {
 
     fn open_tab(&mut self, tab: usize) {
         self.dialog = Dialog::Settings;
-        self.set_tab = tab.min(4);
+        self.set_tab = tab.min(5);
         if self.set_tab == 3 {
             self.read_patterns();
         }

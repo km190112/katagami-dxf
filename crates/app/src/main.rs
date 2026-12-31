@@ -17,7 +17,7 @@ use editor::{BUSY, Button, Editor, Mods, SQUARES, Then, recog_allows};
 use katagami_core::geom::pt;
 use katagami_core::photo::{self, Lens, Shot};
 use katagami_core::store::{self, AutoSave, Settings};
-use katagami_core::{output, pdf};
+use katagami_core::{dxf, output, pdf, rule};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
@@ -225,6 +225,9 @@ impl Main {
         put(g.get_pages(), l.pages, |m| g.set_pages(m));
         put(g.get_checks(), l.checks, |m| g.set_checks(m));
         put(g.get_joints(), l.joints, |m| g.set_joints(m));
+        put(g.get_sort_rows(), l.sort_rows, |m| g.set_sort_rows(m));
+        put(g.get_colors(), l.colors, |m| g.set_colors(m));
+        put(g.get_layers(), l.layers, |m| g.set_layers(m));
         put(g.get_saved_lenses(), l.lenses[1..].to_vec(), |m| {
             g.set_saved_lenses(m)
         });
@@ -337,6 +340,8 @@ impl Main {
             | Cmd::PdirChange
             | Cmd::ChecksSave
             | Cmd::SquareSave
+            | Cmd::RuleProbe
+            | Cmd::OffsetSave
             | Cmd::LensSheet
             | Cmd::LensPhotos
             | Cmd::AnswerSave => return self.ask(cmd, n),
@@ -414,6 +419,8 @@ impl Main {
             Cmd::PdirChange => self.pick_pattern_dir().await,
             Cmd::ChecksSave => self.save_checks().await,
             Cmd::SquareSave => self.save_square().await,
+            Cmd::RuleProbe => self.save_probe().await,
+            Cmd::OffsetSave => self.save_offset().await,
             Cmd::LensSheet => self.save_sheet(n).await,
             Cmd::LensPhotos => self.lens().await,
             // 保存できたときだけ、続きをする
@@ -856,16 +863,43 @@ impl Main {
         let (name, text) = {
             let e = self.ed.borrow();
             let m = e.set.material();
-            output::test_square(SQUARES[e.square], e.square_adjust.then_some(&m))
+            output::test_square(
+                SQUARES[e.square],
+                e.square_adjust.then_some(&m),
+                &e.set.rule,
+            )
         };
         self.write(
             "寸法を確かめる四角を保存",
             "DXF",
             "dxf",
             name,
-            text.as_bytes(),
+            &dxf::encode(&text),
         )
         .await
+    }
+    /// 制御ソフトが線を何で分けるかを、見分けるための DXF。
+    async fn save_probe(&self) -> Result<(), String> {
+        let text = rule::probe(&self.ed.borrow().set.rule);
+        let name = "線の分け方の見分け用.dxf".into();
+        self.write(
+            "見分け用の DXF を保存",
+            "DXF",
+            "dxf",
+            name,
+            &dxf::encode(&text),
+        )
+        .await
+    }
+    /// ペンとカットのずれを測る DXF。別ファイルに分ける設定なら、1 つずつ保存先を訊く。
+    async fn save_offset(&self) -> Result<(), String> {
+        let files = output::offset_files(&self.ed.borrow().set.rule);
+        for (name, text) in files {
+            let title = "ずれを測る DXF を保存";
+            self.write(title, "DXF", "dxf", name, &dxf::encode(&text))
+                .await?;
+        }
+        Ok(())
     }
     async fn save_sheet(&self, n: i32) -> Result<(), String> {
         let (name, bytes) = if n == 1 {

@@ -295,6 +295,141 @@ export component ArrangePanel inherits VerticalLayout {
     }
 }
 
+// 線の道具。「カット線」と「ペン線」の画面で同じ物を使う
+component EditLines inherits Section {
+    title: "線を直す";
+    HorizontalLayout {
+        spacing: 6px;
+        Pick { text: "線を選ぶ"; tool: Tool.lines; }
+        Pick { text: "点を動かす"; tool: Tool.points; }
+        Pick { text: "角を足す"; tool: Tool.add-point; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Pick { text: "囲んで消す"; tool: Tool.sweep; }
+        Do { text: App.s.step == Step.pen ? "ペン線をすべて消す" : "カット線をすべて消す"; cmd: Cmd.lines-clear; }
+    }
+    Note { text: App.s.part-count > 0 ? "「すべて消す」は、選んでいる部品の線を消します。" : "「すべて消す」は、全部の部品の線を消します。"; }
+    if App.s.tool == Tool.sweep: Note { text: "ドラッグした四角に掛かる線を消します。画像は消えません。"; }
+    if App.s.tool == Tool.points && App.s.line-count > 0: VerticalLayout {
+        spacing: 7px;
+        Note { text: App.s.point-count > 0 ? "点を " + App.s.point-count + " 個選んでいます。" : "何もない所からドラッグして点を囲み、下のボタンを押します。Ctrl か Shift で足せます。"; }
+        Do { text: "角を消して直線にする"; cmd: Cmd.straighten; enabled: App.s.point-count > 0; }
+    }
+    if App.s.tool == Tool.add-point: Note { text: "線の上をクリックすると点が増え、そのままドラッグで動かせます。続けて何度も足せます。"; }
+    if App.s.line-count > 0: VerticalLayout {
+        spacing: 7px;
+        Note { text: App.s.line-info; }
+        if App.s.line-count == 1: Num { label: "この線の幅"; value: App.s.line-w; field: Field.line-w; }
+        if App.s.line-count == 1: Num { label: "この線の高さ"; value: App.s.line-h; field: Field.line-h; }
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: App.s.line-work == 0 ? "カット線にする" : "線を使う"; cmd: Cmd.line-on; }
+            Do { text: "使わない"; cmd: Cmd.line-off; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Do { text: "CUT にする"; primary: App.s.line-work == 0; cmd: Cmd.line-work; n: 0; }
+            Do { text: "HALF にする"; primary: App.s.line-work == 1; cmd: Cmd.line-work; n: 1; }
+            Do { text: "ペンにする"; primary: App.s.line-work == 2; cmd: Cmd.line-work; n: 2; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            if !App.s.line-open && App.s.line-work == 0: Do { text: "外形／穴"; cmd: Cmd.line-kind; }
+            if App.s.line-open && !App.s.line-slit && App.s.line-work == 0: Do { text: "切り込みにする"; cmd: Cmd.line-kind; }
+            Do { text: "線を消す"; cmd: Cmd.delete; }
+        }
+    }
+    Num { label: "動いてよい幅"; value: App.s.smooth; field: Field.smooth; }
+    Do { text: "線を滑らかにする"; cmd: Cmd.smooth; enabled: App.s.part-count > 0 && App.s.decided; }
+    Num { label: "動いてよい幅"; value: App.s.tidy; field: Field.tidy; }
+    Do { text: "形を整える（直線・直角・円）"; cmd: Cmd.tidy; enabled: App.s.part-count > 0 && App.s.decided; }
+    if App.s.part-count > 0 && !App.s.decided: Text { text: "滑らかにする・形を整えるは、「切り抜き・配置」で縮尺を決めると使えます。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
+}
+
+component DrawLines inherits Section {
+    title: App.s.step == Step.pen ? "ペン線を書く" : "カット線を書く";
+    if App.s.step == Step.shape: HorizontalLayout {
+        spacing: 6px;
+        Text { text: "書く線"; vertical-alignment: center; color: Look.ink; }
+        Do { text: "CUT 切る"; primary: !App.s.half; cmd: Cmd.knife; n: 0; }
+        Do { text: "HALF 途中まで切る"; primary: App.s.half; cmd: Cmd.knife; n: 1; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Pick { text: "直線"; tool: Tool.line; }
+        Pick { text: "円弧"; tool: Tool.arc; }
+        Pick { text: "折れ線"; tool: Tool.polyline; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Pick { text: "四角"; tool: Tool.rect; }
+        Pick { text: "円"; tool: Tool.circle; }
+        Pick { text: "多角形"; tool: Tool.poly; }
+    }
+    Note {
+        text: App.s.step == Step.pen ? "部品の上に書くと、その部品のペン線になります。何もない所に書くと、ペン線だけの部品になります。"
+            : App.s.half ? "部品の上に書くと、その部品のハーフカットになります。型紙の形（外形・穴）は変わりません。"
+            : "部品の上に書くと、その部品の線になります。直線・円弧・折れ線は切り込み、四角・円・多角形は外形（内側なら穴）です。";
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Text { text: "長さ"; vertical-alignment: center; color: Look.ink; }
+        Entry { box: 52px; value: App.s.line-len; field: Field.line-len; }
+        Text { text: "角度"; vertical-alignment: center; color: Look.ink; }
+        Entry { box: 52px; value: App.s.line-angle; field: Field.line-angle; }
+        Do { text: "直線を置く"; cmd: Cmd.put-line; }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Entry { box: 60px; value: App.s.shape-w; field: Field.shape-w; }
+        Text { text: "×"; vertical-alignment: center; }
+        Entry { box: 60px; value: App.s.shape-h; field: Field.shape-h; }
+        Do { text: "四角を置く"; cmd: Cmd.put-rect; }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Text { text: "直径"; vertical-alignment: center; }
+        Entry { box: 60px; value: App.s.shape-d; field: Field.shape-d; }
+        Do { text: "円を置く"; cmd: Cmd.put-circle; }
+    }
+}
+
+component RepeatLines inherits Section {
+    title: "選んだ線を等間隔に並べる";
+    Num { label: "間隔"; value: App.s.repeat-gap; field: Field.repeat-gap; }
+    Num { label: "本数（元の線も入れて）"; unit: "本"; value: App.s.repeat-count; field: Field.repeat-count; }
+    Num { label: "向き（0 は右、90 は上）"; unit: "度"; value: App.s.repeat-angle; field: Field.repeat-angle; }
+    Do { text: "並べる"; cmd: Cmd.repeat; }
+}
+
+component DashLines inherits Section {
+    title: App.s.step == Step.pen ? "選んだ線を破線にする" : "選んだ線をミシン目にする";
+    Num { label: App.s.step == Step.pen ? "書く長さ" : "切る長さ"; value: App.s.dash-cut; field: Field.dash-cut; }
+    Num { label: App.s.step == Step.pen ? "空ける長さ" : "残す長さ"; value: App.s.dash-keep; field: Field.dash-keep; }
+    Do { text: App.s.step == Step.pen ? "破線にする" : "ミシン目にする"; cmd: Cmd.perforate; }
+    Note { text: App.s.step == Step.pen ? "両端に線が来るように、長さを少し調整します。" : "両端が切れるように、長さを少し調整します。"; }
+}
+
+component InsetLines inherits Section {
+    title: "外形の内側に線を引く";
+    Num { label: "外形から内側へ"; value: App.s.inset-by; field: Field.inset-by; }
+    Do { text: App.s.step == Step.pen ? "ペン線を引く" : "ハーフカットの線を引く"; cmd: Cmd.inset; enabled: App.s.part-count > 0 && App.s.decided; }
+    Note { text: "縫い線や折り線に使えます。広げた後の外形から測ります。"; }
+}
+
+export component PenPanel inherits VerticalLayout {
+    spacing: 10px;
+    if App.s.part-count > 0 && !App.s.decided: Text { text: "縮尺が決まっていません。「切り抜き・配置」で決めてください。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
+    Note { text: "ペンで描く線の画面です。カット線は薄く出て、ここでは動きません。ペンを使わないときは、次の「カット線」へ進みます。"; }
+    DrawLines { }
+    if App.s.line-count > 0: RepeatLines { }
+    if App.s.line-count > 0 && (App.s.line-open || App.s.line-work > 0): DashLines { }
+    InsetLines { }
+    TextPanel { title: "文字をペンで書く"; note: "文字の輪郭を、ペンでなぞります。"; }
+    EditLines { }
+}
+
 export component ShapePanel inherits VerticalLayout {
     spacing: 10px;
     if App.s.part-count > 0 && !App.s.decided: Text { text: "縮尺が決まっていません。「切り抜き・配置」で決めてください。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
@@ -308,102 +443,12 @@ export component ShapePanel inherits VerticalLayout {
         Check { text: "内側の穴もカット線にする"; on: App.s.holes; cmd: Cmd.holes; enabled: App.s.part-count > 0; }
         if App.s.is-crop: Do { text: "切り抜いた枠をカット線にする"; cmd: Cmd.frame-to-line; }
     }
+    DrawLines { }
+    EditLines { }
+    if App.s.half: InsetLines { }
+    if App.s.line-count > 0: RepeatLines { }
+    if App.s.line-count > 0 && (App.s.line-open || App.s.line-work > 0): DashLines { }
     TextPanel { title: "文字を入れる（カット線）"; note: "文字の形に切り抜きます。"; }
-    Section {
-        title: "線を直す";
-        HorizontalLayout {
-            spacing: 6px;
-            Pick { text: "線を選ぶ"; tool: Tool.lines; }
-            Pick { text: "点を動かす"; tool: Tool.points; }
-            Pick { text: "角を足す"; tool: Tool.add-point; }
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            Pick { text: "囲んで消す"; tool: Tool.sweep; }
-            Do { text: "カット線をすべて消す"; cmd: Cmd.lines-clear; }
-        }
-        Note { text: App.s.part-count > 0 ? "「すべて消す」は、選んでいる部品の線を消します。" : "「すべて消す」は、全部の部品の線を消します。"; }
-        if App.s.tool == Tool.sweep: Note { text: "ドラッグした四角に掛かる線を消します。画像は消えません。"; }
-        if App.s.tool == Tool.points && App.s.line-count > 0: VerticalLayout {
-            spacing: 7px;
-            Note { text: App.s.point-count > 0 ? "点を " + App.s.point-count + " 個選んでいます。" : "何もない所からドラッグして点を囲み、下のボタンを押します。Ctrl か Shift で足せます。"; }
-            Do { text: "角を消して直線にする"; cmd: Cmd.straighten; enabled: App.s.point-count > 0; }
-        }
-        if App.s.tool == Tool.add-point: Note { text: "線の上をクリックすると点が増え、そのままドラッグで動かせます。続けて何度も足せます。"; }
-        if App.s.line-count > 0: VerticalLayout {
-            spacing: 7px;
-            Note { text: App.s.line-info; }
-            if App.s.line-count == 1: Num { label: "この線の幅"; value: App.s.line-w; field: Field.line-w; }
-            if App.s.line-count == 1: Num { label: "この線の高さ"; value: App.s.line-h; field: Field.line-h; }
-            HorizontalLayout {
-                spacing: 6px;
-                Do { text: "カット線にする"; cmd: Cmd.line-on; }
-                Do { text: "使わない"; cmd: Cmd.line-off; }
-            }
-            HorizontalLayout {
-                spacing: 6px;
-                if !App.s.line-open: Do { text: "外形／穴"; cmd: Cmd.line-kind; }
-                if App.s.line-open && !App.s.line-slit: Do { text: "切り込みにする"; cmd: Cmd.line-kind; }
-                Do { text: "線を消す"; cmd: Cmd.delete; }
-            }
-        }
-        Num { label: "動いてよい幅"; value: App.s.smooth; field: Field.smooth; }
-        Do { text: "線を滑らかにする"; cmd: Cmd.smooth; enabled: App.s.part-count > 0 && App.s.decided; }
-        Num { label: "動いてよい幅"; value: App.s.tidy; field: Field.tidy; }
-        Do { text: "形を整える（直線・直角・円）"; cmd: Cmd.tidy; enabled: App.s.part-count > 0 && App.s.decided; }
-        if App.s.part-count > 0 && !App.s.decided: Text { text: "滑らかにする・形を整えるは、「切り抜き・配置」で縮尺を決めると使えます。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
-    }
-    Section {
-        title: "カット線を書く";
-        HorizontalLayout {
-            spacing: 6px;
-            Pick { text: "直線"; tool: Tool.line; }
-            Pick { text: "円弧"; tool: Tool.arc; }
-            Pick { text: "折れ線"; tool: Tool.polyline; }
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            Pick { text: "四角"; tool: Tool.rect; }
-            Pick { text: "円"; tool: Tool.circle; }
-            Pick { text: "多角形"; tool: Tool.poly; }
-        }
-        Note { text: "部品の上に書くと、その部品の線になります。直線・円弧・折れ線は切り込み、四角・円・多角形は外形（内側なら穴）です。"; }
-        HorizontalLayout {
-            spacing: 4px;
-            Text { text: "長さ"; vertical-alignment: center; color: Look.ink; }
-            Entry { box: 52px; value: App.s.line-len; field: Field.line-len; }
-            Text { text: "角度"; vertical-alignment: center; color: Look.ink; }
-            Entry { box: 52px; value: App.s.line-angle; field: Field.line-angle; }
-            Do { text: "直線を置く"; cmd: Cmd.put-line; }
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            Entry { box: 60px; value: App.s.shape-w; field: Field.shape-w; }
-            Text { text: "×"; vertical-alignment: center; }
-            Entry { box: 60px; value: App.s.shape-h; field: Field.shape-h; }
-            Do { text: "四角を置く"; cmd: Cmd.put-rect; }
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            Text { text: "直径"; vertical-alignment: center; }
-            Entry { box: 60px; value: App.s.shape-d; field: Field.shape-d; }
-            Do { text: "円を置く"; cmd: Cmd.put-circle; }
-        }
-    }
-    if App.s.line-count > 0: Section {
-        title: "選んだ線を等間隔に並べる";
-        Num { label: "間隔"; value: App.s.repeat-gap; field: Field.repeat-gap; }
-        Num { label: "本数（元の線も入れて）"; unit: "本"; value: App.s.repeat-count; field: Field.repeat-count; }
-        Num { label: "向き（0 は右、90 は上）"; unit: "度"; value: App.s.repeat-angle; field: Field.repeat-angle; }
-        Do { text: "並べる"; cmd: Cmd.repeat; }
-    }
-    if App.s.line-open: Section {
-        title: "選んだ線をミシン目にする";
-        Num { label: "切る長さ"; value: App.s.dash-cut; field: Field.dash-cut; }
-        Num { label: "残す長さ"; value: App.s.dash-keep; field: Field.dash-keep; }
-        Do { text: "ミシン目にする"; cmd: Cmd.perforate; }
-        Note { text: "両端が切れるように、長さを少し調整します。"; }
-    }
     if App.s.part-count > 0: Section {
         title: "カット線を広げる・縮める";
         Num { label: "外形を外側へ"; value: App.s.outer; field: Field.outer; }
@@ -565,6 +610,17 @@ export component OutputPanel inherits VerticalLayout {
         spacing: 10px;
         Checks { }
         Section {
+            title: "出す線";
+            HorizontalLayout {
+                spacing: 12px;
+                Check { text: "カット"; on: App.s.out-cut; cmd: Cmd.out-work; n: 0; }
+                Check { text: "ハーフカット"; on: App.s.out-half; cmd: Cmd.out-work; n: 1; }
+                Check { text: "ペン"; on: App.s.out-pen; cmd: Cmd.out-work; n: 2; }
+            }
+            Note { text: App.s.rule-text; }
+            Do { text: "線の分け方の設定…"; cmd: Cmd.settings-tab; n: 5; }
+        }
+        Section {
             title: "DXF を保存";
             Check { text: "選んだ部品だけ出す"; on: App.s.only-selected; cmd: Cmd.only-selected; }
             Text { text: "材料の実測補正"; }
@@ -653,6 +709,11 @@ export component OutputPanel inherits VerticalLayout {
             Choose { model: ["100 mm", "500 mm", "1000 mm"]; index: App.s.square-index; cmd: Cmd.square-size; }
             Check { text: "選んでいる補正を掛ける"; on: App.s.square-adjust; cmd: Cmd.square-adjust; enabled: App.s.material-index > 0; }
             Do { text: "四角の DXF を保存…"; cmd: Cmd.square-save; }
+        }
+        Section {
+            title: "ペンとカットのずれを測る";
+            Note { text: "ペンで十字を描き、その周りを四角く切る DXF です。十字から四辺までの幅の違いが、ずれです。"; }
+            Do { text: "ずれを測る DXF を保存…"; cmd: Cmd.offset-save; }
         }
         Do { text: "この DXF の設定を初期値にする"; cmd: Cmd.keep-dxf; }
         Do { text: "機械の設定…"; cmd: Cmd.machine-dialog; }

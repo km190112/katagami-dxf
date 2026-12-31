@@ -2,11 +2,13 @@
 //! 画像・部品・線は「元の単位」(画像なら画素) で持ち、縮尺を掛けて mm にする。元の線は書き換えない。
 
 use crate::cut::{Joint, Split, offset_cached};
+use crate::dxf::Name;
 use crate::fit::Tidied;
 use crate::geom::{Affine, Path, Pt, Rect, in_polygon, pt};
 use crate::photo::{Lens, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, Shot, TOO_MANY, Tilt, correct_tilt};
 use crate::print::Print;
 use crate::raster::{Binarize, Field, Picture};
+use crate::rule::{Placed, Work};
 use crate::text::{self, Text, TextKind};
 use crate::view::Canvas;
 use serde::{Deserialize, Serialize};
@@ -114,6 +116,20 @@ pub enum LineKind {
     Hole,
     /// 切り込み。閉じていない線
     Slit,
+    /// 途中まで切る線 (ハーフカット)。型紙の形には数えない
+    Half,
+    /// ペンで書く線。型紙の形には数えない
+    Pen,
+}
+
+impl LineKind {
+    pub fn work(self) -> Work {
+        match self {
+            LineKind::Half => Work::Half,
+            LineKind::Pen => Work::Pen,
+            _ => Work::Cut,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +144,9 @@ pub struct Line {
     /// 認識した後で、形や使い方を手で直したか
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edited: bool,
+    /// 取り込んだ DXF でのレイヤー名。このソフトで書いた線にはない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Name,
 }
 
 /// 認識で見つけた線。穴をカット線にするかは、部品の設定で決まる。
@@ -155,6 +174,7 @@ impl Traced {
                 on: true,
                 traced: true,
                 edited: false,
+                layer: None,
             })
             .collect();
         let inside = nested(&lines);
@@ -869,14 +889,17 @@ impl Doc {
             .map(|(path, hole)| Line {
                 id: self.new_id(),
                 path,
-                kind: if hole {
+                kind: if kind == TextKind::Pen {
+                    LineKind::Pen
+                } else if hole {
                     LineKind::Hole
                 } else {
                     LineKind::Outer
                 },
-                on: kind == TextKind::Cut,
+                on: kind != TextKind::Print,
                 traced: false,
                 edited: false,
+                layer: None,
             })
             .collect()
     }
@@ -948,9 +971,20 @@ impl Doc {
         paths: Vec<(Path, bool)>,
         at_origin: bool,
     ) -> Option<Id> {
+        let outer = |(path, on)| Placed {
+            path,
+            kind: LineKind::Outer,
+            on,
+            layer: None,
+        };
+        self.add_drawn(name, paths.into_iter().map(outer).collect(), at_origin)
+    }
+
+    /// `add_lines` と同じ。線の種類も決めて置く。外形と穴は、入れ子の深さで決め直す。
+    pub fn add_drawn(&mut self, name: &str, paths: Vec<Placed>, at_origin: bool) -> Option<Id> {
         let b = paths
             .iter()
-            .filter_map(|p| p.0.bounds())
+            .filter_map(|p| p.path.bounds())
             .reduce(Rect::union)?;
         let source = self.new_id();
         self.sources.push(Source {
@@ -962,18 +996,19 @@ impl Doc {
         });
         let mut lines: Vec<Line> = paths
             .into_iter()
-            .map(|(path, on)| Line {
+            .map(|l| Line {
                 id: self.new_id(),
-                path,
-                kind: LineKind::Outer,
-                on,
+                path: l.path,
+                kind: l.kind,
+                on: l.on,
                 traced: false,
                 edited: false,
+                layer: l.layer,
             })
             .collect();
         classify(&mut lines);
         for l in &mut lines {
-            l.on &= l.kind == LineKind::Outer;
+            l.on &= l.kind != LineKind::Hole;
         }
         let mut p = Doc::blank_part(source, name.into(), b.center());
         p.pos = b.center();
@@ -1167,7 +1202,10 @@ impl Doc {
         let mut taken = vec![false; found.len()];
         for (kind, b) in &fixed {
             let best = (0..found.len())
-                .filter(|&i| !taken[i] && found[i].hole == (*kind == LineKind::Hole))
+                .filter(|&i| {
+                    let same = found[i].hole == (*kind == LineKind::Hole);
+                    !taken[i] && (same || kind.work() != Work::Cut)
+                })
                 .filter_map(|i| Some((i, overlap(boxes[i]?, *b))))
                 .filter(|(_, share)| *share > 0.5)
                 .max_by(|a, b| a.1.total_cmp(&b.1));
@@ -1191,6 +1229,7 @@ impl Doc {
                 on: !t.inner || holes,
                 traced: true,
                 edited: false,
+                layer: None,
             })
             .collect();
         lines.extend(old.iter().filter(|l| held(l)).cloned());
@@ -1209,7 +1248,7 @@ impl Doc {
                 let d = match l.kind {
                     LineKind::Outer => p.finish.outer,
                     LineKind::Hole => p.finish.hole,
-                    LineKind::Slit => 0.0,
+                    LineKind::Slit | LineKind::Half | LineKind::Pen => 0.0,
                 };
                 offset_cached(&path, d, p.finish.round)
                     .into_iter()
@@ -1630,6 +1669,7 @@ impl Doc {
             on: true,
             traced: false,
             edited: false,
+            layer: None,
         });
         p.lines = Arc::new(lines);
         Ok(id)
@@ -1637,6 +1677,11 @@ impl Doc {
 
     /// 線を 1 本足す。`path` はシートの座標。閉じた線は、内側にあれば穴、閉じていない線は切り込み。
     pub fn add_line(&mut self, part: Id, path: &Path) -> Option<Id> {
+        self.add_line_for(part, path, Work::Cut)
+    }
+
+    /// 道具を決めて線を 1 本足す。
+    pub fn add_line_for(&mut self, part: Id, path: &Path, work: Work) -> Option<Id> {
         let id = self.new_id();
         let back = self.to_sheet(self.part(part)?).inverse()?;
         let p = self.part_mut(part)?;
@@ -1644,25 +1689,70 @@ impl Doc {
         lines.push(Line {
             id,
             path: path.transform(&back, 1e-3),
-            kind: LineKind::Outer,
+            // すぐ下の set_work が決め直すように、カットでない種類で足す
+            kind: LineKind::Pen,
             on: true,
             traced: false,
             edited: false,
+            layer: None,
         });
         // 種類を決め直すのは足した線だけ。ほかの線の選び方は変えない
-        let depth = depths(&lines).pop()?;
-        lines.last_mut()?.kind = if !path.closed {
-            LineKind::Slit
-        } else if depth % 2 == 1 {
-            LineKind::Hole
-        } else {
-            LineKind::Outer
-        };
+        set_work(&mut lines, &[id], work);
         p.lines = Arc::new(lines);
         Some(id)
     }
 
-    /// 切り込みをミシン目 (`cut` mm 切って `keep` mm 残す) に置き換える。新しい線の番号を返す。
+    /// 線の道具を変える。カットに戻した閉じた線は、内側にあれば穴になる。
+    pub fn set_work(&mut self, part: Id, lines: &[Id], work: Work) {
+        if let Some(p) = self.part_mut(part) {
+            let all = Arc::make_mut(&mut p.lines);
+            set_work(all, lines, work);
+            for l in all.iter_mut().filter(|l| lines.contains(&l.id)) {
+                l.on = true;
+                l.edited |= l.traced;
+            }
+        }
+    }
+
+    /// 外形から `by` mm 内側に、道具 `work` の線を引く。広げる・縮めるを済ませた外形から測る。
+    pub fn inset(&mut self, part: Id, by: f64, work: Work) -> Result<Vec<Id>, String> {
+        if !(by > 0.0) {
+            return Err("内側への幅は、0 より大きい値にしてください。".into());
+        }
+        let p = self.part(part).ok_or("部品を選んでください。")?;
+        let back = self.to_local(p).inverse();
+        let back = back.ok_or("部品の大きさが 0 です。")?;
+        let outer: Vec<Path> = self
+            .finished(p)
+            .into_iter()
+            .filter(|c| c.kind == LineKind::Outer && c.path.closed)
+            .map(|c| c.path)
+            .collect();
+        if outer.is_empty() {
+            return Err("この部品には、閉じた外形がありません。".into());
+        }
+        let made: Vec<Path> = outer
+            .iter()
+            .flat_map(|o| offset_cached(o, -by, p.finish.round))
+            .map(|o| o.transform(&back, 1e-3))
+            .collect();
+        if made.is_empty() {
+            return Err(format!(
+                "型紙が小さくて、{by:.1} mm 内側には線を引けません。"
+            ));
+        }
+        let kind = match work {
+            Work::Cut => LineKind::Hole,
+            Work::Half => LineKind::Half,
+            Work::Pen => LineKind::Pen,
+        };
+        let new: Vec<Line> = made.into_iter().map(|l| self.drawn(l, kind)).collect();
+        let ids = new.iter().map(|l| l.id).collect();
+        Arc::make_mut(&mut self.part_mut(part).expect("ある").lines).extend(new);
+        Ok(ids)
+    }
+
+    /// 線をミシン目 (`cut` mm 切って `keep` mm 残す) に置き換える。新しい線の番号を返す。
     /// 両端が切れるように、長さは割合を変えずに少し伸び縮みする。
     pub fn perforate(
         &mut self,
@@ -1678,14 +1768,18 @@ impl Doc {
         let m = self.to_local(p);
         let back = m.inverse().ok_or("部品の大きさが 0 です。")?;
         let picked: Vec<&Line> = p.lines.iter().filter(|l| lines.contains(&l.id)).collect();
-        if picked.is_empty() || picked.iter().any(|l| l.path.closed) {
+        // 外形や穴を細かく分けると、型紙の形がなくなる
+        let shape = |l: &&Line| l.path.closed && l.kind.work() == Work::Cut;
+        if picked.is_empty() || picked.iter().any(shape) {
             return Err("ミシン目にする、閉じていない線を選んでください。".into());
         }
-        let mut made: Vec<Path> = Vec::new();
+        let mut made: Vec<(Path, LineKind, Name)> = Vec::new();
         for l in picked {
             let path = l.path.transform(&m, 1e-3);
             let len = path.length();
-            let n = ((len + keep) / (cut + keep)).round();
+            // 閉じた線は、終わりの切れ目も入れて一周で割り切る
+            let last = if path.closed { 0.0 } else { keep };
+            let n = ((len + last) / (cut + keep)).round();
             if n < 2.0 {
                 return Err(format!(
                     "線が短くて（{len:.1} mm）、ミシン目にできません。切る長さを短くしてください。"
@@ -1694,14 +1788,25 @@ impl Doc {
             if made.len() as f64 + n > MAX_MADE as f64 {
                 return Err(TOO_MANY_LINES.into());
             }
-            let k = len / (n * cut + (n - 1.0) * keep);
+            let k = len / (n * (cut + keep) - last);
+            // 閉じていない線は、切り抜きの外形にはならない
+            let kind = match l.kind.work() {
+                Work::Cut => LineKind::Slit,
+                _ => l.kind,
+            };
             made.extend((0..n as usize).filter_map(|i| {
                 let from = i as f64 * (cut + keep) * k;
                 let dash = path.between(from, from + cut * k)?;
-                Some(dash.transform(&back, 1e-3))
+                Some((dash.transform(&back, 1e-3), kind, l.layer.clone()))
             }));
         }
-        let new: Vec<Line> = made.into_iter().map(|path| self.slit(path)).collect();
+        let new: Vec<Line> = made
+            .into_iter()
+            .map(|(path, kind, layer)| Line {
+                layer,
+                ..self.drawn(path, kind)
+            })
+            .collect();
         let ids = new.iter().map(|l| l.id).collect();
         let list = Arc::make_mut(&mut self.part_mut(part).expect("ある").lines);
         list.retain(|l| !lines.contains(&l.id));
@@ -1709,14 +1814,15 @@ impl Doc {
         Ok(ids)
     }
 
-    fn slit(&mut self, path: Path) -> Line {
+    fn drawn(&mut self, path: Path, kind: LineKind) -> Line {
         Line {
             id: self.new_id(),
             path,
-            kind: LineKind::Slit,
+            kind,
             on: true,
             traced: false,
             edited: false,
+            layer: None,
         }
     }
 
@@ -1920,6 +2026,7 @@ pub fn depths_of<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<usize> {
             on: true,
             traced: false,
             edited: false,
+            layer: None,
         })
         .collect();
     depths(&lines)
@@ -1941,7 +2048,10 @@ fn depths(lines: &[Line]) -> Vec<usize> {
     // 全部の組を比べると、線が何万本もある図面で固まる。囲めるのは同じ場所にある線だけなので、
     // 升目に分けて探す。広い線は、どこからも見る
     const CELLS: usize = 256;
-    let closed = |k: &usize| shapes[*k].1.is_some() && shapes[*k].2 > 0.0;
+    // ハーフカットとペンの線は、囲んでいても型紙の形にならない
+    let closed = |k: &usize| {
+        shapes[*k].1.is_some() && shapes[*k].2 > 0.0 && lines[*k].kind.work() == Work::Cut
+    };
     let all = shapes.iter().filter_map(|s| s.0).reduce(Rect::union);
     let cell = |p: Pt| {
         let a = all.unwrap_or(Rect::new(p, p));
@@ -1984,9 +2094,41 @@ fn depths(lines: &[Line]) -> Vec<usize> {
         .collect()
 }
 
-/// 図面や手で書いた線を、入れ子の深さで外形と穴に分ける。
+/// 選んだ線の道具を決める。種類は、閉じているかと入れ子の深さで決める。
+fn set_work(lines: &mut [Line], ids: &[Id], work: Work) {
+    let kind = |closed: bool, depth: usize| match work {
+        Work::Half => LineKind::Half,
+        Work::Pen => LineKind::Pen,
+        Work::Cut if !closed => LineKind::Slit,
+        Work::Cut if depth % 2 == 1 => LineKind::Hole,
+        Work::Cut => LineKind::Outer,
+    };
+    let picked = |l: &Line| ids.contains(&l.id);
+    // もともとカットの線は、外形か穴かの選び方を変えない
+    let change: Vec<bool> = lines
+        .iter()
+        .map(|l| picked(l) && (work != Work::Cut || l.kind.work() != Work::Cut))
+        .collect();
+    for (l, _) in lines.iter_mut().zip(&change).filter(|c| *c.1) {
+        l.kind = kind(l.path.closed, 0);
+        // 元のレイヤーのままでは、前の道具で動いてしまう
+        l.layer = None;
+    }
+    if work == Work::Cut {
+        for (i, d) in depths(lines).into_iter().enumerate() {
+            if change[i] {
+                lines[i].kind = kind(lines[i].path.closed, d);
+            }
+        }
+    }
+}
+
+/// 図面や手で書いた線を、入れ子の深さで外形と穴に分ける。切り込み・ハーフカット・ペンは変えない。
 pub fn classify(lines: &mut [Line]) {
     for (l, d) in depths(lines).into_iter().enumerate() {
+        if !matches!(lines[l].kind, LineKind::Outer | LineKind::Hole) {
+            continue;
+        }
         lines[l].kind = if d % 2 == 1 {
             LineKind::Hole
         } else {
@@ -2808,5 +2950,59 @@ pub mod tests {
         assert!(d.repeat_lines(p, &[id], pt(10.0, 0.0), 1).is_err());
         assert!(d.repeat_lines(p, &[id], pt(0.0, 0.0), 3).is_err());
         assert!(d.repeat_lines(p, &[id], pt(1.0, 0.0), 100_000).is_err());
+    }
+
+    #[test]
+    fn 線の道具を変えると_種類が決まり直す() {
+        let (mut d, p) = plate();
+        let hole = d.add_line(p, &Path::circle(pt(50.0, 50.0), 5.0)).unwrap();
+        let kind = |d: &Doc| d.part(p).unwrap().line(hole).unwrap().kind;
+        assert_eq!(kind(&d), LineKind::Hole);
+        d.set_work(p, &[hole], Work::Pen);
+        assert_eq!(kind(&d), LineKind::Pen);
+        d.set_work(p, &[hole], Work::Half);
+        assert_eq!(kind(&d), LineKind::Half);
+        d.set_work(p, &[hole], Work::Cut);
+        assert_eq!(kind(&d), LineKind::Hole);
+        // もともとカットの線は、手で選んだ外形か穴かを変えない
+        let lines = Arc::make_mut(&mut d.part_mut(p).unwrap().lines);
+        lines.iter_mut().find(|l| l.id == hole).unwrap().kind = LineKind::Outer;
+        d.set_work(p, &[hole], Work::Cut);
+        assert_eq!(kind(&d), LineKind::Outer);
+    }
+
+    #[test]
+    fn ミシン目と等間隔は_元の線の道具を引き継ぐ() {
+        for (work, kind) in [(Work::Half, LineKind::Half), (Work::Pen, LineKind::Pen)] {
+            let (mut d, p) = plate();
+            let l = Path::rect(Rect::new(pt(10.0, 10.0), pt(50.0, 30.0)));
+            let id = d.add_line_for(p, &l, work).unwrap();
+            let two = d.repeat_lines(p, &[id], pt(0.0, 25.0), 2).unwrap();
+            // 閉じた線も破線にできる。一周 120 mm を 8 mm ずつに割る
+            let new = d.perforate(p, &two, 5.0, 3.0).unwrap();
+            assert_eq!(new.len(), 30);
+            let part = d.part(p).unwrap();
+            for i in &new {
+                let l = part.line(*i).unwrap();
+                assert!(l.kind == kind && !l.path.closed);
+                assert!((l.path.length() - 5.0).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn 外形の内側に線を引く() {
+        let (mut d, p) = plate();
+        let before = d.size(d.part(p).unwrap()).unwrap();
+        d.part_mut(p).unwrap().finish.outer = 2.0;
+        let ids = d.inset(p, 7.0, Work::Pen).unwrap();
+        assert_eq!(ids.len(), 1);
+        let (w, h) = d.line_size(p, ids[0]).unwrap();
+        // 2 mm 広げた外形から 7 mm 内側
+        assert!((w - (before.0 - 10.0)).abs() < 0.01 && (h - (before.1 - 10.0)).abs() < 0.01);
+        assert_eq!(d.part(p).unwrap().line(ids[0]).unwrap().kind, LineKind::Pen);
+        assert_eq!(d.size(d.part(p).unwrap()).unwrap(), before);
+        assert!(d.inset(p, 0.0, Work::Pen).is_err());
+        assert!(d.inset(p, 1e4, Work::Pen).is_err());
     }
 }

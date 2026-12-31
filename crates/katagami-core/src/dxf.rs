@@ -2,9 +2,11 @@
 
 use crate::fit::fit;
 use crate::geom::{Affine, Path, Pt, Rect, Vertex, pt};
+use crate::rule::Rule;
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::fmt::Write;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
@@ -16,6 +18,10 @@ pub enum Layer {
     Slit,
     /// つなぎ目を含む、分割した片の輪郭
     Joint,
+    /// 途中まで切る線 (ハーフカット)
+    Half,
+    /// ペンで書く線
+    Pen,
     /// 合わせ印
     Mark,
     /// 名札
@@ -23,11 +29,13 @@ pub enum Layer {
 }
 
 impl Layer {
-    pub const ALL: [Layer; 6] = [
+    pub const ALL: [Layer; 8] = [
         Layer::Outer,
         Layer::Hole,
         Layer::Slit,
         Layer::Joint,
+        Layer::Half,
+        Layer::Pen,
         Layer::Mark,
         Layer::Label,
     ];
@@ -38,21 +46,30 @@ impl Layer {
             Layer::Hole => "CUT_HOLE",
             Layer::Slit => "CUT_SLIT",
             Layer::Joint => "CUT_JOINT",
+            Layer::Half => "HALF",
+            Layer::Pen => "PEN",
             Layer::Mark => "MARK",
             Layer::Label => "LABEL",
         }
     }
-    fn color(self) -> i32 {
+    pub fn color(self) -> i32 {
         match self {
             Layer::Outer => 1,
             Layer::Hole => 5,
             Layer::Slit => 4,
             Layer::Joint => 6,
+            Layer::Half => 5,
+            Layer::Pen => 3,
             Layer::Mark => 3,
             Layer::Label => 8,
         }
     }
 }
+
+/// 取り込んだときのレイヤー名。自分で書いた線にはない
+pub type Name = Option<Arc<str>>;
+/// 書き出す線
+pub type Shape = (Layer, Path, Name);
 
 struct Out {
     s: String,
@@ -92,8 +109,89 @@ impl Out {
     }
 }
 
-/// 図形を DXF 2000 の文字列にする。円は CIRCLE、1 本の線は LINE か ARC、ほかは折れ線 (円弧つき) になる。
+/// 線を書くレイヤーと色。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Style {
+    pub layer: String,
+    /// レイヤーの色
+    pub color: i32,
+    /// 線の 1 本ずつに書く色。None ならレイヤーの色に従う
+    pub fixed: Option<i32>,
+}
+
+/// 設定に左右されない、決まった名前のレイヤーで書く。登録パターンに使う。
 pub fn write(shapes: &[(Layer, Path)]) -> String {
+    let list: Vec<Shape> = shapes.iter().map(|(l, p)| (*l, p.clone(), None)).collect();
+    write_with(&list, &Rule::default())
+}
+
+/// 設定の「線の分け方」に従って書く。
+pub fn write_with(shapes: &[Shape], rule: &Rule) -> String {
+    let list: Vec<_> = shapes
+        .iter()
+        .map(|(l, p, n)| (rule.style(*l, n.as_deref()), p.clone()))
+        .collect();
+    write_styled(&list)
+}
+
+/// DXF 2000 のファイルの中身にする。日本語のレイヤー名があれば Shift_JIS で書く。
+pub fn encode(text: &str) -> Vec<u8> {
+    encoding_rs::SHIFT_JIS.encode(text).0.into_owned()
+}
+
+/// Shift_JIS に無い文字を、DXF の決まりの書き方 (\U+XXXX) にする。
+fn escaped(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        let mut b = [0; 4];
+        if encoding_rs::SHIFT_JIS.encode(c.encode_utf8(&mut b)).2 {
+            let mut u = [0; 2];
+            for u in c.encode_utf16(&mut u) {
+                let _ = write!(out, "\\U+{u:04X}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `\U+XXXX` を文字に戻す。
+fn unescaped(name: &str) -> String {
+    let mut out: Vec<u16> = Vec::new();
+    let mut rest = name;
+    while let Some(i) = rest.find("\\U+") {
+        out.extend(rest[..i].encode_utf16());
+        rest = &rest[i + 3..];
+        match rest.get(..4).and_then(|h| u16::from_str_radix(h, 16).ok()) {
+            Some(u) => {
+                out.push(u);
+                rest = &rest[4..];
+            }
+            None => out.extend("\\U+".encode_utf16()),
+        }
+    }
+    out.extend(rest.encode_utf16());
+    String::from_utf16_lossy(&out)
+}
+
+/// ファイルの文字コードを決めて読む。UTF-8 でなければ、欧文と書いてあるとき以外は Shift_JIS とみなす。
+fn decode(bytes: &[u8]) -> String {
+    if let Ok(t) = std::str::from_utf8(bytes) {
+        return t.into();
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    let latin = head.contains("ANSI_1252");
+    let code = if latin {
+        encoding_rs::WINDOWS_1252
+    } else {
+        encoding_rs::SHIFT_JIS
+    };
+    code.decode_without_bom_handling(bytes).0.into_owned()
+}
+
+/// 図形を DXF 2000 の文字列にする。円は CIRCLE、1 本の線は LINE か ARC、ほかは折れ線 (円弧つき) になる。
+pub fn write_styled(shapes: &[(Style, Path)]) -> String {
     let mut o = Out {
         s: String::new(),
         handle: 0x100,
@@ -103,11 +201,13 @@ pub fn write(shapes: &[(Layer, Path)]) -> String {
         .filter_map(|(_, p)| p.bounds())
         .reduce(Rect::union)
         .unwrap_or(Rect::new(pt(0.0, 0.0), pt(100.0, 100.0)));
+    let plain = shapes.iter().all(|s| s.0.layer.is_ascii());
+    let page = if plain { "ANSI_1252" } else { "ANSI_932" };
     o.g(0, "SECTION");
     o.g(2, "HEADER");
     for (name, code, value) in [
         ("$ACADVER", 1, "AC1015"),
-        ("$DWGCODEPAGE", 3, "ANSI_1252"),
+        ("$DWGCODEPAGE", 3, page),
         ("$HANDSEED", 5, "FFFFF"),
         ("$INSUNITS", 70, "4"),
         ("$MEASUREMENT", 70, "1"),
@@ -196,12 +296,16 @@ pub fn write(shapes: &[(Layer, Path)]) -> String {
         o.f(40, 0.0);
     }
     o.g(0, "ENDTAB");
-    o.table("LAYER", "2", 1 + Layer::ALL.len());
-    for (name, color) in [("0", 7)]
-        .into_iter()
-        .chain(Layer::ALL.map(|l| (l.name(), l.color())))
-    {
-        o.record("LAYER", "2", "AcDbLayerTableRecord", name);
+    // 使っているレイヤーだけを書く
+    let mut layers = vec![("0", 7)];
+    for (s, _) in shapes {
+        if !layers.iter().any(|l| l.0.eq_ignore_ascii_case(&s.layer)) {
+            layers.push((&s.layer, s.color));
+        }
+    }
+    o.table("LAYER", "2", layers.len());
+    for (name, color) in layers {
+        o.record("LAYER", "2", "AcDbLayerTableRecord", &escaped(name));
         o.g(70, 0);
         o.g(62, color);
         o.g(6, "Continuous");
@@ -270,8 +374,8 @@ pub fn write(shapes: &[(Layer, Path)]) -> String {
 
     o.g(0, "SECTION");
     o.g(2, "ENTITIES");
-    for (layer, path) in shapes {
-        entity(&mut o, *layer, path, &model);
+    for (style, path) in shapes {
+        entity(&mut o, style, path, &model);
     }
     o.g(0, "ENDSEC");
 
@@ -309,7 +413,7 @@ pub fn write(shapes: &[(Layer, Path)]) -> String {
     o.s
 }
 
-fn entity(o: &mut Out, layer: Layer, path: &Path, owner: &str) {
+fn entity(o: &mut Out, style: &Style, path: &Path, owner: &str) {
     if path.v.len() < 2 {
         return;
     }
@@ -319,7 +423,10 @@ fn entity(o: &mut Out, layer: Layer, path: &Path, owner: &str) {
         o.g(5, h);
         o.g(330, owner);
         o.g(100, "AcDbEntity");
-        o.g(8, layer.name());
+        o.g(8, escaped(&style.layer));
+        if let Some(c) = style.fixed {
+            o.g(62, c);
+        }
         o.g(100, class);
     };
     let xy = |o: &mut Out, code: i32, p: Pt| {
@@ -388,6 +495,24 @@ pub struct Imported {
     pub skipped: Vec<(String, usize)>,
 }
 
+/// 読んだままの線 1 本。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    /// mm。上が y の正の向き
+    pub path: Path,
+    pub layer: String,
+    /// 色番号。レイヤーやブロックに従う線は、その色
+    pub color: i32,
+}
+
+/// 端どうしをつなぐ前の、読んだままの図面。
+#[derive(Clone, Debug, Default)]
+pub struct Drawing {
+    pub found: Vec<Found>,
+    /// 読めなかった図形の種類と数
+    pub skipped: Vec<(String, usize)>,
+}
+
 type Groups = Vec<(i32, String)>;
 
 struct Raw {
@@ -433,8 +558,39 @@ fn unit_mm(code: i32) -> Option<f64> {
     })
 }
 
-/// `unit` は 1 単位の長さ (mm)。None ならファイルの情報を使い、無ければ `NoUnit` を返す。
+/// 読んで、端のつながる線を 1 本にする。
 pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
+    let d = parse(bytes, unit)?;
+    // join は、初めから閉じた線を順番どおりに先へ置き、つないだ線を後ろに足す
+    let mut layers: Vec<String> = Vec::new();
+    // つないだ線のレイヤーは、始点が同じ元の線から引き継ぐ (つないでも点は動かない)
+    let at = |p: Pt| (p.x.to_bits(), p.y.to_bits());
+    let mut ends: std::collections::HashMap<(u64, u64), String> = Default::default();
+    for f in &d.found {
+        if f.path.closed {
+            layers.push(f.layer.clone());
+        } else {
+            for v in [f.path.v.first(), f.path.v.last()].into_iter().flatten() {
+                ends.insert(at(v.p), f.layer.clone());
+            }
+        }
+    }
+    let paths = join(d.found.into_iter().map(|f| f.path).collect(), 0.02);
+    let more: Vec<String> = paths
+        .iter()
+        .skip(layers.len())
+        .map(|p| ends.get(&at(p.v[0].p)).cloned().unwrap_or_default())
+        .collect();
+    layers.extend(more);
+    Ok(Imported {
+        paths,
+        layers,
+        skipped: d.skipped,
+    })
+}
+
+/// `unit` は 1 単位の長さ (mm)。None ならファイルの情報を使い、無ければ `NoUnit` を返す。
+pub fn parse(bytes: &[u8], unit: Option<f64>) -> Result<Drawing, DxfError> {
     let broken = |m: &str| DxfError::Broken(m.into());
     if bytes.starts_with(b"AutoCAD Binary DXF") {
         return Err(broken(
@@ -446,14 +602,22 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
             "DWG ファイルです。CAD で DXF 形式に保存し直してください。",
         ));
     }
-    let text = String::from_utf8_lossy(bytes);
+    let text = decode(bytes);
     let mut lines = text.lines();
     let mut groups: Groups = Vec::new();
     while let (Some(c), Some(v)) = (lines.next(), lines.next()) {
         let code = c.trim().trim_start_matches('\u{feff}').parse();
         let code = code
             .map_err(|_| broken("DXF の形式が壊れています。元のソフトで保存し直してください。"))?;
-        groups.push((code, v.trim().to_string()));
+        let v = v.trim();
+        groups.push((
+            code,
+            if v.contains("\\U+") {
+                unescaped(v)
+            } else {
+                v.to_string()
+            },
+        ));
     }
     if !groups.iter().any(|g| g.0 == 0 && g.1 == "SECTION") {
         return Err(broken("DXF ファイルではないか、中身が壊れています。"));
@@ -471,6 +635,7 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
     let mut blocks: BTreeMap<String, (Pt, Vec<Raw>)> = BTreeMap::new();
     let mut block: Option<String> = None;
     let mut entities: Vec<Raw> = Vec::new();
+    let mut colors: BTreeMap<String, i32> = BTreeMap::new();
     let mut i = 0;
     while i < groups.len() {
         let end = groups[i + 1..]
@@ -487,6 +652,12 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
         match (raw.kind.as_str(), section.as_str()) {
             ("SECTION", _) => section = raw.text(2).unwrap_or_default().to_string(),
             ("ENDSEC" | "EOF", _) => section.clear(),
+            ("LAYER", "TABLES") => {
+                // 負の色は、消してあるレイヤー
+                let color = raw.text(62).and_then(|c| c.parse::<i32>().ok());
+                let name = raw.text(2).unwrap_or_default().to_lowercase();
+                colors.insert(name, color.map_or(7, |c| c.saturating_abs()));
+            }
             ("BLOCK", "BLOCKS") => {
                 let name = raw.text(2).unwrap_or_default().to_string();
                 blocks.insert(name.clone(), (raw.p(10), Vec::new()));
@@ -514,10 +685,12 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
     }
     let mut r = Reader {
         blocks: &blocks,
+        colors: &colors,
         tol: 0.004,
         out: Vec::new(),
         layer: String::new(),
-        layers: Vec::new(),
+        color: 7,
+        block: ("0".into(), 7),
         skipped: BTreeMap::new(),
         visits: 0,
         points: 0,
@@ -528,38 +701,8 @@ pub fn read(bytes: &[u8], unit: Option<f64>) -> Result<Imported, DxfError> {
             "図形が多すぎて読めません。必要な部分だけを別の DXF に保存してください。",
         ));
     }
-    let all_layers = std::mem::take(&mut r.layers);
-    // join は、初めから閉じた線を順番どおりに先へ置き、つないだ線を後ろに足す
-    let mut layers: Vec<String> = r
-        .out
-        .iter()
-        .zip(&all_layers)
-        .filter(|(p, _)| p.closed)
-        .map(|(_, l)| l.clone())
-        .collect();
-    // つないだ線のレイヤーは、始点が同じ元の線から引き継ぐ (つないでも点は動かない)
-    let at = |p: Pt| (p.x.to_bits(), p.y.to_bits());
-    let ends: std::collections::HashMap<(u64, u64), String> = r
-        .out
-        .iter()
-        .zip(&all_layers)
-        .filter(|(p, _)| !p.closed)
-        .flat_map(|(p, l)| {
-            [p.v.first(), p.v.last()]
-                .into_iter()
-                .flatten()
-                .map(move |v| (at(v.p), l.clone()))
-        })
-        .collect();
-    let paths = join(r.out, 0.02);
-    let joined = paths.iter().skip(layers.len());
-    let more: Vec<String> = joined
-        .map(|p| ends.get(&at(p.v[0].p)).cloned().unwrap_or_default())
-        .collect();
-    layers.extend(more);
-    Ok(Imported {
-        paths,
-        layers,
+    Ok(Drawing {
+        found: r.out,
         skipped: r
             .skipped
             .into_iter()
@@ -596,12 +739,16 @@ fn japanese(kind: &str) -> String {
 
 struct Reader<'a> {
     blocks: &'a BTreeMap<String, (Pt, Vec<Raw>)>,
+    /// レイヤーの色 (名前は小文字)
+    colors: &'a BTreeMap<String, i32>,
     /// 曲線を細かく分けるときのずれ (mm)
     tol: f64,
-    out: Vec<Path>,
-    /// いま読んでいる図形のレイヤー名と、`out` と同じ順のレイヤー名
+    out: Vec<Found>,
+    /// いま読んでいる図形のレイヤー名と色
     layer: String,
-    layers: Vec<String>,
+    color: i32,
+    /// いま開いているブロックを置いた図形の、レイヤー名と色
+    block: (String, i32),
     skipped: BTreeMap<String, usize>,
     visits: usize,
     points: usize,
@@ -632,8 +779,28 @@ impl Reader<'_> {
         }
     }
 
+    fn push(&mut self, path: Path) {
+        self.out.push(Found {
+            path,
+            layer: self.layer.clone(),
+            color: self.color,
+        });
+    }
+
     fn one(&mut self, e: &Raw, m: &Affine, depth: usize) {
-        self.layer = e.text(8).unwrap_or_default().to_string();
+        self.layer = match e.text(8).unwrap_or_default() {
+            // ブロックの中のレイヤー 0 は、ブロックを置いたレイヤーに従う
+            "0" if depth > 0 => self.block.0.clone(),
+            l => l.to_string(),
+        };
+        self.color = match e.text(62).and_then(|c| c.parse::<i32>().ok()) {
+            Some(0) => self.block.1,
+            Some(c) if c.saturating_abs() < 256 => c.abs(),
+            _ => {
+                let name = self.layer.to_lowercase();
+                self.colors.get(&name).copied().unwrap_or(7)
+            }
+        };
         let mirrored = e.f(230) < -0.5;
         // 裏返した面に描かれた図形は、左右を戻す
         let ocs = if mirrored {
@@ -649,8 +816,7 @@ impl Reader<'_> {
             // 縦横の倍率が違うと、円弧 1 本が何千もの点になる。作る前に数える
             s.points = s.points.saturating_add(p.transform_cost(m, s.tol * 2.0));
             if !s.full() {
-                s.out.push(p.transform(m, s.tol * 2.0));
-                s.layers.push(s.layer.clone());
+                s.push(p.transform(m, s.tol * 2.0));
             }
         };
         match e.kind.as_str() {
@@ -762,10 +928,12 @@ impl Reader<'_> {
                 let after = Affine::rotate(e.f(50).to_radians())
                     .then(&Affine::translate(e.p(10)))
                     .then(&ocs);
+                let mine = (self.layer.clone(), self.color);
+                let outer = std::mem::replace(&mut self.block, mine);
                 for k in 0..nx * ny {
                     self.visits += 1;
                     if self.full() {
-                        return;
+                        break;
                     }
                     let step = pt((k % nx) as f64 * dx, (k / nx) as f64 * dy);
                     let place = before.then(&Affine::translate(step)).then(&after);
@@ -775,10 +943,12 @@ impl Reader<'_> {
                         .iter()
                         .all(|v| v.abs() < 1e12)
                     {
-                        return self.skip("INSERT");
+                        self.skip("INSERT");
+                        break;
                     }
                     self.all(list, &place, depth + 1);
                 }
+                self.block = outer;
             }
             "VIEWPORT" => {}
             kind => self.skip(kind),
@@ -800,8 +970,7 @@ impl Reader<'_> {
         if p.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
             let path = fit(&p, closed, self.tol * 0.8);
             if path.v.len() > 1 {
-                self.out.push(path);
-                self.layers.push(self.layer.clone());
+                self.push(path);
             }
         }
     }
@@ -1145,6 +1314,37 @@ mod tests {
     }
 
     #[test]
+    fn 色とレイヤーは_レイヤーの表とブロックに従う() {
+        let body = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nCut\n62\n2\n0\nLAYER\n2\nOFF\n62\n-4\n0\nENDTAB\n0\nENDSEC\n\
+                    0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n\
+                    0\nCIRCLE\n8\n0\n62\n0\n40\n1\n0\nCIRCLE\n8\n0\n40\n2\n0\nCIRCLE\n8\nOFF\n40\n3\n0\nENDBLK\n0\nENDSEC\n\
+                    0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n8\nCUT\n40\n4\n0\nCIRCLE\n8\nCUT\n62\n256\n40\n5\n0\nCIRCLE\n8\nCUT\n62\n6\n40\n6\n\
+                    0\nINSERT\n2\nB\n8\nCut\n62\n3\n0\nCIRCLE\n8\n0\n62\n0\n40\n7\n0\nENDSEC\n";
+        let d = parse(&entities(body, "4"), None).unwrap();
+        let mut got: Vec<_> = d
+            .found
+            .iter()
+            .map(|f| {
+                let r = f.path.bounds().unwrap().w() / 2.0;
+                (r.round() as i32, f.layer.as_str(), f.color)
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                (1, "Cut", 3),
+                (2, "Cut", 2),
+                (3, "OFF", 4),
+                (4, "CUT", 2),
+                (5, "CUT", 2),
+                (6, "CUT", 6),
+                (7, "0", 7)
+            ]
+        );
+    }
+
+    #[test]
     fn 壊れたファイルは_落ちずに理由を返す() {
         for bad in [
             &b""[..],
@@ -1262,5 +1462,24 @@ mod tests {
             assert!(matches!(r, Err(DxfError::Broken(e)) if e.contains("多すぎて")));
             assert!(t.elapsed().as_secs() < 10);
         }
+    }
+
+    #[test]
+    fn 日本語のレイヤー名は_文字コードを問わず読めて_そのまま書ける() {
+        let shape = |n: &str| {
+            let p = Path::poly([pt(0.0, 0.0), pt(9.0, 0.0)], false);
+            (Layer::Outer, p, Some(n.into()))
+        };
+        // 2 つめは、2 バイト目が \ と同じ文字。3 つめは Shift_JIS に無い文字
+        let names = ["外形線①", "表示ソ", "한글"];
+        let text = write_with(&names.map(shape), &Rule::default());
+        assert!(text.contains("ANSI_932") && text.contains("\\U+D55C\\U+AE00"));
+        for bytes in [encode(&text), text.clone().into_bytes()] {
+            let got = parse(&bytes, None).unwrap().found;
+            let got: Vec<_> = got.iter().map(|f| f.layer.as_str()).collect();
+            assert_eq!(got, names);
+        }
+        let plain = write_with(&[shape("A")], &Rule::default());
+        assert!(plain.contains("ANSI_1252") && encode(&plain) == plain.as_bytes());
     }
 }

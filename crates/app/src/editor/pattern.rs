@@ -56,7 +56,7 @@ fn thumb(s: &Shape) -> String {
 const THUMB_POINTS: usize = 2000;
 
 impl Editor {
-    /// 手順 4 に入ったときに、一覧を読み直す。
+    /// カット線の手順に入ったときに、一覧を読み直す。
     pub(super) fn sync_patterns(&mut self) {
         if self.step != Step::Shape {
             self.patterns_listed = false;
@@ -180,7 +180,9 @@ impl Editor {
                 "縮尺が決まっていないので登録できません。先に「切り抜き・配置」で寸法を決めてください。".into(),
             );
         }
-        let used: Vec<_> = p.lines.iter().filter(|l| l.on).collect();
+        // ハーフカットとペンは形ではないので、入れない
+        let (used, drawn): (Vec<_>, Vec<_>) =
+            (p.lines.iter().filter(|l| l.on)).partition(|l| l.kind.work() == Work::Cut);
         if used.is_empty() {
             return Err("外形がありません。線をカット線にしてから登録してください。".into());
         }
@@ -197,11 +199,16 @@ impl Editor {
             return Err("外形がありません。外形の線をカット線にしてから登録してください。".into());
         }
         let open = used.len() - paths.len();
-        let note = if open > 0 {
-            format!("閉じていない線 {open} 本は入れていません。")
-        } else {
-            String::new()
-        };
+        let mut note = String::new();
+        if open > 0 {
+            note += &format!("閉じていない線 {open} 本は入れていません。");
+        }
+        if !drawn.is_empty() {
+            note += &format!(
+                "ハーフカットとペンの線 {} 本は入れていません。",
+                drawn.len()
+            );
+        }
         Ok((paths, note))
     }
 

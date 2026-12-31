@@ -1,10 +1,10 @@
 import { ScrollView, Palette } from "std-widgets.slint";
-import { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow } from "types.slint";
+import { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow, SortRow } from "types.slint";
 import { Look, Note, Do, Row, PartLine } from "parts.slint";
-import { ImportPanel, CorrectPanel, ArrangePanel, ShapePanel, OutputPanel, RecogPanel } from "panels.slint";
+import { ImportPanel, CorrectPanel, ArrangePanel, PenPanel, ShapePanel, OutputPanel, RecogPanel } from "panels.slint";
 import { Dialogs } from "dialogs.slint";
 
-export { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow }
+export { App, Cmd, Dialog, Field, Step, Out, Tool, State, Item, JointRow, SortRow }
 
 component StepTab inherits Rectangle {
     in property <Step> step;
@@ -106,8 +106,9 @@ export component MainWindow inherits Window {
                             StepTab { no: 1; text: "取り込み"; step: Step.import; }
                             StepTab { no: 2; text: "補正"; step: Step.correct; }
                             StepTab { no: 3; text: "切り抜き・配置"; step: Step.arrange; }
-                            StepTab { no: 4; text: "カット線"; step: Step.shape; }
-                            StepTab { no: 5; text: "点検・出力"; step: Step.output; }
+                            StepTab { no: 4; text: "ペン線"; step: Step.pen; }
+                            StepTab { no: 5; text: "カット線"; step: Step.shape; }
+                            StepTab { no: 6; text: "点検・出力"; step: Step.output; }
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
@@ -246,6 +247,7 @@ export component MainWindow inherits Window {
                             if !App.s.recog && App.s.step == Step.import: ImportPanel { }
                             if !App.s.recog && App.s.step == Step.correct: CorrectPanel { }
                             if !App.s.recog && App.s.step == Step.arrange: ArrangePanel { }
+                            if !App.s.recog && App.s.step == Step.pen: PenPanel { }
                             if !App.s.recog && App.s.step == Step.shape: ShapePanel { }
                             if !App.s.recog && App.s.step == Step.output: OutputPanel { }
                         }

@@ -11,6 +11,7 @@ mod recognize;
 pub use recognize::{BUSY, Recog, recog_allows};
 mod sizes;
 mod texts;
+mod works;
 use katagami_core::cut::{self, Joint, Split};
 use katagami_core::doc::{
     Clip, CutLine, Doc, Finish, Id, Image, Label, Line, LineKind, Part, ScaleBy,
@@ -19,6 +20,7 @@ use katagami_core::geom::{Affine, Path, Pt, Rect, pt};
 use katagami_core::output::{self, Job, Options};
 use katagami_core::photo::{Lens, Tilt, order_corners};
 use katagami_core::raster::{Binarize, Field as Bits, Picture, Stroke};
+use katagami_core::rule::Work;
 use katagami_core::store::{self, Settings};
 use katagami_core::text::{self, Text, TextKind};
 use katagami_core::view::View;
@@ -29,10 +31,11 @@ use std::collections::HashMap;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub use works::Sorting;
 
 /// 出力の画面で、部品や線を変えようとしたときの知らせ
 const FIXED: &str =
-    "出力の画面では部品は変わりません。「切り抜き・配置」か「カット線」で直してください。";
+    "出力の画面では部品は変わりません。「切り抜き・配置」「ペン線」「カット線」で直してください。";
 
 /// 画像・部品・線を変える命令。出力の画面では受け付けない。
 fn changes_shapes(cmd: Cmd) -> bool {
@@ -74,6 +77,8 @@ fn changes_shapes(cmd: Cmd) -> bool {
             | Cmd::LineOn
             | Cmd::LineOff
             | Cmd::LineKind
+            | Cmd::LineWork
+            | Cmd::Inset
             | Cmd::LinesClear
             | Cmd::Straighten
             | Cmd::PatternAdd
@@ -317,6 +322,10 @@ pub struct Editor {
     /// PDF の中の線も取り込むか。起動の間だけ覚える
     pub pdf_inner: bool,
     pub waiting_dxf: Option<(String, Vec<u8>)>,
+    /// 線の振り分けを尋ねている DXF
+    pub sorting: Option<Sorting>,
+    /// カット線の画面で書く線の道具。カットかハーフカット
+    pub knife: Work,
     pub lens_result: Option<Result<Lens, String>>,
     /// 最新版の確かめ
     pub update: update::Check,
@@ -423,6 +432,8 @@ impl Editor {
             pdf: None,
             pdf_inner: false,
             waiting_dxf: None,
+            sorting: None,
+            knife: Work::Cut,
             lens_result: None,
             update: Default::default(),
             source: None,
@@ -461,6 +472,7 @@ impl Editor {
                 (Field::DashCut, "5"),
                 (Field::DashKeep, "2"),
                 (Field::RepeatGap, "10"),
+                (Field::InsetBy, "10"),
                 (Field::RepeatCount, "10"),
                 (Field::RepeatAngle, "0"),
                 (Field::Cols, "2"),
@@ -816,6 +828,7 @@ impl Editor {
         let was = self.in_image();
         self.step = step;
         self.pick(first_tool(step));
+        self.keep_touched();
         if was != self.in_image() {
             self.fit();
         }
@@ -987,52 +1000,8 @@ impl Editor {
         bytes: Vec<u8>,
         unit: Option<f64>,
     ) -> Result<(), String> {
-        match dxf::read(&bytes, unit) {
-            Ok(r) => {
-                let up = Affine::scale(1.0, -1.0);
-                let paths: Vec<(Path, bool)> = r
-                    .paths
-                    .iter()
-                    .map(|p| (p.transform(&up, 0.005), p.closed))
-                    .collect();
-                let count = paths.len();
-                let slits: Vec<bool> = r
-                    .layers
-                    .iter()
-                    .map(|l| l == dxf::Layer::Slit.name())
-                    .collect();
-                let id = self.edit(|d| {
-                    let id = d
-                        .add_lines(&stem(name), paths, false)
-                        .ok_or("使える線がありません。")?;
-                    // このソフトが出した切り込みは、切り込みのまま戻す
-                    if let Some(p) = d.part_mut(id).filter(|_| slits.contains(&true)) {
-                        let lines = Arc::make_mut(&mut p.lines).iter_mut();
-                        for (l, _) in lines.zip(&slits).filter(|(l, s)| **s && !l.path.closed) {
-                            (l.kind, l.on) = (LineKind::Slit, true);
-                        }
-                    }
-                    Ok(id)
-                });
-                let Some(id) = id else {
-                    return Err(std::mem::take(&mut self.message));
-                };
-                self.select(id, false);
-                let mut text = format!("「{name}」から線を {count} 本取り込みました。");
-                if !r.skipped.is_empty() {
-                    let list: Vec<String> = r
-                        .skipped
-                        .iter()
-                        .map(|(k, n)| format!("{k} {n} 個"))
-                        .collect();
-                    text += &format!("読めなかった図形: {}。", list.join("、"));
-                }
-                text += "いちばん外の線だけをカット線にしました。";
-                self.message = text;
-                self.alert = !r.skipped.is_empty();
-                self.after_import();
-                Ok(())
-            }
+        match dxf::parse(&bytes, unit) {
+            Ok(r) => self.sort_dxf(name, r),
             Err(dxf::DxfError::NoUnit) => {
                 self.waiting_dxf = Some((name.into(), bytes));
                 self.dialog = Dialog::DxfUnit;
@@ -1286,10 +1255,13 @@ impl Editor {
         };
         let parts = &self.doc.parts;
         let open = parts.iter().any(|p| !p.origin && !self.doc.decided(p));
-        self.step = if !open && parts.iter().any(|p| !p.lines.is_empty()) {
-            Step::Shape
-        } else {
+        let mut lines = parts.iter().flat_map(|p| p.lines.iter()).peekable();
+        self.step = if open || lines.peek().is_none() {
             Step::Arrange
+        } else if lines.all(|l| l.kind == LineKind::Pen) {
+            Step::Pen
+        } else {
+            Step::Shape
         };
         self.tool = first_tool(self.step);
         self.sync_patterns();
@@ -1374,6 +1346,8 @@ impl Editor {
             range: self.set.range,
             min_len: self.set.min_len,
             material: self.set.material(),
+            works: self.set.works,
+            rule: self.set.rule.clone(),
         }
     }
     pub fn job(&mut self) -> Arc<Job> {
@@ -1552,9 +1526,9 @@ impl Editor {
         }
     }
 
-    /// カット線の画面では、画像のある部品は動かさない。大きさと配置は前の手順で決める。
+    /// カット線とペン線の画面では、画像のある部品は動かさない。大きさと配置は前の手順で決める。
     fn pinned(&self, id: Id) -> bool {
-        self.step == Step::Shape
+        self.lines_step()
             && self
                 .doc
                 .part(id)
@@ -1591,7 +1565,7 @@ impl Editor {
             .parts
             .iter()
             .rev()
-            .filter(|p| self.doc.hit(p, q, near))
+            .filter(|p| !self.other_text(p) && self.doc.hit(p, q, near))
             .collect();
         // 文字は手前にある物として扱う
         let hit = hits
@@ -2091,7 +2065,7 @@ impl Editor {
                 let ok = |b: Rect| r.contains_rect(&b);
                 p.lines
                     .iter()
-                    .filter(|_| p.text.is_none())
+                    .filter(|l| p.text.is_none() && self.touches(l.kind))
                     .filter(|l| l.path.transform(&m, 0.05).bounds().is_some_and(ok))
                     .map(|l| l.id)
                     .collect()
@@ -2159,6 +2133,7 @@ impl Editor {
             let near = p
                 .lines
                 .iter()
+                .filter(|l| self.touches(l.kind))
                 .filter(|l| l.path.bounds().is_some_and(|b| b.grow(reach).contains(u)));
             near.map(|l| (l.path.dist(u) * k, p.id, l.id))
                 .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -2407,38 +2382,45 @@ impl Editor {
         }
     }
     fn put_line(&mut self, id: Id, path: Path) {
-        if let Some(line) =
-            self.edit(|d| d.add_line(id, &path).ok_or("線を足せませんでした。".into()))
-        {
+        let work = self.work();
+        if let Some(line) = self.edit(|d| {
+            d.add_line_for(id, &path, work)
+                .ok_or("線を足せませんでした。".into())
+        }) {
             self.pick_line(id, line, false);
             self.edit_drawn(vec![line]);
-            self.say(if path.closed {
-                "部品に線を足しました。大きさは右の欄で直せます。"
-            } else {
-                "切り込みを足しました。ドラッグで動かせます。"
+            self.say(match work {
+                Work::Half => "ハーフカットの線を足しました。ドラッグで動かせます。",
+                Work::Pen => "ペン線を足しました。ドラッグで動かせます。",
+                Work::Cut if path.closed => "部品に線を足しました。大きさは右の欄で直せます。",
+                Work::Cut => "切り込みを足しました。ドラッグで動かせます。",
             });
         }
     }
     /// 書いた形を、新しい部品にする。長さは初めから mm で決まっている。
     fn new_shape(&mut self, path: Path, here: bool) {
-        let n = self
-            .doc
-            .parts
-            .iter()
-            .filter(|p| p.name.starts_with("枠"))
-            .count()
-            + 1;
+        let work = self.work();
+        let what = match work {
+            Work::Cut => "枠",
+            Work::Half => "ハーフカット",
+            Work::Pen => "ペン線",
+        };
+        let same = |p: &&Part| p.name.starts_with(what);
+        let n = self.doc.parts.iter().filter(same).count() + 1;
         let open = !path.closed;
         let id = self.edit(|d| {
             let id = d
-                .add_lines(&format!("枠 {n}"), vec![(path, true)], here)
+                .add_lines(&format!("{what} {n}"), vec![(path, true)], here)
                 .ok_or("形がありません。")?;
             // 開いた線も、自分で書いた物はカット線にする
             if let Some(p) = d.part_mut(id) {
                 Arc::make_mut(&mut p.lines).iter_mut().for_each(|l| {
                     l.on = true;
-                    if open {
-                        l.kind = LineKind::Slit;
+                    match work {
+                        Work::Half => l.kind = LineKind::Half,
+                        Work::Pen => l.kind = LineKind::Pen,
+                        Work::Cut if open => l.kind = LineKind::Slit,
+                        Work::Cut => {}
                     }
                 });
             }
@@ -2448,17 +2430,20 @@ impl Editor {
             self.select(id, false);
             let new = self.part().map(|p| p.lines.iter().map(|l| l.id).collect());
             self.edit_drawn(new.unwrap_or_default());
-            self.say(if open {
-                "線を置きました。型紙の切り込みにするときは、型紙の線の上から書いてください。"
-            } else {
-                "枠を置きました。"
+            self.say(match work {
+                Work::Half => "ハーフカットの線を、新しい部品として置きました。",
+                Work::Pen => "ペン線を、新しい部品として置きました。",
+                Work::Cut if open => {
+                    "線を置きました。型紙の切り込みにするときは、型紙の線の上から書いてください。"
+                }
+                Work::Cut => "枠を置きました。",
             });
         }
     }
 
     /// 書いた線は、選んだ状態にしてすぐ動かせるようにする。
     fn edit_drawn(&mut self, lines: Vec<Id>) {
-        if self.step == Step::Shape {
+        if self.lines_step() {
             self.pick(Tool::Lines);
             self.lines = lines;
         }
@@ -2688,6 +2673,7 @@ impl Editor {
                         .part()
                         .map(|p| p.lines.iter().map(|l| l.id).collect())
                         .unwrap_or_default();
+                    self.keep_touched();
                 } else {
                     self.parts = self
                         .doc
@@ -2970,6 +2956,8 @@ impl Editor {
                             Cmd::LineOn => l.on = true,
                             Cmd::LineOff => l.on = false,
                             // 閉じていない線は、切り込みにしかできない
+                            // ハーフカットとペンは、外形や穴にはならない
+                            _ if l.kind.work() != Work::Cut => {}
                             _ if !l.path.closed => l.kind = LineKind::Slit,
                             _ => {
                                 l.kind = if l.kind == LineKind::Hole {
@@ -3017,7 +3005,8 @@ impl Editor {
                 let cut = self.size_of(Field::DashCut, "切る長さ")?;
                 let keep = self.size_of(Field::DashKeep, "残す長さ")?;
                 if let Some(new) = self.edit(|d| d.perforate(id, &lines, cut, keep)) {
-                    self.say(format!("ミシン目にしました（{} 本）。", new.len()));
+                    let what = if self.step == Step::Pen { "破線" } else { "ミシン目" };
+                    self.say(format!("{what}にしました（{} 本）。", new.len()));
                     self.lines = new;
                 }
             }
@@ -3031,6 +3020,22 @@ impl Editor {
                     self.lines = all;
                 }
             }
+            Cmd::Knife
+            | Cmd::LineWork
+            | Cmd::Inset
+            | Cmd::OutWork
+            | Cmd::RuleBy
+            | Cmd::RuleAnswer
+            | Cmd::RuleColorCut
+            | Cmd::RuleColorHalf
+            | Cmd::RuleColorPen
+            | Cmd::RuleKeep
+            | Cmd::RuleMarks
+            | Cmd::RuleReset
+            | Cmd::SortBy
+            | Cmd::SortRow
+            | Cmd::SortLearn
+            | Cmd::SortDo => self.work_command(cmd, index)?,
             Cmd::Theme => self.settings(|s| s.light = index == 1),
             // 番号は押した行の部品。選んでいる中の 1 つなら、選んでいる全部を同じにする
             Cmd::Label => {
@@ -3256,6 +3261,8 @@ impl Editor {
             | Cmd::PrintSave
             | Cmd::PrintNow
             | Cmd::SquareSave
+            | Cmd::RuleProbe
+            | Cmd::OffsetSave
             | Cmd::ChecksSave
             | Cmd::AnswerSave
             | Cmd::AnswerDiscard
@@ -3291,6 +3298,7 @@ impl Editor {
         self.pending = None;
         self.pdf = None;
         self.waiting_dxf = None;
+        self.sorting = None;
     }
 
     fn delete(&mut self) {
@@ -3531,20 +3539,27 @@ impl Editor {
             return Err("先に部品か線を選んでください。".into());
         }
         let chosen = self.lines.clone();
+        let pen = self.step == Step::Pen;
+        let touches = |k: LineKind| pen == (k == LineKind::Pen);
         let most = self.edit(|d| {
             let mut most = 0.0f64;
             for id in &ids {
                 let p = d.part(*id).ok_or("部品がありません。")?;
                 let on = p.lines.iter().filter(|l| {
                     if chosen.is_empty() {
-                        l.on
+                        l.on && touches(l.kind)
                     } else {
                         chosen.contains(&l.id)
                     }
                 });
                 let lines: Vec<Id> = on.map(|l| l.id).collect();
                 if lines.is_empty() {
-                    return Err("カット線がありません。先に外形を認識してください。".into());
+                    return Err(if pen {
+                        "ペン線がありません。先に線を書いてください。"
+                    } else {
+                        "カット線がありません。先に外形を認識してください。"
+                    }
+                    .into());
                 }
                 most = most.max(d.tidy(*id, &lines, |l| {
                     if smooth {
@@ -3577,7 +3592,7 @@ impl Editor {
             return Err("先に縮尺を「切り抜き・配置」で決めてください。".into());
         }
         let lines = output::final_lines(&self.doc, p);
-        let region = cut::Region::new(lines.iter().map(|(l, p)| (p, *l == dxf::Layer::Hole)));
+        let region = output::region_of(&lines);
         let b = region
             .bounds()
             .ok_or("カット線がありません。先に外形を認識してください。")?;
@@ -3792,6 +3807,7 @@ impl Editor {
                     }
                 });
             }
+            Field::RuleLayer => self.set_rule_name(n, text)?,
             Field::LabelText | Field::LabelHeight | Field::LabelX | Field::LabelY => {
                 let v = if f == Field::LabelText {
                     0.0
@@ -4028,9 +4044,9 @@ fn turned_by(angle: f64) -> Pt {
     pt(a.cos(), -a.sin())
 }
 
-/// その手順に入ったときの道具。「カット線」では、線をすぐ動かせるようにする。
+/// その手順に入ったときの道具。「ペン線」と「カット線」では、線をすぐ動かせるようにする。
 fn first_tool(step: Step) -> Tool {
-    if step == Step::Shape {
+    if matches!(step, Step::Shape | Step::Pen) {
         Tool::Lines
     } else {
         Tool::Select

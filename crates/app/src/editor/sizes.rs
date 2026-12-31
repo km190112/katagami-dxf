@@ -203,7 +203,7 @@ impl Editor {
             return Err("先に縮尺を「切り抜き・配置」で決めてください。".into());
         }
         let lines = output::final_lines(&self.doc, p);
-        let region = cut::Region::new(lines.iter().map(|(l, p)| (p, *l == dxf::Layer::Hole)));
+        let region = output::region_of(&lines);
         if region.bounds().is_none() {
             return Err("カット線がありません。先に外形を認識してください。".into());
         }

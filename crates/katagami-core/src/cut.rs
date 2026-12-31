@@ -1,6 +1,6 @@
 //! 広げる・縮める、分割、合わせ印。長さは mm。
 
-use crate::dxf::Layer;
+use crate::dxf::{Layer, Shape};
 use crate::fit::fit;
 use crate::geom::{Path, Pt, Rect, Seg, in_polygon, pt};
 use i_overlay::core::fill_rule::FillRule;
@@ -295,7 +295,7 @@ impl Region {
             % 2
             == 1
     }
-    /// 開いた線のうち、材料の上にある部分。円弧は円弧のまま。縁に重なる所は、上にあるとみなす。
+    /// 線のうち、材料の上にある部分。円弧は円弧のまま。縁に重なる所は、上にあるとみなす。
     pub fn clip_line(&self, path: &Path) -> Vec<Path> {
         const EDGE: f64 = 0.02;
         let near = path.bounds().map(|b| b.grow(EDGE));
@@ -344,6 +344,21 @@ impl Region {
         }
         out.extend(Path::joined(&run));
         out.retain(|p| p.length() > 0.01);
+        if path.closed {
+            // 一周つながっていれば閉じたまま、始まりの点で切れただけなら 1 本に戻す
+            let whole: f64 = out.iter().map(Path::length).sum();
+            if whole >= path.length() - 1e-6 {
+                return vec![path.clone()];
+            }
+            let first = path.v[0].p;
+            let ends = |p: &Path| p.v[p.v.len() - 1].p.dist(first) < 1e-6;
+            if out.len() > 1 && out[0].v[0].p.dist(first) < 1e-6 && out.last().is_some_and(ends) {
+                let mut last = out.pop().expect("2 本以上ある");
+                last.v.pop();
+                last.v.append(&mut out[0].v);
+                out[0] = last;
+            }
+        }
         out
     }
     /// 2 つの形の重なりの面積。
@@ -418,7 +433,7 @@ pub struct Piece {
     pub col: usize,
     pub row: usize,
     /// 分割前と同じ座標
-    pub lines: Vec<(Layer, Path)>,
+    pub lines: Vec<Shape>,
     pub bounds: Rect,
 }
 
@@ -694,7 +709,7 @@ pub fn split(
                         } else {
                             Layer::Hole
                         };
-                        (layer, path_of(ring))
+                        (layer, path_of(ring), None)
                     })
                     .collect();
                 out.list.push(Piece {
@@ -837,7 +852,7 @@ fn marks(
                         p.lines
                             .iter()
                             .filter(|l| l.0 != Layer::Mark)
-                            .map(|(l, q)| (q, *l == Layer::Hole)),
+                            .map(|l| (&l.1, l.0 == Layer::Hole)),
                     );
                     // この片から見て、つなぎ目の側の端
                     let first = side == i;
@@ -865,7 +880,7 @@ fn marks(
                             p.lines.extend(
                                 ticks
                                     .into_iter()
-                                    .map(|t| (Layer::Mark, Path::poly(t, false))),
+                                    .map(|t| (Layer::Mark, Path::poly(t, false), None)),
                             );
                         }
                     }
@@ -1097,7 +1112,7 @@ mod tests {
             p.lines
                 .iter()
                 .filter(|l| l.0 != Layer::Mark)
-                .map(|(l, q)| (q, *l == Layer::Hole)),
+                .map(|l| (&l.1, l.0 == Layer::Hole)),
         )
     }
     fn outlines(p: &Piece) -> impl Iterator<Item = &Path> {
@@ -1233,7 +1248,7 @@ mod tests {
             assert_eq!(ys(&r.list[0]).len(), 2);
             // 印は片の中に収まり、長さは指定どおり
             for p in &r.list {
-                for (_, m) in p.lines.iter().filter(|l| l.0 == Layer::Mark) {
+                for (_, m, _) in p.lines.iter().filter(|l| l.0 == Layer::Mark) {
                     assert!(
                         (m.length() - 5.0).abs() < 1e-9
                             && p.bounds.grow(1e-6).contains_rect(&m.bounds().unwrap())
@@ -1253,7 +1268,7 @@ mod tests {
             assert!(
                 p.lines
                     .iter()
-                    .any(|(l, m)| *l == Layer::Mark && (m.v[0].p.x - 250.0).abs() < 1e-9)
+                    .any(|(l, m, _)| *l == Layer::Mark && (m.v[0].p.x - 250.0).abs() < 1e-9)
             );
         }
     }

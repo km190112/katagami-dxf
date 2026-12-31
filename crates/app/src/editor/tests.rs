@@ -140,12 +140,15 @@ fn 写真を開いて実寸の_dxf_にするまで() {
 fn 画面の拡大は_寸法を変えない() {
     // T23
     let (mut e, _) = ready();
-    let before = dxf::write(&e.job().sheets[0].shapes);
+    let before = dxf::write_with(&e.job().sheets[0].shapes, &Default::default());
     for d in [9000.0, -30000.0, 500.0] {
         e.wheel(pt(300.0, 200.0), d);
     }
     e.stale();
-    assert_eq!(dxf::write(&e.job().sheets[0].shapes), before);
+    assert_eq!(
+        dxf::write_with(&e.job().sheets[0].shapes, &Default::default()),
+        before
+    );
 }
 
 #[test]
@@ -4309,7 +4312,7 @@ fn 書き出した_dxf_を読むと_切り込みのまま戻る() {
     e.pick(Tool::Line);
     drag(&mut e, pt(150.0, 200.0), pt(250.0, 200.0));
     e.go(Step::Output);
-    let text = dxf::write(&e.job().sheets[0].shapes);
+    let text = dxf::write_with(&e.job().sheets[0].shapes, &Default::default());
     let mut e = editor();
     e.import_dxf("戻す.dxf", text.into_bytes(), None).unwrap();
     let lines = &e.part().unwrap().lines;
@@ -4353,4 +4356,299 @@ fn 作業シートの色は_ダークとライトで変わり_紙の画面は白
     e.go(Step::Output);
     e.run(Cmd::OutPdf, 0);
     assert!(at(&mut e, q) > 650);
+}
+
+// ---- カット・ハーフカット・ペンの使い分け ----
+
+/// 選んでいる線の種類と、書き出したときのレイヤー
+fn kinds(e: &Editor, id: Id) -> Vec<LineKind> {
+    let p = e.doc.part(id).unwrap();
+    p.lines.iter().filter(|l| l.on).map(|l| l.kind).collect()
+}
+fn layers(e: &mut Editor, dir: &FilePath, name: &str) -> Vec<(String, Vec<String>)> {
+    e.go(Step::Output);
+    assert!(!e.job().blocked(), "{:?}", e.job().issues);
+    let files = e.export_to(&dir.join(name)).unwrap();
+    let one = |f: &PathBuf| {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let d = dxf::parse(&std::fs::read(f).unwrap(), None).unwrap();
+        (name, d.found.into_iter().map(|l| l.layer).collect())
+    };
+    files.iter().map(one).collect()
+}
+
+#[test]
+fn half_で書いた線は_板の形を変えずに_half_のレイヤーで出る() {
+    let (mut e, id) = board();
+    let was = size(&mut e, id);
+    e.run(Cmd::Knife, 1);
+    for tool in [Tool::Line, Tool::Rect] {
+        e.pick(tool);
+        drag(&mut e, pt(150.0, 150.0), pt(200.0, 200.0));
+        assert!(!e.alert, "{}", e.message);
+    }
+    use LineKind::{Half, Outer};
+    assert_eq!(kinds(&e, id), [Outer, Half, Half]);
+    // 数値で置く線も、同じ道具になる
+    e.run(Cmd::PutLine, 0);
+    assert_eq!(kinds(&e, id)[3], Half);
+    assert_eq!(size(&mut e, id), was);
+    // CUT に戻すと、切り込みになる
+    e.run(Cmd::Knife, 0);
+    e.run(Cmd::PutLine, 0);
+    assert_eq!(kinds(&e, id)[4], LineKind::Slit);
+    let out = layers(&mut e, &folder("ハーフ"), "板.dxf");
+    assert_eq!(out[0].1, ["HALF", "HALF", "HALF", "CUT_SLIT", "CUT_OUTER"]);
+}
+
+#[test]
+fn 選んだ線の道具を後から変えられ_1_回で元に戻る() {
+    let (mut e, id) = board();
+    e.pick(Tool::Line);
+    drag(&mut e, pt(150.0, 150.0), pt(200.0, 150.0));
+    e.run(Cmd::LineWork, 1);
+    assert_eq!(kinds(&e, id), [LineKind::Outer, LineKind::Half]);
+    assert_eq!(e.lines.len(), 1, "続けて動かせるように、選んだままにする");
+    // 外形／穴のボタンは、ハーフカットには効かない
+    e.run(Cmd::LineKind, 0);
+    assert_eq!(kinds(&e, id)[1], LineKind::Half);
+    // ペンにすると、この画面では直せないので選択を外す
+    e.run(Cmd::LineWork, 2);
+    assert_eq!(kinds(&e, id)[1], LineKind::Pen);
+    assert!(e.lines.is_empty());
+    e.run(Cmd::Undo, 0);
+    assert_eq!(kinds(&e, id)[1], LineKind::Half);
+}
+
+#[test]
+fn ペン線の画面ではペンだけ_カット線の画面ではそれ以外だけが動く() {
+    let (mut e, id) = board();
+    e.go(Step::Pen);
+    e.pick(Tool::Line);
+    drag(&mut e, pt(150.0, 200.0), pt(300.0, 200.0));
+    assert_eq!(kinds(&e, id), [LineKind::Outer, LineKind::Pen]);
+    let pen = e.lines.clone();
+    e.run(Cmd::SelectAll, 0);
+    assert_eq!(e.lines, pen);
+    // 外形の縁を押しても、選べない
+    e.lines.clear();
+    click(&mut e, pt(100.0, 150.0));
+    assert!(e.lines.is_empty());
+    click(&mut e, pt(200.0, 200.0));
+    assert_eq!(e.lines, pen);
+    // 画面を移ると、直せない線の選択は外れる
+    e.go(Step::Shape);
+    assert!(e.lines.is_empty());
+    click(&mut e, pt(200.0, 200.0));
+    assert!(e.lines.is_empty());
+    // 囲んで消す・すべて消すも、その画面の線だけ
+    e.pick(Tool::Sweep);
+    drag(&mut e, pt(190.0, 190.0), pt(210.0, 210.0));
+    assert_eq!(kinds(&e, id).len(), 2);
+    e.go(Step::Pen);
+    e.run(Cmd::LinesClear, 0);
+    assert_eq!(kinds(&e, id), [LineKind::Outer]);
+}
+
+#[test]
+fn ペン線だけの作業を_書いて出して_開き直せる() {
+    let dir = folder("ペンだけ");
+    let mut e = editor();
+    e.go(Step::Pen);
+    e.pick(Tool::Polyline);
+    click(&mut e, pt(100.0, 100.0));
+    click(&mut e, pt(200.0, 100.0));
+    double(&mut e, pt(200.0, 160.0));
+    e.pick(Tool::Circle);
+    drag(&mut e, pt(400.0, 400.0), pt(500.0, 500.0));
+    assert_eq!(e.doc.parts.len(), 2, "{}", e.message);
+    assert_eq!(e.doc.parts[0].name, "ペン線 1");
+    let work = dir.join("ペン.work");
+    e.save_to(&work).unwrap();
+    let out = layers(&mut e, &dir, "ペン.dxf");
+    assert_eq!(out[0].1, ["PEN", "PEN"]);
+    let mut again = editor();
+    again.open_work(&work, false).unwrap();
+    assert_eq!(again.step, Step::Pen);
+    assert_eq!(kinds(&again, again.doc.parts[0].id), [LineKind::Pen]);
+}
+
+#[test]
+fn 外形の内側にペン線を引き_破線にできる() {
+    let (mut e, id) = board();
+    e.go(Step::Pen);
+    e.set(Field::InsetBy, 0, "20");
+    e.run(Cmd::Inset, 0);
+    assert_eq!(e.lines.len(), 1, "{}", e.message);
+    let p = e.doc.part(id).unwrap();
+    assert_eq!(e.doc.line_size(id, e.lines[0]), Some((260.0, 160.0)));
+    assert_eq!(p.lines.len(), 2);
+    e.run(Cmd::Perforate, 0);
+    assert!(e.lines.len() > 50, "{}", e.message);
+    assert!(e.message.starts_with("破線"), "{}", e.message);
+    assert!(kinds(&e, id)[1..].iter().all(|k| *k == LineKind::Pen));
+}
+
+#[test]
+fn ペンの文字は_ペンのレイヤーで出て_カット線の画面では動かない() {
+    let (mut e, id) = board();
+    e.go(Step::Pen);
+    e.select(id, false);
+    e.set(Field::TextBody, 0, "A1");
+    e.run(Cmd::TextPut, 0);
+    let t = e.text().expect("文字").id;
+    let at = e.doc.part(t).unwrap().pos;
+    e.go(Step::Shape);
+    e.parts.clear();
+    drag(&mut e, at, at + pt(40.0, 0.0));
+    same_place(e.doc.part(t).unwrap().pos, at);
+    let out = layers(&mut e, &folder("ペン文字"), "文字.dxf");
+    let (pen, cut): (Vec<_>, Vec<_>) = out[0].1.iter().partition(|l| *l == "PEN");
+    assert!(pen.len() >= 3 && cut == ["CUT_OUTER"], "{:?}", out[0].1);
+}
+
+#[test]
+fn 設定した分け方と_出す線のチェックで書き出す() {
+    let dir = folder("分け方");
+    let (mut e, _) = board();
+    e.go(Step::Pen);
+    e.pick(Tool::Line);
+    drag(&mut e, pt(150.0, 200.0), pt(300.0, 200.0));
+    e.set(Field::RuleLayer, 5, "PLOT");
+    assert_eq!(layers(&mut e, &dir, "名前.dxf")[0].1, ["PLOT", "CUT_OUTER"]);
+    e.run(Cmd::RuleBy, 2);
+    let mut names: Vec<_> = layers(&mut e, &dir, "板.dxf")
+        .into_iter()
+        .map(|f| f.0)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["板_CUT.dxf", "板_PEN.dxf"]);
+    e.run(Cmd::RuleAnswer, 0);
+    e.run(Cmd::OutWork, 0);
+    assert_eq!(layers(&mut e, &dir, "線だけ.dxf")[0].1, ["PLOT"]);
+    // 1 本も出さないときは、保存できない
+    e.run(Cmd::OutWork, 2);
+    assert!(e.job().blocked());
+}
+
+#[test]
+fn 分け方の設定は_使えない名前を断り_色は入れ替える() {
+    let mut e = editor();
+    for bad in ["", "A:B", "half"] {
+        e.set(Field::RuleLayer, 5, bad);
+        assert!(e.alert, "{bad}");
+        assert_eq!(e.set.rule.layers[5], "PEN");
+    }
+    let was = e.set.rule.colors;
+    let to = e.color_choices().iter().position(|c| *c == was[2]).unwrap();
+    e.run(Cmd::RuleColorCut, to as i32);
+    assert_eq!(e.set.rule.colors, [was[2], was[1], was[0]]);
+    e.run(Cmd::RuleReset, 0);
+    assert_eq!(e.set.rule, Default::default());
+}
+
+/// カット 1 本、ハーフ 1 本、ペン 1 本の作業を、今の設定で書き出す。
+fn worked(dir: &FilePath, by: i32) -> Vec<PathBuf> {
+    let (mut e, _) = board();
+    e.run(Cmd::Knife, 1);
+    e.pick(Tool::Line);
+    drag(&mut e, pt(150.0, 150.0), pt(300.0, 150.0));
+    e.go(Step::Pen);
+    e.pick(Tool::Line);
+    drag(&mut e, pt(150.0, 200.0), pt(300.0, 200.0));
+    e.run(Cmd::RuleBy, by);
+    e.go(Step::Output);
+    let mut f = e.export_to(&dir.join("板.dxf")).unwrap();
+    f.sort();
+    f
+}
+
+#[test]
+fn 取り込みは_振り分けを尋ね_元の道具に戻す() {
+    for by in [0, 1] {
+        let files = worked(&folder(&format!("振り分け{by}")), by);
+        let mut e = editor();
+        e.run(Cmd::RuleBy, by);
+        e.import(&files[0]).unwrap();
+        assert_eq!(e.dialog, Dialog::DxfSort);
+        let s = e.sorting.as_ref().unwrap();
+        // 色で分けたファイルにもレイヤー名を書いてあるので、確かな方の名前で見分ける
+        assert_eq!((s.by, s.rows.len()), (katagami_core::rule::By::Layer, 3));
+        assert!(e.doc.parts.is_empty(), "決めるまでは置かない");
+        e.run(Cmd::SortDo, 0);
+        assert_eq!(e.dialog, Dialog::None, "{}", e.message);
+        let mut got = kinds(&e, e.doc.parts[0].id);
+        got.sort_by_key(|k| *k as u8);
+        assert_eq!(got, [LineKind::Outer, LineKind::Half, LineKind::Pen]);
+    }
+}
+
+#[test]
+fn 道具ごとのファイルは_名前から道具を選び_同じ位置に重なる() {
+    let files = worked(&folder("別ファイル"), 2);
+    assert_eq!(files.len(), 3);
+    let mut e = editor();
+    e.run(Cmd::RuleBy, 2);
+    for f in &files {
+        e.import(f).unwrap();
+        assert_eq!(e.dialog, Dialog::DxfSort);
+        e.run(Cmd::SortDo, 0);
+        assert!(!e.alert, "{}", e.message);
+    }
+    let all: Vec<_> = e.doc.parts.iter().map(|p| kinds(&e, p.id)[0]).collect();
+    assert_eq!(all, [LineKind::Outer, LineKind::Half, LineKind::Pen]);
+    let b = |i: usize| e.doc.bounds(&e.doc.parts[i]).unwrap();
+    // 板の左上から (50, 50) と (50, 100)
+    same_place(b(1).min - b(0).min, pt(50.0, 50.0));
+    same_place(b(2).min - b(0).min, pt(50.0, 100.0));
+}
+
+#[test]
+fn 振り分けは_直して覚えられ_やめれば何も置かない() {
+    let text = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA1\n62\n1\n10\n0\n20\n0\n11\n50\n21\n0\n0\nLINE\n8\nB2\n62\n5\n10\n0\n20\n10\n11\n50\n21\n10\n0\nLINE\n8\nC3\n62\n3\n10\n0\n20\n20\n11\n50\n21\n20\n0\nENDSEC\n0\nEOF\n";
+    let mut e = editor();
+    e.import_dxf("見本.dxf", text.into(), Some(1.0)).unwrap();
+    assert_eq!(e.dialog, Dialog::DxfSort);
+    e.run(Cmd::CloseDialog, 0);
+    assert!(e.sorting.is_none() && e.doc.parts.is_empty());
+    e.import_dxf("見本.dxf", text.into(), Some(1.0)).unwrap();
+    e.run(Cmd::SortBy, 0);
+    // A1 はカット、B2 はペン、C3 は使わない
+    for n in [0, 4 + 2, 8 + 3] {
+        e.run(Cmd::SortRow, n);
+    }
+    e.run(Cmd::SortLearn, 0);
+    e.run(Cmd::SortDo, 0);
+    assert_eq!(e.dialog, Dialog::None, "{}", e.message);
+    let p = &e.doc.parts[0];
+    assert!(p.lines.iter().any(|l| l.kind == LineKind::Pen));
+    assert_eq!(p.lines.len(), 2);
+    assert_eq!(
+        (&*e.set.rule.layers[0], &*e.set.rule.layers[5]),
+        ("A1", "B2")
+    );
+    assert!(e.message.contains("覚えました"), "{}", e.message);
+    // 設定を後で変えても、取り込んだ線は元のレイヤー名のまま出る
+    e.run(Cmd::RuleReset, 0);
+    e.go(Step::Shape);
+    e.run(Cmd::SelectAll, 0);
+    e.run(Cmd::LineOn, 0);
+    let mut out = layers(&mut e, &folder("元の名前"), "見本.dxf")[0].1.clone();
+    out.sort();
+    assert_eq!(out, ["A1", "B2"]);
+}
+
+#[test]
+fn ハーフカットとペンは_パターンに登録しない() {
+    let dir = folder("パターンとペン");
+    let (e, id) = board();
+    let mut e = with_patterns(&dir, e);
+    e.run(Cmd::Knife, 1);
+    e.pick(Tool::Rect);
+    drag(&mut e, pt(150.0, 150.0), pt(200.0, 200.0));
+    e.select(id, false);
+    e.set(Field::PatternName, 0, "板");
+    e.run(Cmd::PatternAdd, 0);
+    assert!(e.message.contains("1 本は入れていません"), "{}", e.message);
+    assert_eq!(read(&dir.join("パターン/板.dxf")).paths.len(), 1);
 }

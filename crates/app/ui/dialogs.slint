@@ -1,7 +1,7 @@
 // 小窓。
 import { ScrollView, AboutSlint, TextEdit } from "std-widgets.slint";
 import { App, Cmd, Field, Dialog } from "types.slint";
-import { Look, Note, Section, Entry, Num, Do, Check, Row } from "parts.slint";
+import { Look, Note, Section, Entry, Num, Do, Check, Row, Choose } from "parts.slint";
 
 component Card inherits Rectangle {
     in property <string> title;
@@ -133,6 +133,62 @@ component MaterialDialog inherits Card {
     Do { text: "補正を保存する"; primary: true; cmd: Cmd.material-save; }
 }
 
+component LayerName inherits HorizontalLayout {
+    in property <string> text;
+    in property <int> n;
+    spacing: 6px;
+    Text { width: 76px; text: root.text; vertical-alignment: center; color: Look.ink; }
+    Entry { number: false; value: App.layers[root.n]; field: Field.rule-layer; no: root.n; hint: "レイヤー名"; }
+}
+
+component ToolColor inherits VerticalLayout {
+    in property <string> text;
+    in property <int> color;
+    in property <Cmd> cmd;
+    spacing: 3px;
+    horizontal-stretch: 1;
+    Text { text: root.text; color: Look.soft; font-size: 12px; }
+    Choose { model: App.colors; index: root.color; cmd: root.cmd; }
+}
+
+component SortDialog inherits Card {
+    title: "線の振り分け";
+    w: 720px;
+    close: "取り込みをやめる";
+    Text { text: App.s.dialog-text; wrap: word-wrap; color: Look.ink; }
+    HorizontalLayout {
+        spacing: 6px;
+        Text { text: "見分け方"; vertical-alignment: center; color: Look.ink; }
+        Do { text: "レイヤー名"; primary: App.s.sort-by == 0; cmd: Cmd.sort-by; n: 0; }
+        Do { text: "色"; primary: App.s.sort-by == 1; cmd: Cmd.sort-by; n: 1; }
+        Do { text: "ファイル全体"; primary: App.s.sort-by == 2; cmd: Cmd.sort-by; n: 2; }
+    }
+    ScrollView {
+        height: min(260px, App.sort-rows.length * 40px + 4px);
+        VerticalLayout {
+            alignment: start;
+            spacing: 6px;
+            padding-right: 14px;
+            for r[i] in App.sort-rows: HorizontalLayout {
+                height: 34px;
+                spacing: 6px;
+                Text { width: 150px; text: r.name; overflow: elide; vertical-alignment: center; color: Look.ink; }
+                Text { width: 80px; text: r.color; overflow: elide; vertical-alignment: center; color: Look.soft; font-size: 12px; }
+                Text { width: 56px; text: r.count; vertical-alignment: center; horizontal-alignment: right; color: Look.soft; font-size: 12px; }
+                Do { text: "カット"; primary: r.work == 0; cmd: Cmd.sort-row; n: i * 4; }
+                Do { text: "ハーフカット"; primary: r.work == 1; cmd: Cmd.sort-row; n: i * 4 + 1; }
+                Do { text: "ペン"; primary: r.work == 2; cmd: Cmd.sort-row; n: i * 4 + 2; }
+                Do { text: "使わない"; primary: r.work == 3; cmd: Cmd.sort-row; n: i * 4 + 3; }
+            }
+        }
+    }
+    if App.s.sort-by == 2: Note { text: "ほかの道具のファイルを続けて取り込むと、同じ位置に重なります。"; }
+    Note { text: "元のレイヤー名は変えません。ここで選ぶのは、どの道具で動かす線かだけです。"; }
+    Check { text: "この割り当てを設定（線の分け方）に覚える"; on: App.s.sort-learn; cmd: Cmd.sort-learn; }
+    if App.s.message != "" && App.s.alert: Text { text: App.s.message; color: Look.bad; wrap: word-wrap; }
+    Do { text: "この振り分けで取り込む"; primary: true; cmd: Cmd.sort-do; }
+}
+
 component SettingsDialog inherits Card {
     title: "設定";
     w: 760px;
@@ -142,7 +198,7 @@ component SettingsDialog inherits Card {
             width: 170px;
             spacing: 6px;
             alignment: start;
-            for name[i] in ["カット範囲", "作業シート", "出力の初期値", "パターンの保存先", "画面の色"]: Do {
+            for name[i] in ["カット範囲", "作業シート", "出力の初期値", "パターンの保存先", "画面の色", "線の分け方"]: Do {
                 text: name;
                 primary: App.s.settings-tab == i;
                 cmd: Cmd.settings-tab;
@@ -194,6 +250,55 @@ component SettingsDialog inherits Card {
                     Text { text: "PDF"; font-weight: 700; color: Look.ink; }
                     Text { text: App.s.pdf-default; wrap: word-wrap; font-size: 12px; color: Look.ink; }
                     Do { text: "今の作業の PDF の設定を初期値にする"; cmd: Cmd.keep-pdf; }
+                }
+                if App.s.settings-tab == 5: VerticalLayout {
+                    spacing: 8px;
+                    Note { text: "制御ソフトが、カットとペンを何で見分けるかに合わせます。取り込む DXF の見分けにも使います。"; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Do { text: "レイヤー名"; primary: App.s.rule-by == 0; cmd: Cmd.rule-by; n: 0; }
+                        Do { text: "色"; primary: App.s.rule-by == 1; cmd: Cmd.rule-by; n: 1; }
+                        Do { text: "別ファイル"; primary: App.s.rule-by == 2; cmd: Cmd.rule-by; n: 2; }
+                    }
+                    Text { text: "出力のレイヤー名"; font-weight: 700; color: Look.ink; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LayerName { text: "外形"; n: 0; }
+                        LayerName { text: "穴"; n: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LayerName { text: "切り込み"; n: 2; }
+                        LayerName { text: "つなぎ目"; n: 3; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LayerName { text: "ハーフカット"; n: 4; }
+                        LayerName { text: "ペン"; n: 5; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LayerName { text: "合わせ印"; n: 6; }
+                        LayerName { text: "名札"; n: 7; }
+                    }
+                    Note { text: "外形・穴・切り込み・つなぎ目は、同じ名前にしてまとめることもできます。つなぎ目は、分けた片の輪郭です。"; }
+                    Check { text: "取り込んだ線は、元のレイヤー名のまま出す"; on: App.s.rule-keep; cmd: Cmd.rule-keep; }
+                    Text { text: "道具の色"; font-weight: 700; color: Look.ink; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ToolColor { text: "カット"; color: App.s.rule-color-cut; cmd: Cmd.rule-color-cut; }
+                        ToolColor { text: "ハーフカット"; color: App.s.rule-color-half; cmd: Cmd.rule-color-half; }
+                        ToolColor { text: "ペン"; color: App.s.rule-color-pen; cmd: Cmd.rule-color-pen; }
+                    }
+                    Note { text: App.s.rule-by == 2 ? "道具ごとに DXF を分け、ファイル名の後ろに _CUT・_HALF・_PEN を付けます。原点はどれも同じです。" : App.s.rule-by == 1 ? "線の 1 本ずつに、道具の色を付けます。" : "レイヤーに、道具の色を付けます。"; }
+                    Check { text: "名札と合わせ印をペンで描く"; on: App.s.rule-marks; cmd: Cmd.rule-marks; }
+                    Text { text: "どれか分からないとき"; font-weight: 700; color: Look.ink; }
+                    Note { text: "見分け用の DXF を保存し、制御ソフトで開きます。長さの違う 3 本の線（上 100・中 70・下 40 mm）が、どう分かれたかを選んでください。"; }
+                    Do { text: "見分け用の DXF を保存…"; cmd: Cmd.rule-probe; }
+                    Do { text: "上と中が同じ組（レイヤー名で分けるソフト）"; cmd: Cmd.rule-answer; n: 0; }
+                    Do { text: "上と下が同じ組（色で分けるソフト）"; cmd: Cmd.rule-answer; n: 1; }
+                    Do { text: "3 本とも分かれない（別ファイルにする）"; cmd: Cmd.rule-answer; n: 2; }
+                    Do { text: "線の分け方を初めの設定に戻す"; cmd: Cmd.rule-reset; }
                 }
                 if App.s.settings-tab == 4: VerticalLayout {
                     spacing: 8px;
@@ -361,6 +466,7 @@ export component Dialogs inherits Rectangle {
     TouchArea { }
     if App.s.dialog == Dialog.pdf: PdfDialog { }
     if App.s.dialog == Dialog.dxf-unit: UnitDialog { }
+    if App.s.dialog == Dialog.dxf-sort: SortDialog { }
     if App.s.dialog == Dialog.lens: LensDialog { }
     if App.s.dialog == Dialog.material: MaterialDialog { }
     if App.s.dialog == Dialog.settings: SettingsDialog { }

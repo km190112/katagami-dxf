@@ -175,7 +175,7 @@ impl Editor {
             .doc
             .parts
             .iter()
-            .any(|p| p.text.is_some() && self.doc.hit(p, q, near));
+            .any(|p| p.text.is_some() && !self.other_text(p) && self.doc.hit(p, q, near));
         if on_text {
             self.lines.clear();
             self.points.clear();
@@ -405,6 +405,7 @@ impl Editor {
             let lines = p.lines.iter();
             found.extend(
                 lines
+                    .filter(|l| self.touches(l.kind))
                     .filter(|l| wide.contains(&l.id) || hit(&l.path, &own))
                     .map(|l| (id, l.id)),
             );
@@ -466,7 +467,10 @@ impl Editor {
             .parts
             .iter()
             .filter(|p| !p.is_print_text() && (picked.is_empty() || picked.contains(&p.id)))
-            .flat_map(|p| p.lines.iter().map(|l| (p.id, l.id)))
+            .flat_map(|p| {
+                let lines = p.lines.iter().filter(|l| self.touches(l.kind));
+                lines.map(|l| (p.id, l.id))
+            })
             .collect();
         if list.is_empty() {
             return self.say("消す線がありません。");

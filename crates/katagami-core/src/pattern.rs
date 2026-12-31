@@ -162,6 +162,7 @@ pub fn load(file: &FilePath) -> Result<Shape, String> {
                 on: true,
                 traced: false,
                 edited: false,
+                layer: None,
             })
             .collect();
         classify(&mut lines);

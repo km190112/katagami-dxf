@@ -10,6 +10,7 @@ use katagami_core::input::show;
 use katagami_core::label::Font;
 use katagami_core::output;
 use katagami_core::raster::Rgba;
+use katagami_core::rule::Work;
 use katagami_core::view::{Canvas, Pen, pen};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -28,6 +29,8 @@ struct Tone {
     hole: Rgba,
     /// 切り込み
     slit: Rgba,
+    half: Rgba,
+    pen: Rgba,
     /// 広げる前の線
     base: Rgba,
     off: Rgba,
@@ -55,6 +58,8 @@ const LIGHT: Tone = Tone {
     cut: [214, 40, 40, 255],
     hole: [200, 60, 160, 255],
     slit: [0, 130, 140, 255],
+    half: [205, 105, 0, 255],
+    pen: [20, 70, 215, 255],
     base: [70, 110, 190, 255],
     off: [130, 140, 155, 255],
     gone: [140, 0, 220, 255],
@@ -77,6 +82,8 @@ const DARK: Tone = Tone {
     cut: [255, 82, 82, 255],
     hole: [240, 120, 205, 255],
     slit: [40, 205, 215, 255],
+    half: [255, 190, 60, 255],
+    pen: [115, 165, 255, 255],
     base: [120, 160, 245, 255],
     off: [140, 150, 166, 255],
     gone: [200, 110, 255, 255],
@@ -526,11 +533,11 @@ fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool,
     }
     // 元の線。広げた幅があるときや、カット線にしていない線が分かるように出す
     if !output && !p.is_print_text() {
-        for l in p.lines.iter() {
+        for l in p.lines.iter().filter(|l| e.touches(l.kind)) {
             let widened = match l.kind {
                 LineKind::Outer => p.finish.outer != 0.0,
                 LineKind::Hole => p.finish.hole != 0.0,
-                LineKind::Slit => false,
+                LineKind::Slit | LineKind::Half | LineKind::Pen => false,
             };
             if !l.on {
                 c.path(&l.path, &to_screen, dash(t.off, line(1.3), line(4.0)));
@@ -546,12 +553,18 @@ fn part(e: &mut Editor, c: &mut Canvas<'_>, view: &Affine, id: Id, output: bool,
             LineKind::Outer => t.cut,
             LineKind::Hole => t.hole,
             LineKind::Slit => t.slit,
+            LineKind::Half => t.half,
+            LineKind::Pen => t.pen,
         };
-        c.path(
-            &l.path,
-            &placed,
-            pen(color, line(if divided { 1.0 } else { 2.0 })),
-        );
+        // 今の画面で直せない線と、DXF に出さない線は、薄く見せるだけにする
+        let work = Work::ALL.iter().position(|w| *w == l.kind.work());
+        let left_out = output && e.out == Out::Dxf && !e.set.works[work.unwrap_or(0)];
+        let look = if left_out || !e.touches(l.kind) {
+            pen([color[0], color[1], color[2], 80], line(1.5))
+        } else {
+            pen(color, line(if divided { 1.0 } else { 2.0 }))
+        };
+        c.path(&l.path, &placed, look);
     }
     if e.parts.first() == Some(&id) {
         for l in p.lines.iter().filter(|l| e.lines.contains(&l.id)) {
@@ -691,17 +704,19 @@ fn pieces(t: &Tone, r: &Pieces, paper: Option<Pt>, c: &mut Canvas<'_>, up: &Affi
         let paths: Vec<Path> = p
             .lines
             .iter()
-            .filter(|l| l.0 != Layer::Mark && l.1.closed)
+            .filter(|l| l.0 != Layer::Mark && !output::on_surface(l.0) && l.1.closed)
             .map(|l| l.1.clone())
             .collect();
         c.fill_paths(&paths, up, [70, 130, 230, 40]);
     }
     for p in &r.list {
-        for (layer, path) in &p.lines {
+        for (layer, path, _) in &p.lines {
             let pen = match layer {
                 Layer::Mark => pen(t.mark, line(1.5)),
                 Layer::Hole => pen(t.hole, line(1.5)),
                 Layer::Slit => pen(t.slit, line(1.5)),
+                Layer::Half => pen(t.half, line(1.5)),
+                Layer::Pen => pen(t.pen, line(1.5)),
                 _ => pen(t.cut, line(1.5)),
             };
             c.path(path, up, pen);

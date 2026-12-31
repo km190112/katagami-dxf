@@ -5,23 +5,27 @@ use crate::pdf::guard;
 use crate::photo::{Lens, MAX_FILE, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, TOO_MANY, open};
 use crate::print::Print;
 use crate::raster::Binarize;
+use crate::rule::Rule;
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const EXT: &str = "katagami";
-/// 読める形式の番号。2 で切り込みを足した
-const FORMAT: u32 = 2;
+/// 読める形式の番号。2 で切り込み、3 でハーフカットとペンを足した
+const FORMAT: u32 = 3;
 
 /// 保存する形式の番号。前の版でも開けるように、新しい物を使っていなければ上げない。
 fn format_of(doc: &Doc) -> u32 {
-    let mut lines = doc.parts.iter().flat_map(|p| p.lines.iter());
-    if lines.any(|l| l.kind == LineKind::Slit) {
-        2
-    } else {
-        1
-    }
+    let lines = doc.parts.iter().flat_map(|p| p.lines.iter());
+    lines
+        .map(|l| match l.kind {
+            LineKind::Outer | LineKind::Hole => 1,
+            LineKind::Slit => 2,
+            LineKind::Half | LineKind::Pen => 3,
+        })
+        .max()
+        .unwrap_or(1)
 }
 
 /// 材料ごとの実測補正。出力の長さに掛ける倍率。
@@ -135,6 +139,9 @@ pub struct Settings {
     /// 出力の初期値。決めていなければ、DXF は最後に使った値、PDF は決まった値で始まる
     pub dxf_default: Option<DxfDefault>,
     pub pdf_default: Option<Print>,
+    /// 線の分け方と、DXF に出す線 (カット、ハーフカット、ペン)
+    pub rule: Rule,
+    pub works: [bool; 3],
 }
 
 impl Default for Settings {
@@ -167,6 +174,8 @@ impl Default for Settings {
             pattern_dir: PathBuf::new(),
             dxf_default: None,
             pdf_default: None,
+            rule: Rule::default(),
+            works: [true; 3],
         }
     }
 }
@@ -267,6 +276,9 @@ impl Settings {
                 || !(0.0..1e9).contains(&d.mark_inset)
         }) {
             self.dxf_default = None;
+        }
+        if self.rule.check().is_err() {
+            self.rule = factory.rule;
         }
         if let Some(p) = &mut self.pdf_default {
             p.sheets.clear();
@@ -564,6 +576,7 @@ mod tests {
     use crate::geom::pt;
     use crate::photo::{Shot, Tilt};
     use crate::print::{Facing, Paper};
+    use crate::rule::Work;
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("katagami_store_{name}_{}", std::process::id()));
@@ -1037,5 +1050,35 @@ mod tests {
         assert_eq!(format_of(&d), 2);
         let back = unpack(&pack(&d).unwrap()).unwrap();
         assert_eq!(back.part(p).unwrap().lines, d.part(p).unwrap().lines);
+        for work in [Work::Half, Work::Pen] {
+            let mut d = d.clone();
+            d.add_line_for(p, &l, work).unwrap();
+            assert_eq!(format_of(&d), 3);
+            let back = unpack(&pack(&d).unwrap()).unwrap();
+            assert_eq!(back.part(p).unwrap().lines, d.part(p).unwrap().lines);
+        }
+    }
+
+    #[test]
+    fn 使えない線の分け方は_初めの設定に戻す() {
+        let dir = temp("rule");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Settings::load(&path).0.rule
+        };
+        // 線の分け方のない、前の版の設定
+        assert_eq!(load(r#"{"overlap": 7.5}"#), Rule::default());
+        assert_eq!(
+            load(r#"{"rule": {"layers": ["A", "", "C", "D", "E", "F", "G", "H"]}}"#),
+            Rule::default()
+        );
+        assert_eq!(
+            load(r#"{"rule": {"by": "Color", "colors": [3, 5, 3]}}"#),
+            Rule::default()
+        );
+        assert!(!load(r#"{"rule": {"keep": false}}"#).keep);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

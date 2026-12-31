@@ -772,6 +772,109 @@ fn scenes() -> Vec<(&'static str, Run)> {
         }),
     );
     add("99_小窓_画面の色", Box::new(|e| e.run(Cmd::SettingsTab, 4)));
+    add(
+        "99a_カット線_ハーフカット",
+        Box::new(|e| {
+            e.run(Cmd::CloseDialog, 0);
+            fresh(e, "300", "200");
+            let c = e.doc.parts[0].pos;
+            e.run(Cmd::Knife, 1);
+            e.pick(Tool::Line);
+            swipe(e, c + pt(-150.0, 40.0), c + pt(150.0, 40.0));
+        }),
+    );
+    add(
+        "99b_ペン線",
+        Box::new(|e| {
+            e.go(Step::Pen);
+            let c = e.doc.parts[0].pos;
+            e.run(Cmd::Inset, 0);
+            e.set(Field::TextBody, 0, "左 12");
+            e.set(Field::TextHeight, 0, "30");
+            e.run(Cmd::TextPut, 0);
+            e.pick(Tool::Line);
+            swipe(e, c + pt(-120.0, -60.0), c + pt(120.0, -60.0));
+        }),
+    );
+    add(
+        "99c_カット線_ペンは薄い",
+        Box::new(|e| {
+            e.go(Step::Shape);
+            e.pick(Tool::Lines);
+        }),
+    );
+    add("99d_出力_ペンとカット", Box::new(|e| e.go(Step::Output)));
+    add("99e_出力_色で分ける", Box::new(|e| e.run(Cmd::RuleBy, 1)));
+    add(
+        "99f_出力_別ファイル",
+        Box::new(|e| {
+            e.run(Cmd::RuleBy, 2);
+            e.set(Field::Cols, 0, "2");
+            e.run(Cmd::Equal, 0);
+        }),
+    );
+    add(
+        "99g_出力_ペンだけ",
+        Box::new(|e| {
+            e.run(Cmd::SplitOff, 0);
+            e.run(Cmd::OutWork, 0);
+            e.run(Cmd::OutWork, 1);
+        }),
+    );
+    add(
+        "99h_小窓_線の分け方",
+        Box::new(|e| {
+            e.set.works = [true; 3];
+            e.run(Cmd::RuleBy, 0);
+            e.run(Cmd::SettingsTab, 5);
+        }),
+    );
+    add(
+        "99i_小窓_線の振り分け",
+        Box::new(|e| {
+            e.run(Cmd::CloseDialog, 0);
+            let line = |layer: &str, color: i32, y: i32| {
+                format!("0\nLINE\n8\n{layer}\n62\n{color}\n10\n0\n20\n{y}\n11\n50\n21\n{y}\n")
+            };
+            let list = [
+                ("CUT", 1),
+                ("HALF", 5),
+                ("PEN", 3),
+                ("外形線の長い名前のレイヤー", 7),
+                ("寸法", 6),
+            ];
+            let body: String = list
+                .iter()
+                .enumerate()
+                .map(|(i, (l, c))| line(l, *c, i as i32 * 10))
+                .collect();
+            let text = format!("0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n");
+            e.import_dxf("よその図面.dxf", text.into_bytes(), Some(1.0))
+                .expect("DXF");
+        }),
+    );
+    add(
+        "99j_カット線_取り込んだレイヤー名",
+        Box::new(|e| {
+            e.run(Cmd::SortDo, 0);
+            e.go(Step::Shape);
+            e.lines = e.part().map_or(vec![], |p| vec![p.lines[0].id]);
+        }),
+    );
+    add(
+        "99k_出力_取り込んだレイヤー名",
+        Box::new(|e| {
+            let id = e.parts[0];
+            e.run(Cmd::SelectAll, 0);
+            e.run(Cmd::LineOn, 0);
+            e.go(Step::Output);
+            e.select(id, false);
+            if !e.only_selected {
+                e.run(Cmd::OnlySelected, 0);
+            }
+            e.run(Cmd::FitSelected, 0);
+        }),
+    );
     v
 }
 
@@ -850,7 +953,7 @@ fn paper(e: &mut Editor, name: &str) {
     e.run(Cmd::PaperChoice, i.expect("紙の名前") as i32);
 }
 
-/// 四角を 1 つ置いただけの、手順 4 の作業にする。パターンの置き場は変えない。
+/// 四角を 1 つ置いただけの、カット線の手順の作業にする。パターンの置き場は変えない。
 fn fresh(e: &mut Editor, w: &str, h: &str) {
     let mut new = Editor::new(e.set.clone());
     new.resize(e.size.0, e.size.1);

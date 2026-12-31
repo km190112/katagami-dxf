@@ -1,11 +1,12 @@
 //! 点検と DXF の出力。ここから先は、上が y の正の向き (DXF と同じ) で扱う。
 
 use crate::cut::{Pieces, Region, split};
-use crate::doc::{Doc, Id, LineKind, Part, depths_of};
-use crate::dxf::{Layer, write};
+use crate::doc::{Doc, Id, Line, LineKind, Part, depths_of};
+use crate::dxf::{Layer, Name, Shape, encode, write_with};
 use crate::fit::{deviation, drop_short};
 use crate::geom::{Affine, Path, Pt, Rect, pt};
 use crate::label::Font;
+use crate::rule::{By, Rule, Work};
 use crate::store::Material;
 use crate::text::{self, TextKind};
 use std::sync::OnceLock;
@@ -40,6 +41,9 @@ pub struct Options {
     /// これより短い線を作らない
     pub min_len: f64,
     pub material: Material,
+    /// 出す線 (カット、ハーフカット、ペン)
+    pub works: [bool; 3],
+    pub rule: Rule,
 }
 
 /// 書き出す 1 ファイル分。
@@ -47,7 +51,7 @@ pub struct Options {
 pub struct Sheet {
     /// ファイル名の後ろに付ける文字 (例: _1of2)
     pub suffix: String,
-    pub shapes: Vec<(Layer, Path)>,
+    pub shapes: Vec<Shape>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,6 +60,7 @@ pub struct Job {
     pub issues: Vec<Issue>,
     /// つないだ後に測る場所と、正しい寸法 (部品の名前, 場所, mm)
     pub checks: Vec<(String, String, f64)>,
+    pub rule: Rule,
 }
 
 impl Job {
@@ -79,7 +84,7 @@ fn font() -> Option<&'static Font> {
 }
 
 /// 部品の線を、上が y の正の座標で返す。
-pub fn final_lines(doc: &Doc, p: &Part) -> Vec<(Layer, Path)> {
+pub fn final_lines(doc: &Doc, p: &Part) -> Vec<Shape> {
     let m = p.placement().then(&flip(doc.sheet.1));
     doc.finished(p)
         .into_iter()
@@ -88,14 +93,26 @@ pub fn final_lines(doc: &Doc, p: &Part) -> Vec<(Layer, Path)> {
                 LineKind::Outer => Layer::Outer,
                 LineKind::Hole => Layer::Hole,
                 LineKind::Slit => Layer::Slit,
+                LineKind::Half => Layer::Half,
+                LineKind::Pen => Layer::Pen,
             };
-            (layer, c.path.transform(&m, 0.01))
+            let name = p.line(c.line).and_then(|l| l.layer.clone());
+            (layer, c.path.transform(&m, 0.01), name)
         })
         .collect()
 }
 
-fn region_of(lines: &[(Layer, Path)]) -> Region {
-    Region::new(lines.iter().map(|(l, p)| (p, *l == Layer::Hole)))
+/// 型紙の形。切り込み・ハーフカット・ペンの線は数えない。
+pub fn region_of(lines: &[Shape]) -> Region {
+    let shape = lines
+        .iter()
+        .filter(|l| matches!(l.0, Layer::Outer | Layer::Hole | Layer::Joint));
+    Region::new(shape.map(|l| (&l.1, l.0 == Layer::Hole)))
+}
+
+/// 型紙の上に引くだけで、形を変えない線か。
+pub fn on_surface(l: Layer) -> bool {
+    matches!(l, Layer::Slit | Layer::Half | Layer::Pen)
 }
 
 /// `inner` の形が、丸ごと `outer` の中にあるか。
@@ -107,14 +124,24 @@ fn is_cut_text(p: &Part) -> bool {
     p.text.as_ref().is_some_and(|t| t.kind == TextKind::Cut)
 }
 
-/// 載せた切る文字のうち、丸ごと部品の中にあるもの。分割するときは、部品の穴として一緒に分ける。
-fn carried<'a>(doc: &'a Doc, p: &Part) -> Vec<(&'a Part, Vec<(Layer, Path)>)> {
+fn is_pen_text(p: &Part) -> bool {
+    p.text.as_ref().is_some_and(|t| t.kind == TextKind::Pen)
+}
+
+/// 載せた切る文字とペンの文字のうち、丸ごと部品の中にあるもの。分割するときは、部品と一緒に分ける。
+fn carried<'a>(doc: &'a Doc, p: &Part) -> Vec<(&'a Part, Vec<Shape>)> {
     let own = region_of(&final_lines(doc, p));
     doc.parts
         .iter()
-        .filter(|t| t.host() == Some(p.id) && is_cut_text(t))
+        .filter(|t| t.host() == Some(p.id) && (is_cut_text(t) || is_pen_text(t)))
         .map(|t| (t, final_lines(doc, t)))
-        .filter(|(_, lines)| covered(&region_of(lines), &own))
+        .filter(|(t, lines)| {
+            if is_pen_text(t) {
+                sticks_out(lines.iter().map(|l| &l.1), &own).is_none()
+            } else {
+                covered(&region_of(lines), &own)
+            }
+        })
         .collect()
 }
 
@@ -127,26 +154,42 @@ pub fn pieces(
 ) -> Option<Result<Pieces, String>> {
     let s = p.split.as_ref()?;
     let mut lines = final_lines(doc, p);
+    // 分けた輪郭は作り直した線なので、元の外形や穴の名前がそろっているときだけ引き継ぐ
+    let shared = |layer: Layer| -> Name {
+        let mut names = lines.iter().filter(|l| l.0 == layer).map(|l| &l.2);
+        let first = names.next()?;
+        names.all(|n| n == first).then(|| first.clone())?
+    };
+    let (outer, hole) = (shared(Layer::Outer), shared(Layer::Hole));
     for (_, text) in carried(doc, p) {
         // 文字の外側は穴、内側は落ちる島になる
-        lines.extend(text.into_iter().map(|(l, path)| match l {
-            Layer::Hole => (Layer::Outer, path),
-            _ => (Layer::Hole, path),
+        lines.extend(text.into_iter().map(|(l, path, name)| match l {
+            Layer::Hole => (Layer::Outer, path, name),
+            Layer::Pen => (l, path, name),
+            _ => (Layer::Hole, path, name),
         }));
     }
     let cut = split(&region_of(&lines), s, range, scale);
     Some(cut.map(|mut r| {
         for piece in &mut r.list {
-            // 切り込みは、片の材料の上にある所だけを入れる。重ねる所は、両方の片に入る
+            for l in &mut piece.lines {
+                l.2 = match l.0 {
+                    Layer::Outer | Layer::Joint => outer.clone(),
+                    Layer::Hole => hole.clone(),
+                    _ => None,
+                };
+            }
+            // 切り込み・ハーフカット・ペンは、片の材料の上にある所だけを入れる。重ねる所は、両方の片に入る
             let body = region_of(&piece.lines);
-            let own = lines.iter().filter(|l| l.0 == Layer::Slit);
+            let own = lines.iter().filter(|l| on_surface(l.0));
             // つなぎ目で残った、機械が読み飛ばすほど短い切れ端は入れない
             let own = own.flat_map(|l| {
                 let least = l.1.length().min(CRUMB);
                 let cut = body.clip_line(&l.1).into_iter();
                 cut.filter(move |c| c.length() >= least - 1e-6)
+                    .map(|c| (l.0, c, l.2.clone()))
             });
-            piece.lines.extend(own.map(|p| (Layer::Slit, p)));
+            piece.lines.extend(own);
         }
         r
     }))
@@ -155,14 +198,28 @@ pub fn pieces(
 /// 切り込みを分けたときに、捨てる切れ端の長さ (mm)
 const CRUMB: f64 = 0.5;
 
-/// 切る順にする。外形を先に切ると材料が動くので、印、切り込み、内側の線、外側の線の順。
-fn in_order(shapes: &mut [(Layer, Path)]) {
-    let depth = depths_of(shapes.iter().map(|s| &s.1));
+/// 動かす順にする。外形を先に切ると材料が動くので、ペン、印、ハーフカット、切り込み、内側の線、外側の線の順。
+fn in_order(shapes: &mut [Shape]) {
+    // ペンとハーフカットの線で囲んでいても、内側とは数えない
+    let cuts = |s: &&Shape| Work::of(s.0) == Work::Cut;
+    let mut deep = depths_of(shapes.iter().filter(cuts).map(|s| &s.1)).into_iter();
+    let depth: Vec<usize> = shapes
+        .iter()
+        .map(|s| {
+            if cuts(&s) {
+                deep.next().unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .collect();
     let mut list: Vec<_> = shapes.iter().cloned().zip(depth).collect();
-    list.sort_by_key(|((layer, _), depth)| match layer {
-        Layer::Mark | Layer::Label => (0, 0),
-        Layer::Slit => (1, 0),
-        _ => (2, usize::MAX - depth),
+    list.sort_by_key(|((layer, ..), depth)| match layer {
+        Layer::Pen => (0, 0),
+        Layer::Mark | Layer::Label => (1, 0),
+        Layer::Half => (2, 0),
+        Layer::Slit => (3, 0),
+        _ => (4, usize::MAX - depth),
     });
     for (to, (from, _)) in shapes.iter_mut().zip(list) {
         *to = from;
@@ -223,7 +280,20 @@ pub fn label_back(lines: &[Path]) -> Option<Path> {
 
 /// 点検して、書き出す中身を作る。
 pub fn prepare(doc: &Doc, o: &Options) -> Job {
-    let mut job = Job::default();
+    let mut job = Job {
+        rule: o.rule.clone(),
+        ..Job::default()
+    };
+    let chosen = |w: Work| o.works[w as usize];
+    let names: Vec<&str> = Work::ALL
+        .into_iter()
+        .filter(|w| chosen(*w))
+        .map(Work::label)
+        .collect();
+    let names = names.join("・");
+    let cutting = chosen(Work::Cut);
+    // 名札と合わせ印は、書く道具を出すときだけ出す
+    let marking = chosen(o.rule.work(Layer::Label));
     let up = flip(doc.sheet.1);
     let down = |p: Pt| up.apply(p); // 同じ反転をもう一度掛けると元に戻る
     let mut add = |level, text: String, at: Option<Pt>| job.issues.push(Issue { level, text, at });
@@ -233,26 +303,39 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
             || o.parts.contains(&p.id)
             || p.host().is_some_and(|h| o.parts.contains(&h))
     };
+    if names.is_empty() {
+        add(Level::Stop, "出す線を、1 つは選んでください。".into(), None);
+        return job;
+    }
+    let has = |p: &Part| p.lines.iter().any(|l| l.on && chosen(l.kind.work()));
     let mut parts: Vec<&Part> = doc
         .parts
         .iter()
         .filter(|p| wanted(p))
-        .filter(|p| p.lines.iter().any(|l| l.on))
+        .filter(|p| has(p))
         .collect();
     if parts.is_empty() {
-        add(
-            Level::Stop,
-            "カット線がありません。「カット線」で外形を認識するか、枠を書いてください。".into(),
-            None,
-        );
+        let text = if cutting {
+            "カット線がありません。「カット線」で外形を認識するか、枠を書いてください。".into()
+        } else {
+            format!("{names}の線がありません。線を書くか、「出す線」を選び直してください。")
+        };
+        add(Level::Stop, text, None);
         return job;
     }
     // 認識し忘れた部品が、黙って抜けないようにする
     for p in doc.parts.iter().filter(|p| wanted(p)) {
-        if !p.origin && !p.is_print_text() && !p.lines.iter().any(|l| l.on) {
+        if !p.origin && !p.is_print_text() && !has(p) {
+            // 線はあるのに、出す線に選んでいないとき
+            let held = p.lines.iter().any(|l| l.on);
+            let what = if held {
+                format!("{names}の線")
+            } else {
+                "カット線".into()
+            };
             add(
                 Level::Warn,
-                format!("「{}」にはカット線がないので、DXF に入りません。", p.name),
+                format!("「{}」には{what}がないので、DXF に入りません。", p.name),
                 Some(p.pos),
             );
         }
@@ -273,7 +356,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
     }
     let hollow: Vec<(String, Pt)> = parts
         .iter()
-        .filter(|p| is_cut_text(p))
+        .filter(|p| cutting && is_cut_text(p))
         .filter_map(|p| Some((text::hollow(&p.text.as_ref()?.body), p.pos)))
         .filter(|h| !h.0.is_empty())
         .collect();
@@ -304,7 +387,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
     let adjust = Affine::scale(scale.0, scale.1);
     let range = Rect::new(pt(0.0, 0.0), pt(o.range.0, o.range.1));
     let splits = parts.iter().filter(|p| p.split.is_some()).count();
-    let mut together: Vec<(Layer, Path)> = Vec::new();
+    let mut together: Vec<Shape> = Vec::new();
     let mut sheets = Vec::new();
     let mut checks = Vec::new();
     let mut regions: Vec<(&Part, Region, Rect)> = Vec::new();
@@ -316,8 +399,12 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
         } else {
             JOIN_LIMIT
         };
-        inspect(p, doc, &lines, &down, &mut add);
-        let region = region_of(&lines);
+        inspect(p, doc, &lines, &chosen, &down, &mut add);
+        let region = if cutting {
+            region_of(&lines)
+        } else {
+            Region::default()
+        };
         if let Some(b) = region.bounds() {
             for (q, r, rb) in &regions {
                 // 型紙の中に収まる切る文字は、重ねて置くのが正しい
@@ -339,7 +426,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
             }
             regions.push((p, region, b));
         }
-        let wants_label = p.label.as_ref().is_some_and(|l| l.output);
+        let wants_label = marking && p.label.as_ref().is_some_and(|l| l.output);
         let missing = std::cell::RefCell::new(String::new());
         let label = |piece, center| {
             if !wants_label {
@@ -350,11 +437,11 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
             paths
         };
         match pieces(doc, p, o.range, scale) {
-            Some(Ok(r)) => {
+            Some(Ok(mut r)) => {
                 // 片は閉じた形から作るので、閉じていない線は入らない
                 let open: Vec<&Path> = lines
                     .iter()
-                    .filter(|l| l.0 != Layer::Slit && !l.1.closed)
+                    .filter(|l| cutting && !on_surface(l.0) && !l.1.closed)
                     .map(|l| &l.1)
                     .collect();
                 if let Some(first) = open.first() {
@@ -381,29 +468,20 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
                     format!("_{name}")
                 });
                 let name = own.unwrap_or_default();
-                for piece in &r.list {
+                for piece in &mut r.list {
                     let mut shapes = piece.lines.clone();
+                    shapes.retain(|s| chosen(o.rule.work(s.0)));
                     // 名札は片の中の、材料がある所に書く
-                    let spot = inside_of(
-                        &region_of(
-                            &piece
-                                .lines
-                                .iter()
-                                .filter(|l| l.0 != Layer::Mark)
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        ),
-                        piece.bounds,
-                    );
+                    let spot = inside_of(&region_of(&piece.lines), piece.bounds);
                     shapes.extend(
                         label(Some((piece.no, n)), Some(spot))
                             .into_iter()
-                            .map(|p| (Layer::Label, p)),
+                            .map(|p| (Layer::Label, p, None)),
                     );
                     let to_origin = Affine::translate(piece.bounds.min * -1.0).then(&adjust);
                     let mut shapes: Vec<_> = shapes
                         .iter()
-                        .map(|(l, p)| (*l, p.transform(&to_origin, 0.01)))
+                        .map(|(l, p, n)| (*l, p.transform(&to_origin, 0.01), n.clone()))
                         .collect();
                     // 片のファイルは原点へ動かしてあるので、元の場所へ戻して示す
                     let back = to_origin.inverse().unwrap_or(Affine::IDENTITY);
@@ -436,14 +514,14 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
                 Some(p.pos),
             ),
             None => {
-                let mut shapes: Vec<_> = lines
-                    .iter()
-                    .map(|(l, p)| (*l, p.transform(&adjust, 0.01)))
+                let out = || lines.iter().filter(|l| chosen(Work::of(l.0)));
+                let mut shapes: Vec<_> = out()
+                    .map(|(l, p, n)| (*l, p.transform(&adjust, 0.01), n.clone()))
                     .collect();
                 shapes.extend(
                     label(None, None)
                         .into_iter()
-                        .map(|p| (Layer::Label, p.transform(&adjust, 0.01))),
+                        .map(|p| (Layer::Label, p.transform(&adjust, 0.01), None)),
                 );
                 no_short(
                     &mut shapes,
@@ -454,8 +532,7 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
                     &mut add,
                 );
                 together.extend(shapes);
-                if let Some(b) = lines
-                    .iter()
+                if let Some(b) = out()
                     .filter_map(|l| l.1.transform(&adjust, 0.01).bounds())
                     .reduce(Rect::union)
                     && !range.grow(1e-6).contains_rect(&b)
@@ -497,14 +574,68 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
     for s in &mut sheets {
         in_order(&mut s.shapes);
     }
+    if o.rule.by == By::Layer {
+        for (name, a, b) in mixed(&sheets, &o.rule) {
+            job.issues.push(Issue {
+                level: Level::Warn,
+                text: format!(
+                    "レイヤー「{name}」に、{}と{}の線が入っています。制御ソフトで道具を分けられません。設定の「線の分け方」を色か別ファイルにするか、「取り込んだ線は、元のレイヤー名のまま出す」のチェックを外してください。",
+                    a.label(),
+                    b.label()
+                ),
+                at: None,
+            });
+        }
+    }
+    if o.rule.by == By::Files {
+        sheets = sheets
+            .into_iter()
+            .flat_map(|s| by_work(s, &o.rule))
+            .collect();
+    }
     job.sheets = sheets;
     job.checks = checks;
     job
 }
 
+/// 道具の違う線が入っているレイヤー。(名前, 道具, 道具)
+fn mixed(sheets: &[Sheet], rule: &Rule) -> Vec<(String, Work, Work)> {
+    let mut seen: std::collections::BTreeMap<String, (String, Vec<Work>)> = Default::default();
+    for s in sheets.iter().flat_map(|s| &s.shapes) {
+        // 合わせ印と名札をどの道具で動かすかは、制御ソフトで選ぶ
+        if matches!(s.0, Layer::Mark | Layer::Label) && !rule.pen_marks {
+            continue;
+        }
+        let name = rule.layer_name(s.0, s.2.as_deref());
+        let row = seen.entry(name.to_lowercase()).or_insert((name, vec![]));
+        let work = rule.work(s.0);
+        if !row.1.contains(&work) {
+            row.1.push(work);
+        }
+    }
+    let many = |(_, (name, mut w)): (_, (String, Vec<Work>))| {
+        w.sort();
+        (w.len() > 1).then(|| (name, w[0], w[1]))
+    };
+    seen.into_iter().filter_map(many).collect()
+}
+
+/// 道具ごとに別のファイルに分ける。座標は動かさないので、原点はどれも同じ。
+fn by_work(sheet: Sheet, rule: &Rule) -> Vec<Sheet> {
+    let of = |w: Work| {
+        let own = sheet.shapes.iter().filter(|s| rule.work(s.0) == w);
+        Sheet {
+            suffix: format!("{}_{}", sheet.suffix, w.tag()),
+            shapes: own.cloned().collect(),
+        }
+    };
+    let all = Work::ALL.map(of).into_iter();
+    all.filter(|s| !s.shapes.is_empty()).collect()
+}
+
 /// 短すぎる線を、形を大きく変えない範囲でなくす。残った分は知らせる。
 fn no_short(
-    shapes: &mut [(Layer, Path)],
+    shapes: &mut [Shape],
     min: f64,
     limit: f64,
     (who, text): (&str, bool),
@@ -512,7 +643,7 @@ fn no_short(
     add: &mut dyn FnMut(Level, String, Option<Pt>),
 ) {
     let (mut cut, mut name) = ((0, None), (0, None));
-    for (layer, path) in shapes {
+    for (layer, path, _) in shapes {
         // 続けてまとめると、ずれが積み重なることがある。最後に元の線と比べ、超えたら控えめにやり直す
         let run = |limit: f64| {
             let tries = [1.0, 0.5, 0.2]
@@ -581,11 +712,17 @@ fn inside_of(r: &Region, b: Rect) -> Pt {
 fn inspect(
     p: &Part,
     doc: &Doc,
-    lines: &[(Layer, Path)],
+    lines: &[Shape],
+    chosen: &dyn Fn(Work) -> bool,
     down: &dyn Fn(Pt) -> Pt,
     add: &mut dyn FnMut(Level, String, Option<Pt>),
 ) {
-    for (_, path) in lines.iter().filter(|l| l.0 != Layer::Slit && !l.1.closed) {
+    inspect_surface(p, doc, lines, chosen, down, add);
+    if !chosen(Work::Cut) {
+        return;
+    }
+    let ajar = |l: &&Shape| !on_surface(l.0) && !l.1.closed;
+    for (_, path, _) in lines.iter().filter(ajar) {
         let (a, b) = (path.v[0].p, path.v[path.v.len() - 1].p);
         add(
             Level::Warn,
@@ -598,7 +735,9 @@ fn inspect(
         );
     }
     inspect_slits(p, doc, lines, down, add);
-    if let Some((at, same)) = crossing(lines) {
+    let mut cuts = lines.to_vec();
+    cuts.retain(|l| Work::of(l.0) == Work::Cut);
+    if let Some((at, same)) = crossing(&cuts) {
         let text = if same {
             "同じ場所を通る線が 2 本あります。2 度切りになるので、片方を外してください。"
         } else {
@@ -612,7 +751,8 @@ fn inspect(
     }
     // 縮めた結果、なくなった・分かれた線
     let made = doc.finished(p);
-    for l in p.lines.iter().filter(|l| l.on) {
+    let cuts = |l: &&Line| l.on && l.kind.work() == Work::Cut;
+    for l in p.lines.iter().filter(cuts) {
         let n = made.iter().filter(|c| c.line == l.id).count();
         let at = l.path.v.first().map(|v| doc.to_sheet(p).apply(v.p));
         if n == 0 {
@@ -634,7 +774,7 @@ fn inspect(
     }
     // 穴が外形からはみ出していないか
     let outer: Vec<_> = lines.iter().filter(|l| l.0 == Layer::Outer).collect();
-    for (_, h) in lines.iter().filter(|l| l.0 == Layer::Hole) {
+    for (_, h, _) in lines.iter().filter(|l| l.0 == Layer::Hole) {
         if let Some(v) =
             h.v.iter()
                 .find(|v| !outer.iter().any(|o| o.1.contains(v.p)))
@@ -648,6 +788,66 @@ fn inspect(
     }
 }
 
+/// 線が形からはみ出す長さの、いちばん大きい所。はみ出していなければ None。
+fn sticks_out<'a>(lines: impl Iterator<Item = &'a Path>, region: &Region) -> Option<(f64, Pt)> {
+    let mut out: Option<(f64, Pt)> = None;
+    for s in lines {
+        let inside: f64 = region.clip_line(s).iter().map(Path::length).sum();
+        let over = s.length() - inside;
+        if over > 0.1 && out.is_none_or(|o| over > o.0) {
+            let at = s.v.iter().map(|v| v.p).find(|e| !region.contains(*e));
+            out = Some((over, at.unwrap_or(s.v[0].p)));
+        }
+    }
+    out
+}
+
+/// ハーフカットとペンの線が、部品からはみ出していないか。
+fn inspect_surface(
+    p: &Part,
+    doc: &Doc,
+    lines: &[Shape],
+    chosen: &dyn Fn(Work) -> bool,
+    down: &dyn Fn(Pt) -> Pt,
+    add: &mut dyn FnMut(Level, String, Option<Pt>),
+) {
+    // 部品に載せた文字は、その部品からはみ出していないかを見る
+    let host = p.host().and_then(|h| doc.part(h));
+    let region = match host {
+        Some(h) => region_of(&final_lines(doc, h)),
+        None => region_of(lines),
+    };
+    // 外形のない部品は、ペンだけで書く物なので、はみ出しはない
+    if region.is_empty() {
+        return;
+    }
+    for (layer, work) in [(Layer::Half, Work::Half), (Layer::Pen, Work::Pen)] {
+        let own = lines.iter().filter(|l| l.0 == layer).map(|l| &l.1);
+        if let Some((over, at)) = sticks_out(own, &region).filter(|_| chosen(work)) {
+            let text = format!(
+                "「{}」の{}の線が、部品からはみ出しています（{over:.1} mm）。",
+                p.name,
+                work.label()
+            );
+            add(Level::Warn, text, Some(down(at)));
+        }
+    }
+    let half: Vec<_> = lines
+        .iter()
+        .filter(|l| l.0 == Layer::Half)
+        .cloned()
+        .collect();
+    if chosen(Work::Half)
+        && let Some((at, _)) = crossing(&half)
+    {
+        let text = format!(
+            "「{}」に、同じ場所を通るハーフカットの線が 2 本あります。2 度切りになるので、片方を外してください。",
+            p.name
+        );
+        add(Level::Warn, text, Some(down(at)));
+    }
+}
+
 /// 縁に付けたつもりの切り込みが、これより離れていれば知らせる (mm)
 const REACHED: f64 = 0.05;
 /// 縁の手前で止まっていても、わざとそうしたと考える距離 (mm)
@@ -657,7 +857,7 @@ const ON_PURPOSE: f64 = 1.0;
 fn inspect_slits(
     p: &Part,
     doc: &Doc,
-    lines: &[(Layer, Path)],
+    lines: &[Shape],
     down: &dyn Fn(Pt) -> Pt,
     add: &mut dyn FnMut(Level, String, Option<Pt>),
 ) {
@@ -677,17 +877,7 @@ fn inspect_slits(
         return;
     }
     // 同じ種類の問題は、いちばん大きい 1 か所だけを知らせる
-    let mut out: Option<(f64, Pt)> = None;
-    for s in &slits {
-        let inside: f64 = region.clip_line(s).iter().map(Path::length).sum();
-        let over = s.length() - inside;
-        if over > 0.1 && out.is_none_or(|o| over > o.0) {
-            let ends = [s.v[0].p, s.v[s.v.len() - 1].p];
-            let at = ends.into_iter().find(|e| !region.contains(*e));
-            out = Some((over, at.unwrap_or(s.v[0].p)));
-        }
-    }
-    if let Some((over, at)) = out {
+    if let Some((over, at)) = sticks_out(slits.iter().copied(), &region) {
         let text = format!(
             "「{}」の切り込みが、部品からはみ出しています（{over:.1} mm）。",
             p.name
@@ -703,13 +893,14 @@ fn inspect_slits(
             if slit {
                 l.kind == LineKind::Slit
             } else {
-                l.path.closed
+                l.path.closed && l.kind.work() == Work::Cut
             }
         })
         .map(|l| l.path.transform(&m, 0.01))
     };
     let was: Vec<Path> = used(false).collect();
-    let edges = || lines.iter().filter(|l| l.1.closed).map(|l| &l.1);
+    let shape = |l: &&Shape| l.1.closed && !on_surface(l.0);
+    let edges = || lines.iter().filter(shape).map(|l| &l.1);
     let mut short: Option<(f64, Pt)> = None;
     for s in used(true) {
         for e in [s.v[0].p, s.v[s.v.len() - 1].p] {
@@ -731,8 +922,8 @@ fn inspect_slits(
 }
 
 /// 線が交わる場所を 1 つ探す。2 つめは、同じ場所を重なって通るとき true。
-/// 切り込みは、ほかの線と交わってもよい。
-fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
+/// 切り込みとハーフカットは、ほかの線と交わってもよい。
+fn crossing(lines: &[Shape]) -> Option<(Pt, bool)> {
     struct S {
         a: Pt,
         b: Pt,
@@ -743,7 +934,7 @@ fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
         slit: bool,
     }
     let mut all: Vec<S> = Vec::new();
-    for (line, (layer, p)) in lines.iter().enumerate() {
+    for (line, (layer, p, _)) in lines.iter().enumerate() {
         let f = p.flatten(0.02);
         let n = f.len();
         let count = if p.closed { n } else { n - 1 };
@@ -754,7 +945,7 @@ fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
             no: i,
             count,
             closed: p.closed,
-            slit: *layer == Layer::Slit,
+            slit: matches!(layer, Layer::Slit | Layer::Half),
         }));
     }
     all.sort_by(|p, q| p.a.x.min(p.b.x).total_cmp(&q.a.x.min(q.b.x)));
@@ -864,7 +1055,7 @@ pub fn save(
         .map(|n| dir.join(n))
         .collect();
     for (s, path) in job.sheets.iter().zip(&paths) {
-        crate::store::write_file(path, write(&s.shapes).as_bytes())?;
+        crate::store::write_file(path, &encode(&write_with(&s.shapes, &job.rule)))?;
     }
     if !job.checks.is_empty() {
         crate::store::write_file(&paths[paths.len() - 1], checks_csv(job).as_bytes())?;
@@ -873,7 +1064,7 @@ pub fn save(
 }
 
 /// 寸法を確かめる四角。ファイル名で、大きさと補正の有無を示す。
-pub fn test_square(size: f64, m: Option<&Material>) -> (String, String) {
+pub fn test_square(size: f64, m: Option<&Material>, rule: &Rule) -> (String, String) {
     let (kx, ky) = m.map_or((1.0, 1.0), |m| (m.x, m.y));
     let p = Path::rect(Rect::new(pt(0.0, 0.0), pt(size * kx, size * ky)));
     let name = match m {
@@ -883,7 +1074,25 @@ pub fn test_square(size: f64, m: Option<&Material>) -> (String, String) {
         ),
         _ => format!("確認用の四角_{size:.0}mm_補正なし.dxf"),
     };
-    (name, write(&[(Layer::Outer, p)]))
+    (name, write_with(&[(Layer::Outer, p, None)], rule))
+}
+
+/// ペンとカットのずれを測る DXF。別ファイルに分ける設定なら 2 つになる。
+pub fn offset_files(rule: &Rule) -> Vec<(String, String)> {
+    let whole = Sheet {
+        suffix: String::new(),
+        shapes: crate::rule::offset_test(),
+    };
+    let sheets = if rule.by == By::Files {
+        by_work(whole, rule)
+    } else {
+        vec![whole]
+    };
+    let file = |s: Sheet| {
+        let name = format!("ペンとカットのずれ{}.dxf", s.suffix);
+        (name, write_with(&s.shapes, rule))
+    };
+    sheets.into_iter().map(file).collect()
 }
 
 #[cfg(test)]
@@ -902,6 +1111,8 @@ mod tests {
             range: (1500.0, 1200.0),
             min_len: 0.5,
             material: Material::plain(),
+            works: [true; 3],
+            rule: Rule::default(),
         }
     }
     fn rect(x: f64, y: f64, w: f64, h: f64) -> (Path, bool) {
@@ -1048,7 +1259,8 @@ mod tests {
         let t = Path::poly([pt(10.0, 1100.0), pt(60.0, 1100.0), pt(10.0, 1180.0)], true);
         d.add_lines("三角", vec![(t, true)], true).unwrap();
         let j = prepare(&d, &opt());
-        let r = crate::dxf::read(write(&j.sheets[0].shapes).as_bytes(), None).unwrap();
+        let r =
+            crate::dxf::read(write_with(&j.sheets[0].shapes, &j.rule).as_bytes(), None).unwrap();
         // シートの下端が y = 0。画面で上の辺が、DXF でも上に来る
         assert!(r.paths[0].contains(pt(40.0, 90.0)) && !r.paths[0].contains(pt(40.0, 30.0)));
     }
@@ -1225,7 +1437,10 @@ mod tests {
         assert_eq!(labels(&d), before);
         d.part_mut(id).unwrap().label.as_mut().unwrap().output = false;
         assert!(labels(&d).is_empty());
-        assert!(!write(&prepare(&d, &opt()).sheets[0].shapes).contains("  8\r\nLABEL"));
+        assert!(
+            !write_with(&prepare(&d, &opt()).sheets[0].shapes, &Rule::default())
+                .contains("  8\r\nLABEL")
+        );
     }
 
     #[test]
@@ -1348,7 +1563,7 @@ mod tests {
     #[test]
     fn 確認用の四角は_大きさと補正の有無が名前で分かる() {
         assert_eq!(
-            test_square(500.0, None).0,
+            test_square(500.0, None, &Rule::default()).0,
             "確認用の四角_500mm_補正なし.dxf"
         );
         let m = Material {
@@ -1356,7 +1571,7 @@ mod tests {
             x: 1.001,
             y: 0.999,
         };
-        let (name, text) = test_square(1000.0, Some(&m));
+        let (name, text) = test_square(1000.0, Some(&m), &Rule::default());
         assert_eq!(name, "確認用の四角_1000mm_補正あり_紙_0.3.dxf");
         let b = crate::dxf::read(text.as_bytes(), None).unwrap().paths[0]
             .bounds()
@@ -1395,6 +1610,7 @@ mod tests {
             on: true,
             traced: false,
             edited: false,
+            layer: None,
         });
         assert!(middle(&d).dist(pt(75.0, 120.0)) < 2.0, "{:?}", middle(&d));
     }
@@ -1429,10 +1645,9 @@ mod tests {
         let j = prepare(&d, &opt());
         assert_eq!(texts(&j), "");
         assert_eq!(slits(&j.sheets[0]).len(), 3);
-        let text = write(&j.sheets[0].shapes);
-        assert!(text.contains("CUT_SLIT"));
+        let text = write_with(&j.sheets[0].shapes, &j.rule);
         let r = crate::dxf::read(text.as_bytes(), None).unwrap();
-        assert_eq!(r.layers.iter().filter(|l| *l == "CUT_SLIT").count(), 3);
+        assert!(r.paths.len() == 4 && r.layers.iter().filter(|l| *l == "CUT_SLIT").count() == 3);
     }
 
     #[test]
@@ -1536,7 +1751,7 @@ mod tests {
         let sizes: Vec<(Layer, f64)> = j.sheets[0]
             .shapes
             .iter()
-            .map(|(l, p)| (*l, p.bounds().unwrap().w().round()))
+            .map(|(l, p, _)| (*l, p.bounds().unwrap().w().round()))
             .collect();
         assert_eq!(
             sizes,
@@ -1568,6 +1783,339 @@ mod tests {
                 mark_inset: 20.0,
             });
             assert_eq!(texts(&prepare(&d, &opt())), "", "{at}");
+        }
+    }
+
+    fn boxed(x: f64, y: f64, w: f64, h: f64) -> Path {
+        rect(x, y, w, h).0
+    }
+    fn kinds(s: &Sheet, l: Layer) -> usize {
+        s.shapes.iter().filter(|x| x.0 == l).count()
+    }
+
+    #[test]
+    fn ハーフカットとペンの線は_型紙の形に数えない() {
+        let (mut d, p) = slitted(&[]);
+        // 外形の内側いっぱいの閉じた線を、それぞれ足す
+        d.add_line_for(p, &boxed(10.0, 10.0, 280.0, 180.0), Work::Half)
+            .unwrap();
+        d.add_line_for(p, &boxed(20.0, 20.0, 260.0, 160.0), Work::Pen)
+            .unwrap();
+        // その中に開けた穴は、2 重に囲まれていても穴のまま
+        d.add_line(p, &Path::circle(pt(150.0, 100.0), 20.0))
+            .unwrap();
+        let j = prepare(&d, &opt());
+        assert_eq!(texts(&j), "");
+        let order: Vec<Layer> = j.sheets[0].shapes.iter().map(|s| s.0).collect();
+        assert_eq!(order, [Layer::Pen, Layer::Half, Layer::Hole, Layer::Outer]);
+        let area = region_of(&final_lines(&d, d.part(p).unwrap())).area();
+        let hole = std::f64::consts::PI * 400.0;
+        assert!((area - (60_000.0 - hole)).abs() < 5.0, "{area}");
+        // カット線を広げても、ハーフカットとペンの線は動かない
+        d.part_mut(p).unwrap().finish.outer = 2.0;
+        let wide = prepare(&d, &opt());
+        assert_eq!(wide.sheets[0].shapes[..2], j.sheets[0].shapes[..2]);
+    }
+
+    #[test]
+    fn 別ファイルに分けても_原点は同じで_線のない道具のファイルは作らない() {
+        let (mut d, p) = slitted(&[]);
+        let pen = boxed(50.0, 40.0, 30.0, 20.0);
+        d.add_line_for(p, &pen, Work::Pen).unwrap();
+        let one = prepare(&d, &opt());
+        let mut o = opt();
+        o.rule.by = By::Files;
+        let j = prepare(&d, &o);
+        assert_eq!(file_names(&j, "箱"), ["箱_CUT.dxf", "箱_PEN.dxf"]);
+        let whole = |l: Layer, j: &Job| -> Vec<Path> {
+            let all = j.sheets.iter().flat_map(|s| &s.shapes);
+            all.filter(|s| s.0 == l).map(|s| s.1.clone()).collect()
+        };
+        for l in [Layer::Outer, Layer::Pen] {
+            assert_eq!(whole(l, &one), whole(l, &j));
+        }
+        // 分割した片も、片ごと・道具ごとのファイルになる
+        d.part_mut(p).unwrap().split = Some(half_split(65.0));
+        let j = prepare(&d, &o);
+        assert_eq!(
+            file_names(&j, "箱")[..4],
+            [
+                "箱_1of2_CUT.dxf",
+                "箱_1of2_PEN.dxf",
+                "箱_2of2_CUT.dxf",
+                "箱_2of2_PEN.dxf"
+            ]
+        );
+    }
+
+    fn half_split(at: f64) -> Split {
+        Split {
+            x: vec![Joint {
+                at,
+                overlap: 10.0,
+                marks: vec![],
+            }],
+            y: vec![],
+            paper: (1000.0, 1000.0),
+            mark_len: 5.0,
+            mark_count: 2,
+            mark_inset: 20.0,
+        }
+    }
+
+    #[test]
+    fn 分割すると_ハーフカットとペンの線も各片に入る() {
+        let (mut d, p) = slitted(&[]);
+        d.add_line_for(p, &open((0.0, 50.0), (300.0, 50.0)), Work::Half)
+            .unwrap();
+        // つなぎ目をまたぐ閉じた線と、片の中に収まる閉じた線
+        d.add_line_for(p, &boxed(100.0, 80.0, 100.0, 40.0), Work::Pen)
+            .unwrap();
+        d.add_line_for(p, &boxed(20.0, 80.0, 30.0, 30.0), Work::Pen)
+            .unwrap();
+        d.part_mut(p).unwrap().split = Some(half_split(150.0));
+        let j = prepare(&d, &opt());
+        assert_eq!(texts(&j), "");
+        let long = |s: &Sheet, l: Layer| -> f64 {
+            let own = s.shapes.iter().filter(|x| x.0 == l);
+            own.map(|x| x.1.length()).sum()
+        };
+        let halves: Vec<f64> = j.sheets.iter().map(|s| long(s, Layer::Half)).collect();
+        assert!((halves[0] + halves[1] - 310.0).abs() < 0.1, "{halves:?}");
+        assert_eq!(
+            j.sheets.iter().map(|s| kinds(s, Layer::Half)).max(),
+            Some(1)
+        );
+        // 収まる線は閉じたまま、またぐ線は 1 本の開いた線になる
+        let pens = |s: &Sheet| -> Vec<bool> {
+            let own = s.shapes.iter().filter(|x| x.0 == Layer::Pen);
+            own.map(|x| x.1.closed).collect()
+        };
+        assert_eq!(pens(&j.sheets[0]), [false, true]);
+        assert_eq!(pens(&j.sheets[1]), [false]);
+    }
+
+    #[test]
+    fn 出す線を選べて_ペンだけならカット線がなくても出せる() {
+        let mut d = Doc::default();
+        let pen = vec![crate::rule::Placed {
+            path: open((10.0, 10.0), (90.0, 10.0)),
+            kind: LineKind::Pen,
+            on: true,
+            layer: None,
+        }];
+        let id = d.add_drawn("印", pen, true).unwrap();
+        let only = |w: Work| {
+            let mut o = opt();
+            o.works = Work::ALL.map(|x| x == w);
+            o
+        };
+        for o in [opt(), only(Work::Pen)] {
+            let j = prepare(&d, &o);
+            assert_eq!((texts(&j).as_str(), j.sheets.len()), ("", 1));
+        }
+        assert!(prepare(&d, &only(Work::Cut)).blocked());
+        assert!(prepare(&d, &only(Work::Half)).blocked());
+        let mut none = opt();
+        none.works = [false; 3];
+        assert!(prepare(&d, &none).blocked());
+        // 外形を足して、ペンだけを出す。閉じていないカット線の問題は出さない
+        d.add_line(id, &boxed(0.0, 0.0, 100.0, 50.0)).unwrap();
+        d.add_line_for(id, &open((10.0, 20.0), (90.0, 20.0)), Work::Half)
+            .unwrap();
+        let j = prepare(&d, &only(Work::Pen));
+        assert_eq!(texts(&j), "");
+        assert!(j.sheets[0].shapes.iter().all(|s| s.0 == Layer::Pen));
+        let j = prepare(&d, &only(Work::Cut));
+        assert!(j.sheets[0].shapes.iter().all(|s| s.0 == Layer::Outer));
+        assert_eq!(j.sheets[0].shapes.len(), 1);
+    }
+
+    #[test]
+    fn 部品からはみ出すハーフカットとペンの線は知らせる() {
+        for (work, name) in [(Work::Half, "ハーフカット"), (Work::Pen, "ペン")] {
+            let (mut d, p) = slitted(&[]);
+            d.add_line_for(p, &open((250.0, 50.0), (330.0, 50.0)), work)
+                .unwrap();
+            let t = texts(&prepare(&d, &opt()));
+            assert!(
+                t.contains(&format!("{name}の線が、部品からはみ出して")),
+                "{t}"
+            );
+            assert!(t.contains("30.0 mm"), "{t}");
+        }
+        // 同じ所を 2 度通るハーフカットは、切れてしまう。交わるだけならよい
+        let (mut d, p) = slitted(&[]);
+        for l in [
+            open((20.0, 50.0), (90.0, 50.0)),
+            open((50.0, 20.0), (50.0, 90.0)),
+        ] {
+            d.add_line_for(p, &l, Work::Half).unwrap();
+        }
+        assert_eq!(texts(&prepare(&d, &opt())), "");
+        d.add_line_for(p, &open((40.0, 50.0), (120.0, 50.0)), Work::Half)
+            .unwrap();
+        assert!(texts(&prepare(&d, &opt())).contains("2 度切り"));
+    }
+
+    #[test]
+    fn ペンの文字は_ペンの線で出て_分割しても一緒に分かれる() {
+        let (mut d, p, _) = lettered("口", TextKind::Pen, true, 150.0);
+        let j = prepare(&d, &opt());
+        assert_eq!(texts(&j), "");
+        assert_eq!(kinds(&j.sheets[0], Layer::Pen), 2);
+        d.part_mut(p).unwrap().split = Some(half_split(150.0));
+        let j = prepare(&d, &opt());
+        assert_eq!((texts(&j).as_str(), j.sheets.len()), ("", 2));
+        assert!(j.sheets.iter().all(|s| kinds(s, Layer::Pen) > 0));
+        // 部品からはみ出す文字は知らせる
+        let (d, ..) = lettered("口", TextKind::Pen, true, 300.0);
+        assert!(texts(&prepare(&d, &opt())).contains("ペンの線が、部品からはみ出して"));
+    }
+
+    #[test]
+    fn 名札をペンで書く設定では_ペンのファイルに入る() {
+        let (mut d, p) = slitted(&[]);
+        d.part_mut(p).unwrap().label = Some(Label {
+            text: "板".into(),
+            height: 15.0,
+            at: pt(0.0, 0.0),
+            direction: false,
+            output: true,
+        });
+        let mut o = opt();
+        o.rule.by = By::Files;
+        assert_eq!(prepare(&d, &o).sheets.len(), 1);
+        o.rule.pen_marks = true;
+        let j = prepare(&d, &o);
+        assert_eq!(j.sheets[1].suffix, "_PEN");
+        assert!(kinds(&j.sheets[1], Layer::Label) > 0);
+        // カットだけを出すときは、ペンの名札は出さない
+        o.works = [true, false, false];
+        assert_eq!(prepare(&d, &o).sheets.len(), 1);
+    }
+
+    #[test]
+    fn ずれを測る_dxf_は_設定の分け方に従う() {
+        let mut rule = Rule::default();
+        assert_eq!(offset_files(&rule).len(), 1);
+        rule.by = By::Files;
+        let files = offset_files(&rule);
+        let n = |i: usize| {
+            let r = crate::dxf::read(files[i].1.as_bytes(), None).unwrap();
+            r.paths.len()
+        };
+        assert_eq!((files.len(), n(0), n(1)), (2, 3, 6));
+    }
+
+    /// 100 mm の板 (レイヤー「板」)、穴 (穴)、ペン線 (下書き) を取り込んだ部品
+    fn imported() -> (Doc, crate::doc::Id) {
+        use crate::rule::Placed;
+        let square = |a: f64, b: f64| Path::rect(Rect::new(pt(a, a), pt(b, b)));
+        let one = |path: Path, kind, layer: &str| Placed {
+            path,
+            kind,
+            on: true,
+            layer: Some(layer.into()),
+        };
+        let mut d = Doc::new((500.0, 500.0));
+        let list = vec![
+            one(square(0.0, 100.0), LineKind::Outer, "板"),
+            one(square(20.0, 40.0), LineKind::Outer, "穴"),
+            one(
+                Path::poly([pt(10.0, 70.0), pt(90.0, 70.0)], false),
+                LineKind::Pen,
+                "下書き",
+            ),
+        ];
+        let id = d.add_drawn("図面", list, true).unwrap();
+        let p = d.part_mut(id).unwrap();
+        Arc::make_mut(&mut p.lines)
+            .iter_mut()
+            .for_each(|l| l.on = true);
+        (d, id)
+    }
+    fn names(j: &Job) -> Vec<String> {
+        let mut all = Vec::new();
+        for s in &j.sheets {
+            let text = crate::dxf::encode(&write_with(&s.shapes, &j.rule));
+            let d = crate::dxf::parse(&text, None).unwrap();
+            all.extend(d.found.into_iter().map(|f| f.layer));
+        }
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn 取り込んだレイヤー名は_分けても名前を変えずに出る() {
+        let (mut d, id) = imported();
+        assert_eq!(names(&prepare(&d, &opt())), ["下書き", "板", "穴"]);
+        // 作業を保存して開いても残る
+        let text = serde_json::to_string(&d).unwrap();
+        let again: Doc = serde_json::from_str(&text).unwrap();
+        assert_eq!(names(&prepare(&again, &opt())), ["下書き", "板", "穴"]);
+        // 自分で足した線は、設定の名前になる
+        let line = Path::poly([pt(10.0, 80.0), pt(50.0, 80.0)], false);
+        d.add_line_for(id, &line, Work::Half).unwrap();
+        assert_eq!(names(&prepare(&d, &opt())), ["HALF", "下書き", "板", "穴"]);
+        let off = Options {
+            rule: Rule {
+                keep: false,
+                ..Rule::default()
+            },
+            ..opt()
+        };
+        assert_eq!(
+            names(&prepare(&d, &off)),
+            ["CUT_HOLE", "CUT_OUTER", "HALF", "PEN"]
+        );
+        d.part_mut(id).unwrap().split = Some(Split {
+            x: vec![Joint {
+                at: 60.0,
+                overlap: 0.0,
+                marks: vec![],
+            }],
+            y: vec![],
+            paper: (200.0, 200.0),
+            mark_len: 5.0,
+            mark_count: 2,
+            mark_inset: 10.0,
+        });
+        let j = prepare(&d, &opt());
+        assert_eq!(j.sheets.len(), 2, "{}", texts(&j));
+        assert_eq!(names(&j), ["HALF", "MARK", "下書き", "板", "穴"]);
+    }
+
+    #[test]
+    fn 道具を変えた線は_元のレイヤーから外れる() {
+        let (mut d, id) = imported();
+        let pen = d.part(id).unwrap().lines[2].id;
+        d.set_work(id, &[pen], Work::Half);
+        assert_eq!(names(&prepare(&d, &opt())), ["HALF", "板", "穴"]);
+    }
+
+    #[test]
+    fn 同じレイヤーに違う道具の線があれば_レイヤー名で分けるときだけ知らせる() {
+        let (mut d, id) = imported();
+        let p = d.part_mut(id).unwrap();
+        Arc::make_mut(&mut p.lines)
+            .iter_mut()
+            .for_each(|l| l.layer = Some("0".into()));
+        let says = |by, keep| {
+            let o = Options {
+                rule: Rule {
+                    by,
+                    keep,
+                    ..Rule::default()
+                },
+                ..opt()
+            };
+            texts(&prepare(&d, &o))
+        };
+        assert!(says(By::Layer, true).contains("レイヤー「0」に、カットとペン"));
+        for (by, keep) in [(By::Layer, false), (By::Color, true), (By::Files, true)] {
+            assert_eq!(says(by, keep), "");
         }
     }
 }

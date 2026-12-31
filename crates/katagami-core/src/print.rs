@@ -12,6 +12,7 @@ use crate::output::{label_back, label_lines};
 use crate::pdf::{CATALOG, assemble};
 use crate::raster::Binarize;
 use crate::raster::{Picture, Rgba};
+use crate::rule::Work;
 use crate::store::Material;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -271,6 +272,7 @@ fn lines_of(doc: &Doc, p: &Part, o: &Print) -> Vec<(Path, bool)> {
             p.lines
                 .iter()
                 // 穴は、カット線にしていなくても元の形として刷る
+                .filter(|l| l.kind.work() == Work::Cut)
                 .filter(|l| l.on || l.kind == LineKind::Hole)
                 .map(|l| (l.path.transform(&m, 0.01), true)),
         );

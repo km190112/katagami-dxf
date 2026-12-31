@@ -1,6 +1,6 @@
 // 画面と Rust の間でやり取りする型。
 
-export enum Step { import, correct, arrange, shape, output }
+export enum Step { import, correct, arrange, pen, shape, output }
 
 // 「点検・出力」で何を出すか
 export enum Out { dxf, pdf }
@@ -11,7 +11,7 @@ export enum Tool {
     tilt, paint, erase,
 }
 
-export enum Dialog { none, pdf, dxf-unit, lens, material, settings, settings-entry, settings-reset, recognize-discard, recognize-replace, trace-replace, about, confirm, restore, pattern-overwrite, pattern-delete, size-overwrite }
+export enum Dialog { none, pdf, dxf-unit, dxf-sort, lens, material, settings, settings-entry, settings-reset, recognize-discard, recognize-replace, trace-replace, about, confirm, restore, pattern-overwrite, pattern-delete, size-overwrite }
 
 export enum Cmd {
     // 共通
@@ -41,6 +41,10 @@ export enum Cmd {
     dims, trace, trace-all, holes, round, lock, follow-global,
     measure-all, measure-source, measure-part,
     line-on, line-off, line-kind, lines-clear, smooth, tidy, put-rect, put-circle, put-line, perforate, repeat, theme,
+    // カット・ハーフカット・ペンの使い分け
+    knife, line-work, inset, out-work, offset-save,
+    rule-by, rule-answer, rule-color-cut, rule-color-half, rule-color-pen, rule-keep, rule-marks, rule-reset, rule-probe,
+    sort-by, sort-row, sort-learn, sort-do,
     label, label-all, label-none, label-direction, label-output,
     // 点検・出力
     out-dxf, out-pdf,
@@ -59,7 +63,8 @@ export enum Field {
     threshold, spot, fill, brush, tilt-w, tilt-h,
     pos-x, pos-y, rot, name, width, height, line-w, line-h, measure, outer, hole,
     smooth, tidy, shape-w, shape-h, shape-d,
-    line-len, line-angle, dash-cut, dash-keep, repeat-gap, repeat-count, repeat-angle,
+    line-len, line-angle, dash-cut, dash-keep, repeat-gap, repeat-count, repeat-angle, inset-by,
+    rule-layer,
     label-text, label-height, label-x, label-y,
     text-body, text-height,
     paper-w, paper-h, overlap, mark-len, mark-count, mark-inset, cols, rows,
@@ -86,6 +91,15 @@ export struct Item {
     alert: bool,
     // 部品の行の名札のチェック
     label: bool,
+}
+
+// 取り込む DXF の、レイヤーか色ごとの行
+export struct SortRow {
+    name: string,
+    color: string,
+    count: string,
+    // 0 はカット、1 はハーフカット、2 はペン、3 は使わない
+    work: int,
 }
 
 export struct JointRow {
@@ -186,6 +200,23 @@ export struct State {
     // 選んでいる線が全部、閉じていないか / 切り込みか
     line-open: bool,
     line-slit: bool,
+    // 選んでいる線の道具。0 はカット、1 はハーフカット、2 はペン、-1 は混ざっている
+    line-work: int,
+    // カット線の画面で書く線が、ハーフカットか
+    half: bool,
+    inset-by: string,
+    out-cut: bool,
+    out-half: bool,
+    out-pen: bool,
+    rule-by: int,
+    rule-color-cut: int,
+    rule-color-half: int,
+    rule-color-pen: int,
+    rule-keep: bool,
+    rule-marks: bool,
+    rule-text: string,
+    sort-by: int,
+    sort-learn: bool,
     line-len: string,
     line-angle: string,
     dash-cut: string,
@@ -304,6 +335,9 @@ export global App {
     in property <[Item]> pages;
     in property <[Item]> checks;
     in property <[JointRow]> joints;
+    in property <[SortRow]> sort-rows;
+    in property <[string]> colors;
+    in property <[string]> layers;
     in property <[string]> lenses;
     in property <[string]> materials;
     in property <[PatternRow]> patterns;

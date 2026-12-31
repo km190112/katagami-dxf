@@ -17,12 +17,17 @@ impl Editor {
         }
     }
 
-    /// 欄の文字を置く。「切り抜き・配置」では印字、「カット線」ではカット線。
+    /// 欄の文字を置く。「切り抜き・配置」では印字、「ペン線」ではペン線、「カット線」ではカット線。
     pub(super) fn put_new_text(&mut self) -> Result<(), String> {
         let kind = match self.step {
             Step::Arrange => TextKind::Print,
+            Step::Pen => TextKind::Pen,
             Step::Shape => TextKind::Cut,
-            _ => return Err("文字は「切り抜き・配置」か「カット線」で置いてください。".into()),
+            _ => {
+                return Err(
+                    "文字は「切り抜き・配置」「ペン線」「カット線」で置いてください。".into(),
+                );
+            }
         };
         let body = self.form(Field::TextBody).trim().to_string();
         let height = self.text_height()?;
@@ -54,10 +59,10 @@ impl Editor {
             host,
         };
         if let Some(id) = self.edit(|d| d.add_text(text, at)) {
-            self.pick(if kind == TextKind::Cut {
-                Tool::Lines
-            } else {
+            self.pick(if kind == TextKind::Print {
                 Tool::Select
+            } else {
+                Tool::Lines
             });
             self.select(id, false);
             self.say("文字を置きました。ドラッグで動かせます。");

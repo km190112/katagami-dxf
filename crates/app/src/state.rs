@@ -2,13 +2,15 @@
 
 use crate::editor::{Editor, Pending, SQUARES, Then, paper_name};
 use crate::update::Check;
-use crate::{Dialog, Field, Item, JointRow, Out, PatternRow, State, Step, Tool};
+use crate::{Dialog, Field, Item, JointRow, Out, PatternRow, SortRow, State, Step, Tool};
 use katagami_core::doc::{LineKind, ScaleBy};
+use katagami_core::dxf::Layer;
 use katagami_core::geom::Rect;
 use katagami_core::input::show;
 use katagami_core::output::Level;
 use katagami_core::print::{Facing, Paper, Shown};
 use katagami_core::raster::Binarize;
+use katagami_core::rule::{By, Work, color_name};
 
 pub struct Lists {
     pub entries: Vec<Item>,
@@ -23,6 +25,9 @@ pub struct Lists {
     pub pages: Vec<Item>,
     pub checks: Vec<Item>,
     pub joints: Vec<JointRow>,
+    pub sort_rows: Vec<SortRow>,
+    pub colors: Vec<slint::SharedString>,
+    pub layers: Vec<slint::SharedString>,
     pub lenses: Vec<slint::SharedString>,
     pub materials: Vec<slint::SharedString>,
 }
@@ -61,13 +66,27 @@ pub fn lists(e: &mut Editor) -> Lists {
         .parts
         .iter()
         .map(|p| {
-            let on = p.lines.iter().filter(|l| l.on).count();
+            let count = |w: Work| {
+                p.lines
+                    .iter()
+                    .filter(|l| l.on && l.kind.work() == w)
+                    .count()
+            };
+            let [on, half, pen] = Work::ALL.map(count);
+            let mut more = String::new();
+            if half > 0 {
+                more += &format!("・ハーフ {half}");
+            }
+            if pen > 0 {
+                more += &format!("・ペン {pen}");
+            }
             let note = match () {
                 _ if p.origin => "切り抜き済み".to_string(),
                 _ if p.is_print_text() => "文字（印刷）".into(),
+                _ if p.text.is_some() && pen > 0 => format!("文字（ペン線 {pen} 本）"),
                 _ if p.text.is_some() => format!("文字（カット線 {on} 本）"),
-                _ if on > 0 => format!(
-                    "カット線 {on} 本{}",
+                _ if on > 0 || half + pen > 0 => format!(
+                    "カット線 {on} 本{more}{}",
                     if p.own.is_some() { "・個別" } else { "" }
                 ),
                 _ => "カット線なし".into(),
@@ -228,6 +247,36 @@ pub fn lists(e: &mut Editor) -> Lists {
         pages: pages.unwrap_or_default(),
         checks,
         joints,
+        sort_rows: e
+            .sorting
+            .iter()
+            .flat_map(|s| s.rows.iter().map(move |r| (s, r)))
+            .map(|(s, r)| SortRow {
+                name: match s.by {
+                    By::Layer => r.layer.as_str().into(),
+                    By::Color => color_name(r.color).into(),
+                    By::Files => "全部の線".into(),
+                },
+                color: if s.by == By::Layer {
+                    color_name(r.color).into()
+                } else {
+                    "".into()
+                },
+                count: format!("{} 本", r.count).into(),
+                work: r
+                    .work
+                    .and_then(|w| Work::ALL.iter().position(|x| *x == w))
+                    .unwrap_or(3) as i32,
+            })
+            .collect(),
+        layers: (e.set.rule.layers.iter())
+            .map(|n| n.as_str().into())
+            .collect(),
+        colors: e
+            .color_choices()
+            .into_iter()
+            .map(|c| color_name(c).into())
+            .collect(),
         lenses: none("補正しない")
             .into_iter()
             .chain(e.set.lenses.iter().map(|l| l.name.as_str().into()))
@@ -243,6 +292,8 @@ pub fn lists(e: &mut Editor) -> Lists {
 fn hint(e: &Editor) -> String {
     let d = &e.doc;
     let has_lines = d.parts.iter().any(|p| p.lines.iter().any(|l| l.on));
+    let mut on = d.parts.iter().flat_map(|p| p.lines.iter().filter(|l| l.on));
+    let touched = on.any(|l| e.touches(l.kind));
     let open = d.parts.iter().any(|p| !p.origin && !d.decided(p));
     let tool = match e.tool {
         Tool::Select | Tool::Lines if e.text().is_some() && e.step != Step::Output => {
@@ -273,7 +324,7 @@ fn hint(e: &Editor) -> String {
         Tool::Arc => "円弧が通る所をクリックする",
         Tool::Poly => "角を順にクリックし、最後にダブルクリックか Enter",
         Tool::Polyline => "点を順にクリックし、最後にダブルクリックか Enter",
-        Tool::Measure if e.measure.len() < 2 && e.step == Step::Shape => {
+        Tool::Measure if e.measure.len() < 2 && e.lines_step() => {
             "測りたい 2 点をクリックする。Shift で水平・垂直・45 度"
         }
         Tool::Measure if e.measure.len() < 2 => {
@@ -304,7 +355,10 @@ fn hint(e: &Editor) -> String {
         Step::Arrange if open => "切り抜いたら、「2 点を測る」か幅・高さで実寸を入れる",
         Step::Arrange => "要る所を囲んで切り抜き、配置と寸法を確かめて「カット線」へ",
         Step::Shape if open => "「切り抜き・配置」で、縮尺を決める",
-        Step::Shape if !has_lines => "「外形を認識…」を押す",
+        Step::Pen if open => "「切り抜き・配置」で、縮尺を決める",
+        Step::Pen if !touched => "ペン線を書く。ペンを使わないときは「カット線」へ",
+        Step::Pen => "線はドラッグで動かせる。ペン線を確かめて「カット線」へ",
+        Step::Shape if !touched => "「外形を認識…」を押す",
         Step::Shape => "線はドラッグで動かせる。カット線を確かめて「点検・出力」へ",
         Step::Output if open => "「切り抜き・配置」で、縮尺を決める",
         // PDF は、線がなくても画像を刷れる
@@ -501,6 +555,7 @@ pub fn state(e: &mut Editor) -> State {
         (Field::RepeatGap, &mut s.repeat_gap),
         (Field::RepeatCount, &mut s.repeat_count),
         (Field::RepeatAngle, &mut s.repeat_angle),
+        (Field::InsetBy, &mut s.inset_by),
         (Field::Cols, &mut s.cols),
         (Field::Rows, &mut s.rows),
         (Field::MaterialName, &mut s.material_name),
@@ -521,6 +576,32 @@ pub fn state(e: &mut Editor) -> State {
     }
     s.measure_dir = e.measure_dir as i32;
     s.settings_tab = e.set_tab as i32;
+    let rule = &e.set.rule;
+    let spot = |c: i32| e.color_choices().iter().position(|x| *x == c).unwrap_or(0) as i32;
+    s.half = e.knife == Work::Half;
+    [s.out_cut, s.out_half, s.out_pen] = e.set.works;
+    s.rule_by = By::ALL.iter().position(|b| *b == rule.by).unwrap_or(0) as i32;
+    [s.rule_color_cut, s.rule_color_half, s.rule_color_pen] = rule.colors.map(spot);
+    s.rule_keep = rule.keep;
+    s.rule_marks = rule.pen_marks;
+    let name = |l: Layer| rule.name(l);
+    let colors = rule.colors.map(color_name);
+    s.rule_text = match rule.by {
+        By::Layer => format!(
+            "レイヤー名で分けます（{}・{}・{} など）。{}",
+            name(Layer::Outer),
+            name(Layer::Half),
+            name(Layer::Pen),
+            if rule.keep {
+                "取り込んだ線は、元のレイヤー名のまま出します。"
+            } else {
+                ""
+            }
+        ),
+        By::Color => format!("色で分けます（{}）。", colors.join("・")),
+        By::Files => "ファイルを分けます（後ろに _CUT・_HALF・_PEN）。".into(),
+    }
+    .into();
     s.entry_picked = e.entry_pick.is_some();
     s.sheet_choice = e
         .set
@@ -666,6 +747,14 @@ pub fn state(e: &mut Editor) -> State {
         s.line_total = p.lines.len() as i32;
         let picked: Vec<_> = e.lines.iter().filter_map(|l| p.line(*l)).collect();
         s.line_open = !picked.is_empty() && picked.iter().all(|l| !l.path.closed);
+        let mut works = picked.iter().map(|l| l.kind.work());
+        let first = works.next();
+        s.line_work = match first {
+            Some(w) if works.all(|x| x == w) => {
+                Work::ALL.iter().position(|x| *x == w).unwrap_or(0) as i32
+            }
+            _ => -1,
+        };
         s.line_slit = s.line_open && picked.iter().all(|l| l.kind == LineKind::Slit);
         if let [l] = e.lines[..]
             && let Some(line) = p.line(l)
@@ -678,13 +767,15 @@ pub fn state(e: &mut Editor) -> State {
                 LineKind::Outer => "外形",
                 LineKind::Hole => "穴",
                 LineKind::Slit => "切り込み",
+                LineKind::Half => "ハーフカット",
+                LineKind::Pen => "ペン線",
             };
-            let used = if line.on {
-                "カット線"
-            } else {
-                "使わない線"
+            let used = match line.kind.work() {
+                _ if !line.on => "・使わない線",
+                Work::Cut => "・カット線",
+                _ => "",
             };
-            let shut = if line.kind == LineKind::Slit {
+            let shut = if line.kind == LineKind::Slit || line.kind.work() != Work::Cut {
                 let long = line.path.transform(&d.to_local(p), 1e-3).length();
                 format!("・長さ {} mm", show(long))
             } else if line.path.closed {
@@ -692,7 +783,9 @@ pub fn state(e: &mut Editor) -> State {
             } else {
                 "・閉じていない".into()
             };
-            s.line_info = format!("{kind}・{used}{shut}・点 {} 個", line.path.v.len()).into();
+            let layer = line.layer.as_ref().filter(|_| e.set.rule.keep);
+            let layer = layer.map_or(String::new(), |n| format!("・レイヤー {n}"));
+            s.line_info = format!("{kind}{used}{shut}・点 {} 個{layer}", line.path.v.len()).into();
         } else if e.lines.len() > 1 {
             s.line_info = format!("{} 本を選んでいます", e.lines.len()).into();
         }
@@ -801,6 +894,18 @@ pub fn state(e: &mut Editor) -> State {
                 .map(|w| format!("「{}」には、長さの単位が書かれていません。", w.0))
                 .unwrap_or_default()
                 .into();
+        }
+        Dialog::DxfSort => {
+            if let Some(x) = &e.sorting {
+                s.sort_by = By::ALL.iter().position(|b| *b == x.by).unwrap_or(0) as i32;
+                s.sort_learn = x.learn;
+                s.dialog_text = format!(
+                    "「{}」の線 {} 本を、どの道具の線にするか選んでください。",
+                    x.name,
+                    x.drawing.found.len()
+                )
+                .into();
+            }
         }
         Dialog::Lens => {
             s.lens_result = match &e.lens_result {
