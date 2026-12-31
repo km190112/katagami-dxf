@@ -184,8 +184,8 @@ component SizePanel inherits VerticalLayout {
         }
         if App.s.measure-ready: Text { text: App.s.measure-now; wrap: word-wrap; font-weight: 700; }
         if App.s.part-count == 0: Note { text: "部品を選ぶと、画像と外形の大きさが出ます。"; }
-        if App.s.size-picture != "": Size { label: App.s.is-crop ? "切り抜いた画像" : "画像"; value: App.s.size-picture; mark: #5a6470; }
-        if App.s.size-outline != "": Size { label: "外形"; value: App.s.size-outline; mark: #d62828; }
+        if App.s.size-picture != "": Size { label: App.s.is-crop ? "切り抜いた画像" : "画像"; value: App.s.size-picture; mark: Look.dim; }
+        if App.s.size-outline != "": Size { label: "外形"; value: App.s.size-outline; mark: Look.cut; }
         if App.s.size-cut != "": Size { label: "広げた後の線"; value: App.s.size-cut; mark: transparent; }
         Check { text: "選んだ部品に寸法線を出す"; on: App.s.dims; cmd: Cmd.dims; }
     }
@@ -342,7 +342,8 @@ export component ShapePanel inherits VerticalLayout {
             }
             HorizontalLayout {
                 spacing: 6px;
-                Do { text: "外形／穴"; cmd: Cmd.line-kind; }
+                if !App.s.line-open: Do { text: "外形／穴"; cmd: Cmd.line-kind; }
+                if App.s.line-open && !App.s.line-slit: Do { text: "切り込みにする"; cmd: Cmd.line-kind; }
                 Do { text: "線を消す"; cmd: Cmd.delete; }
             }
         }
@@ -353,18 +354,28 @@ export component ShapePanel inherits VerticalLayout {
         if App.s.part-count > 0 && !App.s.decided: Text { text: "滑らかにする・形を整えるは、「切り抜き・配置」で縮尺を決めると使えます。"; wrap: word-wrap; font-size: 12px; color: Look.bad; }
     }
     Section {
-        title: "枠を書く";
+        title: "カット線を書く";
+        HorizontalLayout {
+            spacing: 6px;
+            Pick { text: "直線"; tool: Tool.line; }
+            Pick { text: "円弧"; tool: Tool.arc; }
+            Pick { text: "折れ線"; tool: Tool.polyline; }
+        }
         HorizontalLayout {
             spacing: 6px;
             Pick { text: "四角"; tool: Tool.rect; }
             Pick { text: "円"; tool: Tool.circle; }
-        }
-        HorizontalLayout {
-            spacing: 6px;
             Pick { text: "多角形"; tool: Tool.poly; }
-            Pick { text: "折れ線"; tool: Tool.polyline; }
         }
-        Note { text: "部品の上に書くと、その部品の線（内側なら穴）になります。"; }
+        Note { text: "部品の上に書くと、その部品の線になります。直線・円弧・折れ線は切り込み、四角・円・多角形は外形（内側なら穴）です。"; }
+        HorizontalLayout {
+            spacing: 4px;
+            Text { text: "長さ"; vertical-alignment: center; color: Look.ink; }
+            Entry { box: 52px; value: App.s.line-len; field: Field.line-len; }
+            Text { text: "角度"; vertical-alignment: center; color: Look.ink; }
+            Entry { box: 52px; value: App.s.line-angle; field: Field.line-angle; }
+            Do { text: "直線を置く"; cmd: Cmd.put-line; }
+        }
         HorizontalLayout {
             spacing: 4px;
             Entry { box: 60px; value: App.s.shape-w; field: Field.shape-w; }
@@ -378,6 +389,20 @@ export component ShapePanel inherits VerticalLayout {
             Entry { box: 60px; value: App.s.shape-d; field: Field.shape-d; }
             Do { text: "円を置く"; cmd: Cmd.put-circle; }
         }
+    }
+    if App.s.line-count > 0: Section {
+        title: "選んだ線を等間隔に並べる";
+        Num { label: "間隔"; value: App.s.repeat-gap; field: Field.repeat-gap; }
+        Num { label: "本数（元の線も入れて）"; unit: "本"; value: App.s.repeat-count; field: Field.repeat-count; }
+        Num { label: "向き（0 は右、90 は上）"; unit: "度"; value: App.s.repeat-angle; field: Field.repeat-angle; }
+        Do { text: "並べる"; cmd: Cmd.repeat; }
+    }
+    if App.s.line-open: Section {
+        title: "選んだ線をミシン目にする";
+        Num { label: "切る長さ"; value: App.s.dash-cut; field: Field.dash-cut; }
+        Num { label: "残す長さ"; value: App.s.dash-keep; field: Field.dash-keep; }
+        Do { text: "ミシン目にする"; cmd: Cmd.perforate; }
+        Note { text: "両端が切れるように、長さを少し調整します。"; }
     }
     if App.s.part-count > 0: Section {
         title: "カット線を広げる・縮める";
@@ -436,17 +461,17 @@ export component ShapePanel inherits VerticalLayout {
 // 点検の結果。DXF と PDF で同じ見た目にする
 component Checks inherits Section {
     title: "点検";
-    Text { text: App.s.issue-title; wrap: word-wrap; color: App.s.blocked ? Look.bad : App.issues.length > 0 ? #a85b00 : Look.good; }
+    Text { text: App.s.issue-title; wrap: word-wrap; color: App.s.blocked ? Look.bad : App.issues.length > 0 ? Look.warn : Look.good; }
     for i[n] in App.issues: Rectangle {
         border-radius: 5px;
         border-width: 1px;
-        border-color: i.alert ? Look.bad : #e0a040;
+        border-color: i.alert ? Look.bad : Look.warn-line;
         background: t.has-hover && i.selected ? Look.pale : Look.card;
         t := TouchArea { enabled: i.selected; clicked => { App.run(Cmd.go-issue, n); } }
         VerticalLayout {
             padding: 7px;
             Text { text: i.name; wrap: word-wrap; font-size: 12px; color: Look.ink; }
-            if i.selected: Text { text: "クリックで場所を表示"; font-size: 11px; color: Look.main; }
+            if i.selected: Text { text: "クリックで場所を表示"; font-size: 11px; color: Look.link; }
         }
     }
 }
@@ -522,7 +547,7 @@ component PrintPanel inherits VerticalLayout {
         Choose { model: App.materials; index: App.s.print-material; cmd: Cmd.print-material; }
         if App.s.print-material > 0: Note { text: App.s.print-material-info; }
         Do { text: "印刷…"; primary: true; height: 38px; cmd: Cmd.print-now; enabled: !App.s.blocked; }
-        if App.s.busy != "": Text { text: App.s.busy; wrap: word-wrap; color: Look.main; }
+        if App.s.busy != "": Text { text: App.s.busy; wrap: word-wrap; color: Look.link; }
         Do { text: "PDF を保存…"; height: 38px; cmd: Cmd.print-save; enabled: !App.s.blocked; }
         Do { text: "この PDF の設定を初期値にする"; cmd: Cmd.keep-pdf; }
     }

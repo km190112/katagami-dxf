@@ -318,6 +318,58 @@ impl Seg {
     pub fn at(&self, t: f64) -> Pt {
         self.arc().map_or(self.a.lerp(self.b, t), |a| a.at(t))
     }
+    /// `from`〜`to` (0〜1) の部分。円弧は円弧のまま。
+    pub fn slice(&self, from: f64, to: f64) -> Seg {
+        Seg {
+            a: self.at(from),
+            b: self.at(to),
+            bulge: (self.bulge.atan() * (to - from)).tan(),
+        }
+    }
+    /// `p` にいちばん近い、線の上の点。
+    pub fn nearest(&self, p: Pt) -> Pt {
+        let Some(arc) = self.arc() else {
+            let d = self.b - self.a;
+            let t = (p - self.a).dot(d) / d.dot(d).max(1e-300);
+            return self.a.lerp(self.b, t.clamp(0.0, 1.0));
+        };
+        let t = angle_param(&arc, (p - arc.c).angle());
+        if (0.0..=1.0).contains(&t) {
+            arc.at(t)
+        } else if p.dist(self.a) <= p.dist(self.b) {
+            self.a
+        } else {
+            self.b
+        }
+    }
+    /// 線分 `a`〜`b` と交わる所 (この線の 0〜1)。
+    pub fn meets(&self, a: Pt, b: Pt) -> Vec<f64> {
+        let d = b - a;
+        let on = |t: &f64| (-1e-9..=1.0 + 1e-9).contains(t);
+        let Some(arc) = self.arc() else {
+            let u = self.b - self.a;
+            let k = u.cross(d);
+            if k.abs() < 1e-12 * u.len() * d.len() || k == 0.0 {
+                return vec![];
+            }
+            let (t, s) = ((a - self.a).cross(d) / k, (a - self.a).cross(u) / k);
+            return if on(&t) && on(&s) { vec![t] } else { vec![] };
+        };
+        // |a + s d - c| = r を s について解く
+        let f = a - arc.c;
+        let (p, q, r) = (d.dot(d), f.dot(d), f.dot(f) - arc.r * arc.r);
+        let root = q * q - p * r;
+        if p == 0.0 || root < 0.0 {
+            return vec![];
+        }
+        [-root.sqrt(), root.sqrt()]
+            .into_iter()
+            .map(|k| (k - q) / p)
+            .filter(on)
+            .map(|s| angle_param(&arc, (a + d * s - arc.c).angle()))
+            .filter(on)
+            .collect()
+    }
     pub fn dist(&self, p: Pt) -> f64 {
         let Some(arc) = self.arc() else {
             return seg_dist(p, self.a, self.b);
@@ -374,6 +426,24 @@ impl Path {
                 .map(|p| Vertex { p, bulge: 0.0 })
                 .collect(),
             closed,
+        }
+    }
+    /// `a` から `b` まで、`c` を通る円弧。3 点が一直線なら直線。
+    pub fn arc_through(a: Pt, c: Pt, b: Pt) -> Path {
+        let (u, v) = (a - c, b - c);
+        let side = (b - a).cross(c - a);
+        // c から a と b を見込む角度から、円弧の中心角の 1/4 が決まる
+        let seen = u.cross(v).abs().atan2(u.dot(v));
+        let flat = side.abs() <= 1e-9 * a.dist(b).powi(2);
+        // 円に近くなりすぎると、半径が計算できない
+        let bulge = if flat {
+            0.0
+        } else {
+            -((PI - seen) / 2.0).tan().min(1e3) * side.signum()
+        };
+        Path {
+            v: vec![Vertex { p: a, bulge }, Vertex { p: b, bulge: 0.0 }],
+            closed: false,
         }
     }
     pub fn rect(r: Rect) -> Path {
@@ -510,6 +580,38 @@ impl Path {
     }
     pub fn length(&self) -> f64 {
         self.segs().map(|s| s.len()).sum()
+    }
+    /// 続いた線をつないで、開いた線にする。
+    pub fn joined(segs: &[Seg]) -> Option<Path> {
+        let last = segs.last()?;
+        let v = segs.iter().map(|s| Vertex {
+            p: s.a,
+            bulge: s.bulge,
+        });
+        Some(Path {
+            v: v.chain([Vertex {
+                p: last.b,
+                bulge: 0.0,
+            }])
+            .collect(),
+            closed: false,
+        })
+    }
+    /// 始まりから測った長さ `from`〜`to` の部分。
+    pub fn between(&self, from: f64, to: f64) -> Option<Path> {
+        let mut done = 0.0;
+        let mut out = Vec::new();
+        for s in self.segs() {
+            let len = s.len();
+            let (a, b) = ((from - done) / len, (to - done) / len);
+            done += len;
+            let (a, b) = (a.max(0.0), b.min(1.0));
+            // 端数で残る、長さのない切れ端は入れない
+            if len > 0.0 && (b - a) * len > 1e-9 {
+                out.push(s.slice(a, b));
+            }
+        }
+        Path::joined(&out)
     }
     /// 囲む面積。向きで符号が変わる。
     pub fn area(&self) -> f64 {

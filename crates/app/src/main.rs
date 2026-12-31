@@ -1,7 +1,7 @@
 //! 写真・PDF・DXF から、実寸の型紙 DXF を作る。
 //!
 //! `katagami-dxf [ファイル…]`        開いて始める
-//! `katagami-dxf --shots <フォルダ>`  全部の画面を自分で操作して撮る (開発用)
+//! `katagami-dxf --shots <フォルダ> [--light]`  全部の画面を自分で操作して撮る (開発用)
 //! `katagami-dxf --speed`            大きい写真での速さを測る (開発用)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -1366,7 +1366,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.get(1)
                 .ok_or("--shots の後に保存先を指定してください")?,
         );
-        return shots::run(&dir);
+        return shots::run(&dir, args.get(2).is_some_and(|a| a == "--light"));
     }
     if args.first().is_some_and(|a| a == "--speed") {
         shots::speed();

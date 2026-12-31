@@ -7,7 +7,7 @@ export enum Out { dxf, pdf }
 
 export enum Tool {
     select, crop-rect, crop-poly, crop-free,
-    lines, sweep, points, add-point, rect, circle, poly, polyline, measure,
+    lines, sweep, points, add-point, line, arc, rect, circle, poly, polyline, measure,
     tilt, paint, erase,
 }
 
@@ -40,7 +40,7 @@ export enum Cmd {
     // カット線
     dims, trace, trace-all, holes, round, lock, follow-global,
     measure-all, measure-source, measure-part,
-    line-on, line-off, line-kind, lines-clear, smooth, tidy, put-rect, put-circle,
+    line-on, line-off, line-kind, lines-clear, smooth, tidy, put-rect, put-circle, put-line, perforate, repeat, theme,
     label, label-all, label-none, label-direction, label-output,
     // 点検・出力
     out-dxf, out-pdf,
@@ -59,6 +59,7 @@ export enum Field {
     threshold, spot, fill, brush, tilt-w, tilt-h,
     pos-x, pos-y, rot, name, width, height, line-w, line-h, measure, outer, hole,
     smooth, tidy, shape-w, shape-h, shape-d,
+    line-len, line-angle, dash-cut, dash-keep, repeat-gap, repeat-count, repeat-angle,
     label-text, label-height, label-x, label-y,
     text-body, text-height,
     paper-w, paper-h, overlap, mark-len, mark-count, mark-inset, cols, rows,
@@ -182,6 +183,16 @@ export struct State {
     line-w: string,
     line-h: string,
     line-info: string,
+    // 選んでいる線が全部、閉じていないか / 切り込みか
+    line-open: bool,
+    line-slit: bool,
+    line-len: string,
+    line-angle: string,
+    dash-cut: string,
+    dash-keep: string,
+    repeat-gap: string,
+    repeat-count: string,
+    repeat-angle: string,
     measure: string,
     measure-now: string,
     measure-ready: bool,
@@ -193,6 +204,7 @@ export struct State {
     size-outline: string,
     size-cut: string,
     dims: bool,
+    light: bool,
     smooth: string,
     tidy: string,
     shape-w: string,

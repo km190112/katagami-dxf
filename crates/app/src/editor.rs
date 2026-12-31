@@ -85,6 +85,9 @@ fn changes_shapes(cmd: Cmd) -> bool {
             | Cmd::Tidy
             | Cmd::PutRect
             | Cmd::PutCircle
+            | Cmd::PutLine
+            | Cmd::Perforate
+            | Cmd::Repeat
             | Cmd::LabelDirection
             | Cmd::LabelOutput
     )
@@ -152,6 +155,8 @@ enum Drag {
     Draw {
         from: Pt,
     },
+    /// 直線と円弧の始点を押したところ。引いて離せば、そこが終点になる
+    Span,
     Measure(usize),
     Corner(usize),
     Brush,
@@ -333,6 +338,8 @@ pub struct Editor {
     /// ファイルをごみ箱へ移す。テストでは差し替える
     pub trash: Trash,
     pub draft: Vec<Pt>,
+    /// 直線・円弧・折れ線の、次に置く点。近くの線に吸い付けた後
+    pub aim: Pt,
     pub measure: Vec<Pt>,
     /// 今の 2 点の実寸を欄に入れたか / その値で寸法を決めたか。案内の段階に使う
     measure_typed: bool,
@@ -431,6 +438,7 @@ impl Editor {
             pending: None,
             trash: default_trash(),
             draft: vec![],
+            aim: pt(0.0, 0.0),
             measure: vec![],
             measure_typed: false,
             measure_done: false,
@@ -448,6 +456,13 @@ impl Editor {
                 (Field::ShapeW, "100"),
                 (Field::ShapeH, "100"),
                 (Field::ShapeD, "50"),
+                (Field::LineLen, "50"),
+                (Field::LineAngle, "0"),
+                (Field::DashCut, "5"),
+                (Field::DashKeep, "2"),
+                (Field::RepeatGap, "10"),
+                (Field::RepeatCount, "10"),
+                (Field::RepeatAngle, "0"),
                 (Field::Cols, "2"),
                 (Field::Rows, "1"),
                 (Field::WantW, "100"),
@@ -894,6 +909,10 @@ impl Editor {
     fn mm(&self, f: Field) -> Result<f64, String> {
         input::mm(&self.form(f))
     }
+    /// 角度 (度)。0 は右向き、90 は上向き。
+    fn angle(&self, f: Field) -> Result<f64, String> {
+        input::number(&self.form(f))
+    }
     /// 0 より大きい長さ。
     fn size_of(&self, f: Field, what: &str) -> Result<f64, String> {
         match self.mm(f)? {
@@ -977,9 +996,23 @@ impl Editor {
                     .map(|p| (p.transform(&up, 0.005), p.closed))
                     .collect();
                 let count = paths.len();
+                let slits: Vec<bool> = r
+                    .layers
+                    .iter()
+                    .map(|l| l == dxf::Layer::Slit.name())
+                    .collect();
                 let id = self.edit(|d| {
-                    d.add_lines(&stem(name), paths, false)
-                        .ok_or("使える線がありません。".into())
+                    let id = d
+                        .add_lines(&stem(name), paths, false)
+                        .ok_or("使える線がありません。")?;
+                    // このソフトが出した切り込みは、切り込みのまま戻す
+                    if let Some(p) = d.part_mut(id).filter(|_| slits.contains(&true)) {
+                        let lines = Arc::make_mut(&mut p.lines).iter_mut();
+                        for (l, _) in lines.zip(&slits).filter(|(l, s)| **s && !l.path.closed) {
+                            (l.kind, l.on) = (LineKind::Slit, true);
+                        }
+                    }
+                    Ok(id)
                 });
                 let Some(id) = id else {
                     return Err(std::mem::take(&mut self.message));
@@ -1449,7 +1482,27 @@ impl Editor {
                 self.draft = vec![q];
                 self.drag = Drag::Draw { from: q };
             }
+            Tool::Line | Tool::Arc => {
+                // 二度押しで、長さのない線にしない
+                if double && !self.draft.is_empty() {
+                    return;
+                }
+                self.aim = self.next_point(q, near, mods.shift);
+                self.draft.push(self.aim);
+                let full = if self.tool == Tool::Line { 2 } else { 3 };
+                if self.draft.len() == full {
+                    self.finish_draft();
+                } else if self.draft.len() == 1 {
+                    self.drag = Drag::Span;
+                }
+            }
             Tool::CropPoly | Tool::Poly | Tool::Polyline => {
+                let q = if self.tool == Tool::Polyline {
+                    self.aim = self.next_point(q, near, mods.shift);
+                    self.aim
+                } else {
+                    q
+                };
                 let closes = self.tool != Tool::Polyline
                     && self.draft.len() > 2
                     && self.draft[0].dist(q) <= near;
@@ -1719,6 +1772,9 @@ impl Editor {
         self.last = at;
         let q = self.view().to_sheet(at);
         self.hover = q;
+        if self.recog.is_none() && matches!(self.tool, Tool::Line | Tool::Arc | Tool::Polyline) {
+            self.aim = self.next_point(q, REACH / self.view().zoom, shift);
+        }
         // 選んだだけのつもりのクリックで、物を動かさない
         let still = at.dist(self.pressed) < 4.0;
         match self.drag.clone() {
@@ -1732,7 +1788,7 @@ impl Editor {
             | Drag::Grow { on: false, .. }
             | Drag::Blank
                 if still => {}
-            Drag::None => {}
+            Drag::None | Drag::Span => {}
             Drag::Pan | Drag::Blank => {
                 self.drag = Drag::Pan;
                 self.view_mut().pan(step);
@@ -1980,6 +2036,12 @@ impl Editor {
             } => self.lines = vec![line],
             Drag::Band { from, add } => self.band(Rect::new(from, q), add),
             Drag::Draw { .. } => self.finish_draft(),
+            Drag::Span if at.dist(self.pressed) >= 4.0 => {
+                self.draft.push(self.aim);
+                if self.tool == Tool::Line {
+                    self.finish_draft();
+                }
+            }
             Drag::Blank if self.printing() => self.sheet = None,
             Drag::Blank => {
                 self.parts.clear();
@@ -2198,8 +2260,72 @@ impl Editor {
 
     /// 書いている途中の形 (シートの座標)。
     pub fn draft_path(&self) -> Option<Path> {
-        let d = &self.draft;
+        self.shape_of(&self.draft)
+    }
+    /// 直線と円弧の、次の点を今の場所に置いたときの形。
+    pub fn preview(&self) -> Option<Path> {
+        let mut d = self.draft.clone();
+        d.push(self.aim);
+        match (self.tool, &d[..]) {
+            (Tool::Arc, [a, b]) => Some(Path::poly([*a, *b], false)),
+            (Tool::Line | Tool::Arc, _) => self.shape_of(&d),
+            _ => None,
+        }
+    }
+
+    /// 直線・円弧・折れ線の次の点。Shift なら前の点から水平・垂直・45 度、ほかは近くの線に吸い付ける。
+    fn next_point(&mut self, q: Pt, near: f64, shift: bool) -> Pt {
+        // 円弧のふくらみは、指した所をそのまま通す
+        if self.tool == Tool::Arc && self.draft.len() == 2 {
+            return q;
+        }
+        match self.draft.last() {
+            Some(o) if shift => aimed(*o, q, Dir::Free, true),
+            _ => self.stick(q, near).unwrap_or(q),
+        }
+    }
+
+    /// `q` の近くの、広げた後のカット線の上の点。角や端があれば、そちらを先に選ぶ。
+    fn stick(&mut self, q: Pt, near: f64) -> Option<Pt> {
+        let ids: Vec<Id> = self.doc.parts.iter().map(|p| p.id).collect();
+        let (mut corner, mut edge) = ((near, None), (near, None));
+        for id in ids {
+            let cuts = self.cuts(id);
+            let Some(p) = self
+                .doc
+                .part(id)
+                .filter(|p| !p.origin && !p.is_print_text())
+            else {
+                continue;
+            };
+            let m = p.placement();
+            let Some(u) = m.inverse().map(|b| b.apply(q)) else {
+                continue;
+            };
+            for c in cuts.iter() {
+                if !c.path.bounds().is_some_and(|b| b.grow(near).contains(u)) {
+                    continue;
+                }
+                let keep = |best: &mut (f64, Option<Pt>), at: Pt| {
+                    let d = at.dist(u);
+                    if d <= best.0 {
+                        *best = (d, Some(m.apply(at)));
+                    }
+                };
+                // 円の点は計算のための物で、角ではない
+                if c.path.as_circle(1e-3).is_none() {
+                    c.path.v.iter().for_each(|v| keep(&mut corner, v.p));
+                }
+                c.path.segs().for_each(|s| keep(&mut edge, s.nearest(u)));
+            }
+        }
+        corner.1.or(edge.1)
+    }
+
+    fn shape_of(&self, d: &[Pt]) -> Option<Path> {
         match self.tool {
+            Tool::Line if d.len() == 2 => Some(Path::poly(d.iter().copied(), false)),
+            Tool::Arc if d.len() == 3 => Some(Path::arc_through(d[0], d[2], d[1])),
             Tool::CropRect | Tool::Rect if d.len() == 2 => Some(Path::rect(Rect::new(d[0], d[1]))),
             Tool::Circle if d.len() == 2 => {
                 let r = Rect::new(d[0], d[1]);
@@ -2261,24 +2387,36 @@ impl Editor {
     }
 
     fn draw(&mut self, path: Path) {
-        let Some(at) = path.v.first().map(|v| v.p) else {
+        let Some(first) = path.v.first().map(|v| v.p) else {
             return;
         };
-        // 部品の上に書いた線は、その部品の線にする
-        let on = |p: &Part| p.text.is_none() && self.doc.hit(p, at, 0.0);
+        // 部品の上に書いた線は、その部品の線にする。切り込みは縁や外から書き始めることがあるので、途中も見る
+        let at: Vec<Pt> = if path.closed {
+            vec![first]
+        } else {
+            let segs = path.segs();
+            segs.flat_map(|s| [0.1, 0.3, 0.5, 0.7, 0.9].map(|t| s.at(t)))
+                .collect()
+        };
+        let on = |p: &Part| p.text.is_none() && at.iter().any(|q| self.doc.hit(p, *q, 0.0));
         let own = self.part().filter(|p| on(p)).map(|p| p.id);
         let hit = own.or_else(|| self.doc.parts.iter().rev().find(|p| on(p)).map(|p| p.id));
         match hit {
-            Some(id) => {
-                if let Some(line) =
-                    self.edit(|d| d.add_line(id, &path).ok_or("線を足せませんでした。".into()))
-                {
-                    self.pick_line(id, line, false);
-                    self.edit_drawn(vec![line]);
-                    self.say("部品に線を足しました。大きさは右の欄で直せます。");
-                }
-            }
+            Some(id) => self.put_line(id, path),
             None => self.new_shape(path, true),
+        }
+    }
+    fn put_line(&mut self, id: Id, path: Path) {
+        if let Some(line) =
+            self.edit(|d| d.add_line(id, &path).ok_or("線を足せませんでした。".into()))
+        {
+            self.pick_line(id, line, false);
+            self.edit_drawn(vec![line]);
+            self.say(if path.closed {
+                "部品に線を足しました。大きさは右の欄で直せます。"
+            } else {
+                "切り込みを足しました。ドラッグで動かせます。"
+            });
         }
     }
     /// 書いた形を、新しい部品にする。長さは初めから mm で決まっている。
@@ -2297,9 +2435,12 @@ impl Editor {
                 .ok_or("形がありません。")?;
             // 開いた線も、自分で書いた物はカット線にする
             if let Some(p) = d.part_mut(id) {
-                Arc::make_mut(&mut p.lines)
-                    .iter_mut()
-                    .for_each(|l| l.on = true);
+                Arc::make_mut(&mut p.lines).iter_mut().for_each(|l| {
+                    l.on = true;
+                    if open {
+                        l.kind = LineKind::Slit;
+                    }
+                });
             }
             Ok(id)
         });
@@ -2308,7 +2449,7 @@ impl Editor {
             let new = self.part().map(|p| p.lines.iter().map(|l| l.id).collect());
             self.edit_drawn(new.unwrap_or_default());
             self.say(if open {
-                "閉じていない線を置きました。型紙の外形には、閉じた線を使ってください。"
+                "線を置きました。型紙の切り込みにするときは、型紙の線の上から書いてください。"
             } else {
                 "枠を置きました。"
             });
@@ -2828,6 +2969,8 @@ impl Editor {
                         match cmd {
                             Cmd::LineOn => l.on = true,
                             Cmd::LineOff => l.on = false,
+                            // 閉じていない線は、切り込みにしかできない
+                            _ if !l.path.closed => l.kind = LineKind::Slit,
                             _ => {
                                 l.kind = if l.kind == LineKind::Hole {
                                     LineKind::Outer
@@ -2855,6 +2998,40 @@ impl Editor {
                 let d = self.size_of(Field::ShapeD, "直径")?;
                 self.new_shape(Path::circle(pt(0.0, 0.0), d / 2.0), false);
             }
+            Cmd::PutLine => {
+                let len = self.size_of(Field::LineLen, "長さ")?;
+                let half = turned_by(self.angle(Field::LineAngle)?) * (len / 2.0);
+                let on = self.part().filter(|p| p.text.is_none() && !p.origin);
+                let middle = on.and_then(|p| {
+                    let b = self.doc.outline_box(p).or_else(|| self.doc.extent(p))?;
+                    Some((p.id, self.doc.to_sheet(p).apply(b.center())))
+                });
+                let line = |c: Pt| Path::poly([c - half, c + half], false);
+                match middle {
+                    Some((id, c)) => self.put_line(id, line(c)),
+                    None => self.new_shape(line(pt(0.0, 0.0)), false),
+                }
+            }
+            Cmd::Perforate => {
+                let (id, lines) = (self.part_id()?, self.lines.clone());
+                let cut = self.size_of(Field::DashCut, "切る長さ")?;
+                let keep = self.size_of(Field::DashKeep, "残す長さ")?;
+                if let Some(new) = self.edit(|d| d.perforate(id, &lines, cut, keep)) {
+                    self.say(format!("ミシン目にしました（{} 本）。", new.len()));
+                    self.lines = new;
+                }
+            }
+            Cmd::Repeat => {
+                let (id, lines) = (self.part_id()?, self.lines.clone());
+                let gap = self.size_of(Field::RepeatGap, "間隔")?;
+                let step = turned_by(self.angle(Field::RepeatAngle)?) * gap;
+                let count = input::number(&self.form(Field::RepeatCount))?.round() as usize;
+                if let Some(all) = self.edit(|d| d.repeat_lines(id, &lines, step, count)) {
+                    self.say(format!("{count} 組に並べました。"));
+                    self.lines = all;
+                }
+            }
+            Cmd::Theme => self.settings(|s| s.light = index == 1),
             // 番号は押した行の部品。選んでいる中の 1 つなら、選んでいる全部を同じにする
             Cmd::Label => {
                 let row = if id == 0 { self.part_id()? } else { id };
@@ -3843,6 +4020,12 @@ impl Editor {
         self.say(format!("「{first}」{more}を保存しました。"));
         Ok(files)
     }
+}
+
+/// `angle` 度の向きの、長さ 1 の矢印。0 は右、90 は上 (シートは下が y の正)。
+fn turned_by(angle: f64) -> Pt {
+    let a = angle.to_radians();
+    pt(a.cos(), -a.sin())
 }
 
 /// その手順に入ったときの道具。「カット線」では、線をすぐ動かせるようにする。

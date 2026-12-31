@@ -295,6 +295,57 @@ impl Region {
             % 2
             == 1
     }
+    /// 開いた線のうち、材料の上にある部分。円弧は円弧のまま。縁に重なる所は、上にあるとみなす。
+    pub fn clip_line(&self, path: &Path) -> Vec<Path> {
+        const EDGE: f64 = 0.02;
+        let near = path.bounds().map(|b| b.grow(EDGE));
+        // 線に届かない辺は、初めに除く
+        let edges: Vec<(Pt, Pt)> = self
+            .rings
+            .iter()
+            .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)))
+            .map(|(a, b)| (pt(a[0], a[1]), pt(b[0], b[1])))
+            .filter(|(a, b)| near.is_some_and(|n| n.touches(&Rect::new(*a, *b).grow(EDGE))))
+            .collect();
+        let flat = |a: Pt, b: Pt| Seg { a, b, bulge: 0.0 };
+        let on = |p: Pt| self.contains(p) || edges.iter().any(|e| flat(e.0, e.1).dist(p) < EDGE);
+        let mut out = Vec::new();
+        let mut run: Vec<Seg> = Vec::new();
+        for s in path.segs().filter(|s| !s.is_empty()) {
+            let mut at: Vec<f64> = edges.iter().flat_map(|e| s.meets(e.0, e.1)).collect();
+            at.extend([0.0, 1.0]);
+            at.iter_mut().for_each(|t| *t = t.clamp(0.0, 1.0));
+            at.sort_by(f64::total_cmp);
+            // 角を通ると、ほとんど同じ所で 2 回交わる
+            at.dedup_by(|b, a| (*b - *a) * s.len() < 1e-6);
+            // 最後の点が、すぐ手前の交点にまとめられても、端まで届かせる
+            if let Some(last) = at.last_mut().filter(|t| **t > 0.0) {
+                *last = 1.0;
+            }
+            for w in at.windows(2) {
+                if on(s.at((w[0] + w[1]) / 2.0)) {
+                    match run.last_mut() {
+                        // 同じ線の続きは、1 本に戻す
+                        Some(l) if w[0] > 0.0 => {
+                            let from = l.a;
+                            let quarter = l.bulge.atan() + s.slice(w[0], w[1]).bulge.atan();
+                            *l = Seg {
+                                a: from,
+                                b: s.at(w[1]),
+                                bulge: quarter.tan(),
+                            };
+                        }
+                        _ => run.push(s.slice(w[0], w[1])),
+                    }
+                } else {
+                    out.extend(Path::joined(&std::mem::take(&mut run)));
+                }
+            }
+        }
+        out.extend(Path::joined(&run));
+        out.retain(|p| p.length() > 0.01);
+        out
+    }
     /// 2 つの形の重なりの面積。
     pub fn overlap(&self, o: &Region) -> f64 {
         let s = self

@@ -732,6 +732,46 @@ fn scenes() -> Vec<(&'static str, Run)> {
             e.run(Cmd::Fit, 0);
         }),
     );
+    add(
+        "96_カット線_円弧を書く",
+        Box::new(|e| {
+            fresh(e, "300", "200");
+            let c = e.doc.parts[0].pos;
+            e.pick(Tool::Line);
+            swipe(e, c + pt(-150.0, -40.0), c + pt(-90.0, -40.0));
+            e.pick(Tool::Arc);
+            e.draft = vec![c + pt(-60.0, 30.0), c + pt(60.0, 30.0)];
+            e.aim = c + pt(0.0, -10.0);
+        }),
+    );
+    add(
+        "97_カット線_並べる",
+        Box::new(|e| {
+            let c = e.doc.parts[0].pos;
+            e.pick(Tool::Line);
+            swipe(e, c + pt(-100.0, 100.0), c + pt(-100.0, 80.0));
+            e.set(Field::RepeatGap, 0, "20");
+            e.run(Cmd::Repeat, 0);
+        }),
+    );
+    add(
+        "98_カット線_ミシン目",
+        Box::new(|e| {
+            let c = e.doc.parts[0].pos;
+            e.pick(Tool::Line);
+            swipe(e, c + pt(-150.0, 50.0), c + pt(150.0, 50.0));
+            e.run(Cmd::Perforate, 0);
+        }),
+    );
+    add(
+        "98_出力_切り込みの分割",
+        Box::new(|e| {
+            e.go(Step::Output);
+            e.set(Field::Cols, 0, "2");
+            e.run(Cmd::Equal, 0);
+        }),
+    );
+    add("99_小窓_画面の色", Box::new(|e| e.run(Cmd::SettingsTab, 4)));
     v
 }
 
@@ -849,11 +889,12 @@ fn save(ui: &MainWindow, dir: &Path, name: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(dir: &Path, light: bool) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let (ui, app) = start(true, &dir.join("設定"))?;
     // パターンは撮影の保存先に置く。ソフトの横には作らない
     app.ed.borrow_mut().set_pattern_home(dir.join("パターン"));
+    app.ed.borrow_mut().set.light = light;
     ui.window().set_size(LogicalSize::new(1320.0, 840.0));
     let timer = Rc::new(Timer::default());
     let scenes = scenes();

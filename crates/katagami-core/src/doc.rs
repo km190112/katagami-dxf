@@ -112,6 +112,8 @@ impl Image {
 pub enum LineKind {
     Outer,
     Hole,
+    /// 切り込み。閉じていない線
+    Slit,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -324,6 +326,11 @@ const MAX_TRACE_WORK: u64 = 20_000_000_000;
 const TOO_MUCH: &str =
     "一度に認識する量が多すぎます。「外形を認識…」で、部品を少しずつ選んで認識してください。";
 const TOO_FINE: &str = "切り抜きの枠の点が多すぎます。短くなぞるか、分けて切り抜いてください。";
+
+/// ミシン目と等間隔の並びで、一度に作る線の数の上限
+const MAX_MADE: usize = 2000;
+const TOO_MANY_LINES: &str =
+    "線が多くなりすぎます（上限 2000 本）。長さか間隔を大きくしてください。";
 
 /// 部品を並べるときの間隔 (mm)
 const GAP: f64 = 20.0;
@@ -1202,6 +1209,7 @@ impl Doc {
                 let d = match l.kind {
                     LineKind::Outer => p.finish.outer,
                     LineKind::Hole => p.finish.hole,
+                    LineKind::Slit => 0.0,
                 };
                 offset_cached(&path, d, p.finish.round)
                     .into_iter()
@@ -1569,7 +1577,7 @@ impl Doc {
             .then(&Affine::scale(k, k));
         let mut px = vec![0u8; w as usize * h as usize * 4];
         let mut mask = px.clone();
-        Canvas { out: &mut px, w, h }.picture(pic, &m, None, false);
+        Canvas { out: &mut px, w, h }.picture(pic, &m, None, None);
         let mut c = Canvas {
             out: &mut mask,
             w,
@@ -1627,7 +1635,7 @@ impl Doc {
         Ok(id)
     }
 
-    /// 線を 1 本足す。`path` はシートの座標。内側にあれば穴として扱う。
+    /// 線を 1 本足す。`path` はシートの座標。閉じた線は、内側にあれば穴、閉じていない線は切り込み。
     pub fn add_line(&mut self, part: Id, path: &Path) -> Option<Id> {
         let id = self.new_id();
         let back = self.to_sheet(self.part(part)?).inverse()?;
@@ -1643,13 +1651,122 @@ impl Doc {
         });
         // 種類を決め直すのは足した線だけ。ほかの線の選び方は変えない
         let depth = depths(&lines).pop()?;
-        lines.last_mut()?.kind = if depth % 2 == 1 {
+        lines.last_mut()?.kind = if !path.closed {
+            LineKind::Slit
+        } else if depth % 2 == 1 {
             LineKind::Hole
         } else {
             LineKind::Outer
         };
         p.lines = Arc::new(lines);
         Some(id)
+    }
+
+    /// 切り込みをミシン目 (`cut` mm 切って `keep` mm 残す) に置き換える。新しい線の番号を返す。
+    /// 両端が切れるように、長さは割合を変えずに少し伸び縮みする。
+    pub fn perforate(
+        &mut self,
+        part: Id,
+        lines: &[Id],
+        cut: f64,
+        keep: f64,
+    ) -> Result<Vec<Id>, String> {
+        if !(cut > 0.0 && keep > 0.0) {
+            return Err("切る長さと残す長さは、0 より大きい値にしてください。".into());
+        }
+        let p = self.part(part).ok_or("部品がありません。")?;
+        let m = self.to_local(p);
+        let back = m.inverse().ok_or("部品の大きさが 0 です。")?;
+        let picked: Vec<&Line> = p.lines.iter().filter(|l| lines.contains(&l.id)).collect();
+        if picked.is_empty() || picked.iter().any(|l| l.path.closed) {
+            return Err("ミシン目にする、閉じていない線を選んでください。".into());
+        }
+        let mut made: Vec<Path> = Vec::new();
+        for l in picked {
+            let path = l.path.transform(&m, 1e-3);
+            let len = path.length();
+            let n = ((len + keep) / (cut + keep)).round();
+            if n < 2.0 {
+                return Err(format!(
+                    "線が短くて（{len:.1} mm）、ミシン目にできません。切る長さを短くしてください。"
+                ));
+            }
+            if made.len() as f64 + n > MAX_MADE as f64 {
+                return Err(TOO_MANY_LINES.into());
+            }
+            let k = len / (n * cut + (n - 1.0) * keep);
+            made.extend((0..n as usize).filter_map(|i| {
+                let from = i as f64 * (cut + keep) * k;
+                let dash = path.between(from, from + cut * k)?;
+                Some(dash.transform(&back, 1e-3))
+            }));
+        }
+        let new: Vec<Line> = made.into_iter().map(|path| self.slit(path)).collect();
+        let ids = new.iter().map(|l| l.id).collect();
+        let list = Arc::make_mut(&mut self.part_mut(part).expect("ある").lines);
+        list.retain(|l| !lines.contains(&l.id));
+        list.extend(new);
+        Ok(ids)
+    }
+
+    fn slit(&mut self, path: Path) -> Line {
+        Line {
+            id: self.new_id(),
+            path,
+            kind: LineKind::Slit,
+            on: true,
+            traced: false,
+            edited: false,
+        }
+    }
+
+    /// 選んだ線を、`step` (シートの上の mm) ずつずらして、元も入れて `count` 組にする。全部の線の番号を返す。
+    pub fn repeat_lines(
+        &mut self,
+        part: Id,
+        lines: &[Id],
+        step: Pt,
+        count: usize,
+    ) -> Result<Vec<Id>, String> {
+        if !(step.len() > 0.0) {
+            return Err("間隔は、0 より大きい値にしてください。".into());
+        }
+        if count < 2 {
+            return Err("本数は、元の線も入れて 2 以上にしてください。".into());
+        }
+        let p = self.part(part).ok_or("部品がありません。")?;
+        let m = self.to_sheet(p);
+        let back = m.inverse().ok_or("部品の大きさが 0 です。")?;
+        let picked: Vec<Line> = p
+            .lines
+            .iter()
+            .filter(|l| lines.contains(&l.id))
+            .cloned()
+            .collect();
+        if picked.is_empty() {
+            return Err("並べる線を選んでください。".into());
+        }
+        if picked.len().saturating_mul(count) > MAX_MADE {
+            return Err(TOO_MANY_LINES.into());
+        }
+        let mut ids: Vec<Id> = picked.iter().map(|l| l.id).collect();
+        let mut new = Vec::new();
+        for i in 1..count {
+            let by = m.then(&Affine::translate(step * i as f64)).then(&back);
+            for l in &picked {
+                let id = self.new_id();
+                ids.push(id);
+                new.push(Line {
+                    id,
+                    path: l.path.transform(&by, 1e-3),
+                    traced: false,
+                    edited: false,
+                    ..l.clone()
+                });
+            }
+        }
+        Arc::make_mut(&mut self.part_mut(part).expect("ある").lines).extend(new);
+        Ok(ids)
     }
 
     /// 線 1 本の幅と高さ (mm。部品を回す前の向き)。
@@ -1789,8 +1906,13 @@ fn nested(lines: &[Line]) -> Vec<bool> {
 
 /// 線ごとに、ほかの閉じた線の内側にあるか。
 pub fn inside_others(paths: &[Path]) -> Vec<bool> {
+    depths_of(paths).into_iter().map(|d| d > 0).collect()
+}
+
+/// 線ごとに、いくつの閉じた線に囲まれているか。
+pub fn depths_of<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<usize> {
     let lines: Vec<Line> = paths
-        .iter()
+        .into_iter()
         .map(|p| Line {
             id: 0,
             path: p.clone(),
@@ -1800,7 +1922,7 @@ pub fn inside_others(paths: &[Path]) -> Vec<bool> {
             edited: false,
         })
         .collect();
-    nested(&lines)
+    depths(&lines)
 }
 
 fn depths(lines: &[Line]) -> Vec<usize> {
@@ -2605,5 +2727,86 @@ pub mod tests {
         let before = d.part(p).unwrap().lines.clone();
         assert_eq!(d.trace_all(&parts, false), Err(TOO_MUCH.into()));
         assert_eq!(d.part(p).unwrap().lines, before);
+    }
+
+    fn plate() -> (Doc, Id) {
+        let mut d = Doc::default();
+        let r = Path::rect(Rect::new(pt(0.0, 0.0), pt(300.0, 200.0)));
+        let p = d.add_lines("板", vec![(r, true)], true).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn 開いた線を足すと切り込みになり_測る寸法は変わらない() {
+        let (mut d, p) = plate();
+        let l = Path::poly([pt(0.0, 50.0), pt(60.0, 50.0)], false);
+        let id = d.add_line(p, &l).unwrap();
+        let part = d.part(p).unwrap();
+        assert_eq!(part.line(id).unwrap().kind, LineKind::Slit);
+        let (w, h) = d.size(part).unwrap();
+        assert!((w - 300.0).abs() < 1e-9 && (h - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ミシン目は両端が切れて_決めた長さに近い() {
+        let (mut d, p) = plate();
+        // 回した部品でも、長さは mm で決まる
+        d.part_mut(p).unwrap().rot = 30.0;
+        let c = d.part(p).unwrap().pos;
+        let l = Path::poly([c, c + pt(100.0, 0.0)], false);
+        let id = d.add_line(p, &l).unwrap();
+        let new = d.perforate(p, &[id], 5.0, 2.0).unwrap();
+        let part = d.part(p).unwrap();
+        assert!(part.line(id).is_none());
+        // (100 + 2) / 7 = 14.6 なので 15 本
+        assert_eq!(new.len(), 15);
+        let m = d.to_sheet(part);
+        let at = |i: usize| part.line(new[i]).unwrap().path.transform(&m, 1e-3);
+        assert!(at(0).v[0].p.dist(c) < 1e-6);
+        assert!(at(14).v[1].p.dist(c + pt(100.0, 0.0)) < 1e-6);
+        let k = 100.0 / (15.0 * 5.0 + 14.0 * 2.0);
+        assert!((at(3).length() - 5.0 * k).abs() < 1e-6);
+        assert!((at(3).v[1].p.dist(at(4).v[0].p) - 2.0 * k).abs() < 1e-6);
+        assert!(
+            new.iter()
+                .all(|i| part.line(*i).unwrap().kind == LineKind::Slit)
+        );
+    }
+
+    #[test]
+    fn ミシン目にできない線は_何も変えずに断る() {
+        let (mut d, p) = plate();
+        let outer = d.part(p).unwrap().lines[0].id;
+        let short = Path::poly([pt(10.0, 50.0), pt(14.0, 50.0)], false);
+        let short = d.add_line(p, &short).unwrap();
+        let long = Path::poly([pt(0.0, 90.0), pt(300.0, 90.0)], false);
+        let long = d.add_line(p, &long).unwrap();
+        let before = d.part(p).unwrap().lines.clone();
+        assert!(d.perforate(p, &[outer], 5.0, 2.0).is_err());
+        assert!(d.perforate(p, &[long, short], 5.0, 2.0).is_err());
+        assert!(d.perforate(p, &[long], 0.0, 2.0).is_err());
+        assert!(d.perforate(p, &[long], 0.01, 0.01).is_err());
+        assert!(d.perforate(p, &[], 5.0, 2.0).is_err());
+        assert_eq!(before, d.part(p).unwrap().lines);
+    }
+
+    #[test]
+    fn 等間隔に並べると_シートの向きで_決めた間隔になる() {
+        let (mut d, p) = plate();
+        d.part_mut(p).unwrap().rot = 90.0;
+        let c = d.part(p).unwrap().pos;
+        let l = Path::poly([c, c + pt(0.0, 5.0)], false);
+        let id = d.add_line(p, &l).unwrap();
+        let all = d.repeat_lines(p, &[id], pt(10.0, 0.0), 4).unwrap();
+        assert_eq!((all.len(), all[0]), (4, id));
+        let part = d.part(p).unwrap();
+        let m = d.to_sheet(part);
+        for (i, id) in all.iter().enumerate() {
+            let q = m.apply(part.line(*id).unwrap().path.v[0].p);
+            assert!(q.dist(c + pt(10.0 * i as f64, 0.0)) < 1e-6);
+        }
+        assert!(d.repeat_lines(p, &[id], pt(10.0, 0.0), 1).is_err());
+        assert!(d.repeat_lines(p, &[id], pt(0.0, 0.0), 3).is_err());
+        assert!(d.repeat_lines(p, &[id], pt(1.0, 0.0), 100_000).is_err());
     }
 }

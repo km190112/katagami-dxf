@@ -1,6 +1,6 @@
 //! 作業ファイル・自動保存・設定。
 
-use crate::doc::{Doc, Image};
+use crate::doc::{Doc, Image, LineKind};
 use crate::pdf::guard;
 use crate::photo::{Lens, MAX_FILE, MAX_TOTAL_BYTES, MAX_TOTAL_PIXELS, TOO_MANY, open};
 use crate::print::Print;
@@ -11,7 +11,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const EXT: &str = "katagami";
-const FORMAT: u32 = 1;
+/// 読める形式の番号。2 で切り込みを足した
+const FORMAT: u32 = 2;
+
+/// 保存する形式の番号。前の版でも開けるように、新しい物を使っていなければ上げない。
+fn format_of(doc: &Doc) -> u32 {
+    let mut lines = doc.parts.iter().flat_map(|p| p.lines.iter());
+    if lines.any(|l| l.kind == LineKind::Slit) {
+        2
+    } else {
+        1
+    }
+}
 
 /// 材料ごとの実測補正。出力の長さに掛ける倍率。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,6 +119,8 @@ pub struct Settings {
     pub lock_ratio: bool,
     /// シートに寸法線を出すか
     pub show_dims: bool,
+    /// 明るい画面にするか。決めていなければ暗い画面
+    pub light: bool,
     pub materials: Vec<Material>,
     pub material: String,
     pub lenses: Vec<Lens>,
@@ -142,6 +155,7 @@ impl Default for Settings {
             label_height: 15.0,
             lock_ratio: true,
             show_dims: true,
+            light: false,
             materials: vec![],
             material: String::new(),
             lenses: vec![],
@@ -369,7 +383,7 @@ pub fn pack(doc: &Doc) -> Result<Vec<u8>, String> {
     zip.start_file("doc.json", opt(zip::CompressionMethod::Deflated))
         .map_err(|e| fail(&e))?;
     let head = Head {
-        format: FORMAT,
+        format: format_of(doc),
         doc: doc.clone(),
     };
     let text = serde_json::to_vec(&head).map_err(|e| fail(&e))?;
@@ -1009,5 +1023,19 @@ mod tests {
         s.pattern_dir = full.clone();
         s.tidy();
         assert_eq!(s.pattern_dir, full);
+    }
+
+    #[test]
+    fn 切り込みのある作業だけ_新しい形式で保存する() {
+        let mut d = Doc::default();
+        let r = crate::geom::Path::rect(crate::geom::Rect::new(pt(0.0, 0.0), pt(100.0, 100.0)));
+        let p = d.add_lines("板", vec![(r, true)], true).unwrap();
+        // 前の版でも開けるように、使っていなければ番号を上げない
+        assert_eq!(format_of(&d), 1);
+        let l = crate::geom::Path::poly([pt(0.0, 50.0), pt(60.0, 50.0)], false);
+        d.add_line(p, &l).unwrap();
+        assert_eq!(format_of(&d), 2);
+        let back = unpack(&pack(&d).unwrap()).unwrap();
+        assert_eq!(back.part(p).unwrap().lines, d.part(p).unwrap().lines);
     }
 }

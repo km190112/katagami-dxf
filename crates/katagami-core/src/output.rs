@@ -1,7 +1,7 @@
 //! 点検と DXF の出力。ここから先は、上が y の正の向き (DXF と同じ) で扱う。
 
 use crate::cut::{Pieces, Region, split};
-use crate::doc::{Doc, Id, LineKind, Part};
+use crate::doc::{Doc, Id, LineKind, Part, depths_of};
 use crate::dxf::{Layer, write};
 use crate::fit::{deviation, drop_short};
 use crate::geom::{Affine, Path, Pt, Rect, pt};
@@ -84,10 +84,10 @@ pub fn final_lines(doc: &Doc, p: &Part) -> Vec<(Layer, Path)> {
     doc.finished(p)
         .into_iter()
         .map(|c| {
-            let layer = if c.kind == LineKind::Hole {
-                Layer::Hole
-            } else {
-                Layer::Outer
+            let layer = match c.kind {
+                LineKind::Outer => Layer::Outer,
+                LineKind::Hole => Layer::Hole,
+                LineKind::Slit => Layer::Slit,
             };
             (layer, c.path.transform(&m, 0.01))
         })
@@ -134,7 +134,39 @@ pub fn pieces(
             _ => (Layer::Hole, path),
         }));
     }
-    Some(split(&region_of(&lines), s, range, scale))
+    let cut = split(&region_of(&lines), s, range, scale);
+    Some(cut.map(|mut r| {
+        for piece in &mut r.list {
+            // 切り込みは、片の材料の上にある所だけを入れる。重ねる所は、両方の片に入る
+            let body = region_of(&piece.lines);
+            let own = lines.iter().filter(|l| l.0 == Layer::Slit);
+            // つなぎ目で残った、機械が読み飛ばすほど短い切れ端は入れない
+            let own = own.flat_map(|l| {
+                let least = l.1.length().min(CRUMB);
+                let cut = body.clip_line(&l.1).into_iter();
+                cut.filter(move |c| c.length() >= least - 1e-6)
+            });
+            piece.lines.extend(own.map(|p| (Layer::Slit, p)));
+        }
+        r
+    }))
+}
+
+/// 切り込みを分けたときに、捨てる切れ端の長さ (mm)
+const CRUMB: f64 = 0.5;
+
+/// 切る順にする。外形を先に切ると材料が動くので、印、切り込み、内側の線、外側の線の順。
+fn in_order(shapes: &mut [(Layer, Path)]) {
+    let depth = depths_of(shapes.iter().map(|s| &s.1));
+    let mut list: Vec<_> = shapes.iter().cloned().zip(depth).collect();
+    list.sort_by_key(|((layer, _), depth)| match layer {
+        Layer::Mark | Layer::Label => (0, 0),
+        Layer::Slit => (1, 0),
+        _ => (2, usize::MAX - depth),
+    });
+    for (to, (from, _)) in shapes.iter_mut().zip(list) {
+        *to = from;
+    }
 }
 
 /// 名札の線 (上が y の正)。戻り値の 2 つめは、フォントに無い文字。
@@ -320,12 +352,16 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
         match pieces(doc, p, o.range, scale) {
             Some(Ok(r)) => {
                 // 片は閉じた形から作るので、閉じていない線は入らない
-                let open: Vec<&Path> = lines.iter().map(|l| &l.1).filter(|l| !l.closed).collect();
+                let open: Vec<&Path> = lines
+                    .iter()
+                    .filter(|l| l.0 != Layer::Slit && !l.1.closed)
+                    .map(|l| &l.1)
+                    .collect();
                 if let Some(first) = open.first() {
                     add(
                         Level::Warn,
                         format!(
-                            "「{}」の閉じていない線 {} 本は、分けた DXF には入りません。線を閉じるか、分割をやめてください。",
+                            "「{}」の閉じていない線 {} 本は、分けた DXF には入りません。線を閉じるか、切り込みにしてください。",
                             p.name,
                             open.len()
                         ),
@@ -458,6 +494,9 @@ pub fn prepare(doc: &Doc, o: &Options) -> Job {
             },
         );
     }
+    for s in &mut sheets {
+        in_order(&mut s.shapes);
+    }
     job.sheets = sheets;
     job.checks = checks;
     job
@@ -546,18 +585,19 @@ fn inspect(
     down: &dyn Fn(Pt) -> Pt,
     add: &mut dyn FnMut(Level, String, Option<Pt>),
 ) {
-    for (_, path) in lines.iter().filter(|l| !l.1.closed) {
+    for (_, path) in lines.iter().filter(|l| l.0 != Layer::Slit && !l.1.closed) {
         let (a, b) = (path.v[0].p, path.v[path.v.len() - 1].p);
         add(
             Level::Warn,
             format!(
-                "「{}」に閉じていない線があります（端と端の間 {:.2} mm）。",
+                "「{}」に閉じていない線があります（端と端の間 {:.2} mm）。切り込みなら、線を選んで「切り込みにする」を押してください。",
                 p.name,
                 a.dist(b)
             ),
             Some(down(a)),
         );
     }
+    inspect_slits(p, doc, lines, down, add);
     if let Some((at, same)) = crossing(lines) {
         let text = if same {
             "同じ場所を通る線が 2 本あります。2 度切りになるので、片方を外してください。"
@@ -608,7 +648,90 @@ fn inspect(
     }
 }
 
+/// 縁に付けたつもりの切り込みが、これより離れていれば知らせる (mm)
+const REACHED: f64 = 0.05;
+/// 縁の手前で止まっていても、わざとそうしたと考える距離 (mm)
+const ON_PURPOSE: f64 = 1.0;
+
+/// 切り込みが部品からはみ出していないか、縁に届いているか。
+fn inspect_slits(
+    p: &Part,
+    doc: &Doc,
+    lines: &[(Layer, Path)],
+    down: &dyn Fn(Pt) -> Pt,
+    add: &mut dyn FnMut(Level, String, Option<Pt>),
+) {
+    let slits: Vec<&Path> = lines
+        .iter()
+        .filter(|l| l.0 == Layer::Slit)
+        .map(|l| &l.1)
+        .collect();
+    let Some(first) = slits.first() else { return };
+    let region = region_of(lines);
+    if region.is_empty() {
+        let text = format!(
+            "「{}」は切り込みだけで、外形がありません。型紙に切り込みを入れるときは、型紙の線の上から書いてください。",
+            p.name
+        );
+        add(Level::Warn, text, Some(down(first.v[0].p)));
+        return;
+    }
+    // 同じ種類の問題は、いちばん大きい 1 か所だけを知らせる
+    let mut out: Option<(f64, Pt)> = None;
+    for s in &slits {
+        let inside: f64 = region.clip_line(s).iter().map(Path::length).sum();
+        let over = s.length() - inside;
+        if over > 0.1 && out.is_none_or(|o| over > o.0) {
+            let ends = [s.v[0].p, s.v[s.v.len() - 1].p];
+            let at = ends.into_iter().find(|e| !region.contains(*e));
+            out = Some((over, at.unwrap_or(s.v[0].p)));
+        }
+    }
+    if let Some((over, at)) = out {
+        let text = format!(
+            "「{}」の切り込みが、部品からはみ出しています（{over:.1} mm）。",
+            p.name
+        );
+        add(Level::Warn, text, Some(down(at)));
+    }
+    // 広げる前の線では縁に付いていた端も、広げると届かなくなる
+    let m = doc.to_local(p);
+    let to = p.placement().then(&flip(doc.sheet.1));
+    let used = |slit: bool| {
+        let on = p.lines.iter().filter(|l| l.on);
+        on.filter(move |l| {
+            if slit {
+                l.kind == LineKind::Slit
+            } else {
+                l.path.closed
+            }
+        })
+        .map(|l| l.path.transform(&m, 0.01))
+    };
+    let was: Vec<Path> = used(false).collect();
+    let edges = || lines.iter().filter(|l| l.1.closed).map(|l| &l.1);
+    let mut short: Option<(f64, Pt)> = None;
+    for s in used(true) {
+        for e in [s.v[0].p, s.v[s.v.len() - 1].p] {
+            let q = to.apply(e);
+            let gap = edges().map(|l| l.dist(q)).fold(f64::INFINITY, f64::min);
+            let meant = gap < ON_PURPOSE || was.iter().any(|l| l.dist(e) <= REACHED);
+            if gap > REACHED && meant && region.contains(q) && short.is_none_or(|o| gap > o.0) {
+                short = Some((gap, q));
+            }
+        }
+    }
+    if let Some((gap, at)) = short {
+        let text = format!(
+            "「{}」の切り込みの端が、部品の縁まで {gap:.2} mm 届いていません。",
+            p.name
+        );
+        add(Level::Warn, text, Some(down(at)));
+    }
+}
+
 /// 線が交わる場所を 1 つ探す。2 つめは、同じ場所を重なって通るとき true。
+/// 切り込みは、ほかの線と交わってもよい。
 fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
     struct S {
         a: Pt,
@@ -617,9 +740,10 @@ fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
         no: usize,
         count: usize,
         closed: bool,
+        slit: bool,
     }
     let mut all: Vec<S> = Vec::new();
-    for (line, (_, p)) in lines.iter().enumerate() {
+    for (line, (layer, p)) in lines.iter().enumerate() {
         let f = p.flatten(0.02);
         let n = f.len();
         let count = if p.closed { n } else { n - 1 };
@@ -630,6 +754,7 @@ fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
             no: i,
             count,
             closed: p.closed,
+            slit: *layer == Layer::Slit,
         }));
     }
     all.sort_by(|p, q| p.a.x.min(p.b.x).total_cmp(&q.a.x.min(q.b.x)));
@@ -664,6 +789,9 @@ fn crossing(lines: &[(Layer, Path)]) -> Option<(Pt, bool)> {
                         twin = twin.or(Some(s.a));
                     }
                 }
+                continue;
+            }
+            if s.slit || t.slit {
                 continue;
             }
             let (e, f) = ((t.a - s.a).cross(v) / d, (t.a - s.a).cross(u) / d);
@@ -1269,5 +1397,177 @@ mod tests {
             edited: false,
         });
         assert!(middle(&d).dist(pt(75.0, 120.0)) < 2.0, "{:?}", middle(&d));
+    }
+
+    /// 300 × 200 mm の板と、その上に書いた切り込み (下が y の正)。
+    fn slitted(slits: &[Path]) -> (Doc, u32) {
+        let mut d = Doc::default();
+        let p = d
+            .add_lines("板", vec![rect(0.0, 0.0, 300.0, 200.0)], true)
+            .unwrap();
+        for s in slits {
+            d.add_line(p, s).unwrap();
+        }
+        (d, p)
+    }
+    fn open(a: (f64, f64), b: (f64, f64)) -> Path {
+        Path::poly([pt(a.0, a.1), pt(b.0, b.1)], false)
+    }
+    fn slits(s: &Sheet) -> Vec<&Path> {
+        let on = s.shapes.iter().filter(|x| x.0 == Layer::Slit);
+        on.map(|x| &x.1).collect()
+    }
+
+    #[test]
+    fn 切り込みは専用のレイヤーに出て_縁から始まっても_交わっても知らせない() {
+        // 縁から始まる物、縁から縁まで通る物、互いに交わる物
+        let (d, _) = slitted(&[
+            open((0.0, 50.0), (60.0, 50.0)),
+            open((100.0, 0.0), (100.0, 200.0)),
+            open((80.0, 100.0), (120.0, 100.0)),
+        ]);
+        let j = prepare(&d, &opt());
+        assert_eq!(texts(&j), "");
+        assert_eq!(slits(&j.sheets[0]).len(), 3);
+        let text = write(&j.sheets[0].shapes);
+        assert!(text.contains("CUT_SLIT"));
+        let r = crate::dxf::read(text.as_bytes(), None).unwrap();
+        assert_eq!(r.layers.iter().filter(|l| *l == "CUT_SLIT").count(), 3);
+    }
+
+    #[test]
+    fn 部品からはみ出す切り込みと_縁に届かない切り込みは知らせる() {
+        let says = |a, b| texts(&prepare(&slitted(&[open(a, b)]).0, &opt()));
+        assert!(says((-5.0, 50.0), (60.0, 50.0)).contains("はみ出しています（5.0 mm）"));
+        assert!(says((0.4, 50.0), (60.0, 50.0)).contains("0.40 mm 届いていません"));
+        // 真ん中だけの切り込みは、縁に届かないのが正しい
+        assert_eq!(says((50.0, 50.0), (60.0, 50.0)), "");
+        // 穴の上を通る所は、切る物がない
+        let (mut d, p) = slitted(&[]);
+        d.add_line(p, &Path::circle(pt(150.0, 100.0), 20.0))
+            .unwrap();
+        d.add_line(p, &open((100.0, 100.0), (200.0, 100.0)))
+            .unwrap();
+        assert!(texts(&prepare(&d, &opt())).contains("はみ出しています（40.0 mm）"));
+    }
+
+    #[test]
+    fn 外形を広げて届かなくなった切り込みと_外形に重なる切り込みは知らせる() {
+        let (mut d, p) = slitted(&[open((0.0, 50.0), (60.0, 50.0))]);
+        d.part_mut(p).unwrap().finish.outer = 5.0;
+        assert!(texts(&prepare(&d, &opt())).contains("5.00 mm 届いていません"));
+        let (d, _) = slitted(&[open((0.0, 50.0), (0.0, 90.0))]);
+        assert!(texts(&prepare(&d, &opt())).contains("2 度切り"));
+    }
+
+    #[test]
+    fn 切り込みだけの部品は_外形がないと知らせて出す() {
+        let mut d = Doc::default();
+        let p = d
+            .add_lines("板", vec![rect(0.0, 0.0, 300.0, 200.0)], true)
+            .unwrap();
+        d.add_line(p, &open((10.0, 10.0), (50.0, 10.0))).unwrap();
+        let lines = Arc::make_mut(&mut d.part_mut(p).unwrap().lines);
+        lines.retain(|l| l.kind == LineKind::Slit);
+        let j = prepare(&d, &opt());
+        assert!(!j.blocked());
+        assert!(texts(&j).contains("外形がありません"), "{}", texts(&j));
+        assert_eq!(slits(&j.sheets[0]).len(), 1);
+    }
+
+    #[test]
+    fn 分割すると_切り込みはつなぎ目で切れて_各片に入る() {
+        // 弧の切り込みも、弧のまま分かれる
+        let arc = Path {
+            v: vec![
+                crate::geom::Vertex {
+                    p: pt(100.0, 150.0),
+                    bulge: 0.3,
+                },
+                crate::geom::Vertex {
+                    p: pt(200.0, 150.0),
+                    bulge: 0.0,
+                },
+            ],
+            closed: false,
+        };
+        let whole = arc.length();
+        let (mut d, p) = slitted(&[open((50.0, 50.0), (250.0, 50.0)), arc]);
+        d.part_mut(p).unwrap().split = Some(Split {
+            x: vec![Joint {
+                at: 150.0,
+                overlap: 10.0,
+                marks: vec![],
+            }],
+            y: vec![],
+            paper: (1000.0, 1000.0),
+            mark_len: 5.0,
+            mark_count: 2,
+            mark_inset: 20.0,
+        });
+        let j = prepare(&d, &opt());
+        assert_eq!(texts(&j), "");
+        assert_eq!(j.sheets.len(), 2);
+        let mut curved = 0.0;
+        for s in &j.sheets {
+            let list = slits(s);
+            assert_eq!(list.len(), 2);
+            let straight = list.iter().find(|p| p.v[0].bulge == 0.0).unwrap();
+            // 重ねる 10 mm は、両方の片に入る
+            assert!((straight.length() - 105.0).abs() < 1e-3);
+            curved += list.iter().find(|p| p.v[0].bulge != 0.0).unwrap().length();
+        }
+        assert!(
+            curved > whole + 10.0 - 0.01 && curved < whole + 10.2,
+            "{curved} {whole}"
+        );
+    }
+
+    #[test]
+    fn 内側から順に出す() {
+        // 書いた順は、外形、穴、穴の中の島、切り込み
+        let (mut d, p) = slitted(&[]);
+        d.add_line(p, &Path::circle(pt(150.0, 100.0), 50.0))
+            .unwrap();
+        d.add_line(p, &Path::circle(pt(150.0, 100.0), 20.0))
+            .unwrap();
+        d.add_line(p, &open((10.0, 10.0), (50.0, 10.0))).unwrap();
+        let j = prepare(&d, &opt());
+        let sizes: Vec<(Layer, f64)> = j.sheets[0]
+            .shapes
+            .iter()
+            .map(|(l, p)| (*l, p.bounds().unwrap().w().round()))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (Layer::Slit, 40.0),
+                (Layer::Outer, 40.0),
+                (Layer::Hole, 100.0),
+                (Layer::Outer, 300.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn ミシン目を分割しても_短い切れ端は残らない() {
+        let (mut d, p) = slitted(&[open((0.0, 50.0), (300.0, 50.0))]);
+        let id = d.part(p).unwrap().lines[1].id;
+        d.perforate(p, &[id], 5.0, 2.0).unwrap();
+        for at in 0..14 {
+            d.part_mut(p).unwrap().split = Some(Split {
+                x: vec![Joint {
+                    at: 150.0 + at as f64 * 0.5,
+                    overlap: 10.0,
+                    marks: vec![],
+                }],
+                y: vec![],
+                paper: (1000.0, 1000.0),
+                mark_len: 5.0,
+                mark_count: 2,
+                mark_inset: 20.0,
+            });
+            assert_eq!(texts(&prepare(&d, &opt())), "", "{at}");
+        }
     }
 }

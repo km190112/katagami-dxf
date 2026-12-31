@@ -12,6 +12,8 @@ pub enum Layer {
     Outer,
     /// 内側の穴
     Hole,
+    /// 切り込み (閉じていない線)
+    Slit,
     /// つなぎ目を含む、分割した片の輪郭
     Joint,
     /// 合わせ印
@@ -21,9 +23,10 @@ pub enum Layer {
 }
 
 impl Layer {
-    pub const ALL: [Layer; 5] = [
+    pub const ALL: [Layer; 6] = [
         Layer::Outer,
         Layer::Hole,
+        Layer::Slit,
         Layer::Joint,
         Layer::Mark,
         Layer::Label,
@@ -33,6 +36,7 @@ impl Layer {
         match self {
             Layer::Outer => "CUT_OUTER",
             Layer::Hole => "CUT_HOLE",
+            Layer::Slit => "CUT_SLIT",
             Layer::Joint => "CUT_JOINT",
             Layer::Mark => "MARK",
             Layer::Label => "LABEL",
@@ -42,6 +46,7 @@ impl Layer {
         match self {
             Layer::Outer => 1,
             Layer::Hole => 5,
+            Layer::Slit => 4,
             Layer::Joint => 6,
             Layer::Mark => 3,
             Layer::Label => 8,

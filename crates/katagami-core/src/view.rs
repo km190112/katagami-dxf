@@ -126,8 +126,8 @@ impl Canvas<'_> {
         PixmapMut::from_bytes(self.out, self.w, self.h)
     }
 
-    /// `m` は画像の画素から画面への変換。`crop` は画面の座標の多角形。`dim` で薄く見せる。
-    pub fn picture(&mut self, pic: &Picture, m: &Affine, crop: Option<&[Pt]>, dim: bool) {
+    /// `m` は画像の画素から画面への変換。`crop` は画面の座標の多角形。`fade` があれば、その明るさに近づけて薄く見せる。
+    pub fn picture(&mut self, pic: &Picture, m: &Affine, crop: Option<&[Pt]>, fade: Option<u8>) {
         let Some(inv) = m.inverse() else { return };
         let corners = pic.bounds().corners().map(|c| m.apply(c));
         let Some(area) = Rect::of(crop.map_or(corners.to_vec(), |c| c.to_vec())) else {
@@ -177,10 +177,9 @@ impl Canvas<'_> {
                         continue;
                     }
                     let c = texel(px, lw, lh, u, v, blend);
-                    *d = if dim {
-                        c.map(|v| ((v as u32 + 235 * 2) / 3) as u8)
-                    } else {
-                        c
+                    *d = match fade {
+                        Some(to) => c.map(|v| ((v as u32 + to as u32 * 2) / 3) as u8),
+                        None => c,
                     };
                     d[3] = 255;
                 }
@@ -313,12 +312,12 @@ impl Canvas<'_> {
         self.shape(&rings, c);
     }
 
-    /// 白い下地の付いた小さな文字。`at` は左上。
-    pub fn text(&mut self, font: &Font, s: &str, at: Pt, size: f64, c: Rgba) {
+    /// 下地の付いた小さな文字。`at` は左上。色は文字、下地の順。
+    pub fn text(&mut self, font: &Font, s: &str, at: Pt, size: f64, (c, back): (Rgba, Rgba)) {
         let (paths, w, _) = font.outline(s, size);
         self.polygon(
             &Rect::new(at, at + pt(w + 8.0, size * 1.35)).corners(),
-            [255, 255, 255, 225],
+            back,
         );
         let m = Affine {
             a: 1.0,
@@ -426,7 +425,7 @@ mod tests {
         ] {
             let p = half(w, h);
             let m = Affine::scale(k, k).then(&Affine::translate(pt(20.0, 10.0)));
-            let at = draw(200, 120, |c| c.picture(&p, &m, None, false));
+            let at = draw(200, 120, |c| c.picture(&p, &m, None, None));
             assert_eq!(
                 (at(22, 12)[0], at(68, 50)[0], at(72, 50)[0], at(118, 88)[0]),
                 (0, 0, 255, 255),
@@ -437,7 +436,7 @@ mod tests {
             let r = Affine::scale(k, k)
                 .then(&Affine::rotate(std::f64::consts::FRAC_PI_2))
                 .then(&Affine::translate(pt(100.0, 10.0)));
-            let at = draw(200, 120, |c| c.picture(&p, &r, None, false));
+            let at = draw(200, 120, |c| c.picture(&p, &r, None, None));
             assert_eq!((at(60, 57)[0], at(60, 63)[0]), (0, 255), "{k}");
         }
     }
@@ -447,7 +446,7 @@ mod tests {
         let p = half(100, 100);
         let tri = [pt(0.0, 0.0), pt(100.0, 0.0), pt(0.0, 100.0)];
         let at = draw(100, 100, |c| {
-            c.picture(&p, &Affine::IDENTITY, Some(&tri), false)
+            c.picture(&p, &Affine::IDENTITY, Some(&tri), None)
         });
         assert_eq!((at(10, 10)[0], at(80, 10)[0], at(80, 80)[0]), (0, 255, 9));
     }
@@ -468,7 +467,7 @@ mod tests {
         for zoom in [0.95, 0.7, 0.51, 0.3] {
             let sw = (w as f64 * zoom) as u32;
             let at = draw(sw, 10, |c| {
-                c.picture(&pic, &Affine::scale(zoom, zoom), None, false)
+                c.picture(&pic, &Affine::scale(zoom, zoom), None, None)
             });
             for line in (5..w - 37).step_by(37) {
                 let c = ((line as f64 + 0.5) * zoom) as u32;
@@ -500,7 +499,13 @@ mod tests {
     fn 文字と塗りが_画面の中に出る() {
         let f = Font::system().unwrap();
         let at = draw(200, 60, |c| {
-            c.text(&f, "個別 12.5 mm", pt(10.0, 10.0), 20.0, [0, 0, 0, 255])
+            c.text(
+                &f,
+                "個別 12.5 mm",
+                pt(10.0, 10.0),
+                20.0,
+                ([0, 0, 0, 255], [255, 255, 255, 225]),
+            )
         });
         let dark = (0..200)
             .flat_map(|x| (0..60).map(move |y| (x, y)))

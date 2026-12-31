@@ -264,6 +264,13 @@ fn hint(e: &Editor) -> String {
         Tool::Points => "点をドラッグで動かす。何もない所から囲むと、まとめて選べる",
         Tool::AddPoint => "線の上をクリックすると点が増える。そのままドラッグで動かせる",
         Tool::Rect | Tool::Circle => "ドラッグで書く。Shift で縦横を同じにする",
+        Tool::Line if e.draft.is_empty() => {
+            "始点をクリックし、終点をクリックする。ドラッグでも書ける。端は近くの線に吸い付く"
+        }
+        Tool::Line => "終点をクリックする。Shift で水平・垂直・45 度",
+        Tool::Arc if e.draft.is_empty() => "円弧の始点をクリックする。端は近くの線に吸い付く",
+        Tool::Arc if e.draft.len() == 1 => "円弧の終点をクリックする。Shift で水平・垂直・45 度",
+        Tool::Arc => "円弧が通る所をクリックする",
         Tool::Poly => "角を順にクリックし、最後にダブルクリックか Enter",
         Tool::Polyline => "点を順にクリックし、最後にダブルクリックか Enter",
         Tool::Measure if e.measure.len() < 2 && e.step == Step::Shape => {
@@ -440,6 +447,7 @@ pub fn state(e: &mut Editor) -> State {
         hint: hint(e).into(),
         lock: e.set.lock_ratio,
         dims: e.set.show_dims,
+        light: e.set.light,
         mask: e.recog.as_ref().is_some_and(|r| r.mask),
         only_selected: e.only_selected,
         square_index: e.square as i32,
@@ -486,6 +494,13 @@ pub fn state(e: &mut Editor) -> State {
         (Field::ShapeW, &mut s.shape_w),
         (Field::ShapeH, &mut s.shape_h),
         (Field::ShapeD, &mut s.shape_d),
+        (Field::LineLen, &mut s.line_len),
+        (Field::LineAngle, &mut s.line_angle),
+        (Field::DashCut, &mut s.dash_cut),
+        (Field::DashKeep, &mut s.dash_keep),
+        (Field::RepeatGap, &mut s.repeat_gap),
+        (Field::RepeatCount, &mut s.repeat_count),
+        (Field::RepeatAngle, &mut s.repeat_angle),
         (Field::Cols, &mut s.cols),
         (Field::Rows, &mut s.rows),
         (Field::MaterialName, &mut s.material_name),
@@ -649,6 +664,9 @@ pub fn state(e: &mut Editor) -> State {
         s.line_count = e.lines.len() as i32;
         s.point_count = e.points.len() as i32;
         s.line_total = p.lines.len() as i32;
+        let picked: Vec<_> = e.lines.iter().filter_map(|l| p.line(*l)).collect();
+        s.line_open = !picked.is_empty() && picked.iter().all(|l| !l.path.closed);
+        s.line_slit = s.line_open && picked.iter().all(|l| l.kind == LineKind::Slit);
         if let [l] = e.lines[..]
             && let Some(line) = p.line(l)
         {
@@ -656,20 +674,23 @@ pub fn state(e: &mut Editor) -> State {
                 s.line_w = show(w).into();
                 s.line_h = show(h).into();
             }
-            let kind = if line.kind == LineKind::Hole {
-                "穴"
-            } else {
-                "外形"
+            let kind = match line.kind {
+                LineKind::Outer => "外形",
+                LineKind::Hole => "穴",
+                LineKind::Slit => "切り込み",
             };
             let used = if line.on {
                 "カット線"
             } else {
                 "使わない線"
             };
-            let shut = if line.path.closed {
-                ""
+            let shut = if line.kind == LineKind::Slit {
+                let long = line.path.transform(&d.to_local(p), 1e-3).length();
+                format!("・長さ {} mm", show(long))
+            } else if line.path.closed {
+                String::new()
             } else {
-                "・閉じていない"
+                "・閉じていない".into()
             };
             s.line_info = format!("{kind}・{used}{shut}・点 {} 個", line.path.v.len()).into();
         } else if e.lines.len() > 1 {

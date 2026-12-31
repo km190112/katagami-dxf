@@ -4097,3 +4097,260 @@ fn 寸法を決める案内は_道具や手順を変えると消え_戻すとや
     e.go(Step::Shape);
     assert_eq!(e.measure_stage(), 0);
 }
+
+/// 300 × 200 mm の板。左上が (100, 100)。
+fn board() -> (Editor, Id) {
+    let mut e = editor();
+    e.go(Step::Shape);
+    e.pick(Tool::Rect);
+    drag(&mut e, pt(100.0, 100.0), pt(400.0, 300.0));
+    let id = e.parts[0];
+    (e, id)
+}
+/// 選んでいる 1 本の線 (シートの座標)。
+fn picked(e: &Editor) -> Path {
+    let p = e.part().unwrap();
+    assert_eq!(e.lines.len(), 1, "{}", e.message);
+    let l = p.line(e.lines[0]).unwrap();
+    assert_eq!(l.kind, LineKind::Slit);
+    assert!(l.on && !l.path.closed);
+    l.path.transform(&e.doc.to_sheet(p), 1e-3)
+}
+
+#[test]
+fn 直線は_2_回のクリックでもドラッグでも書けて_板の切り込みになる() {
+    let (mut e, id) = board();
+    e.pick(Tool::Line);
+    click(&mut e, pt(200.0, 200.0));
+    assert_eq!(e.draft.len(), 1);
+    click(&mut e, pt(260.0, 200.0));
+    assert_eq!(e.parts, [id]);
+    let l = picked(&e);
+    same_place(l.v[0].p, pt(200.0, 200.0));
+    same_place(l.v[1].p, pt(260.0, 200.0));
+    e.pick(Tool::Line);
+    drag(&mut e, pt(200.0, 240.0), pt(260.0, 250.0));
+    same_place(picked(&e).v[1].p, pt(260.0, 250.0));
+    assert_eq!(e.doc.parts.len(), 1);
+    e.run(Cmd::Undo, 0);
+    e.run(Cmd::Undo, 0);
+    assert_eq!(e.doc.part(id).unwrap().lines.len(), 1);
+}
+
+#[test]
+fn 切り込みの端は縁に吸い付き_外から書き始めても板に入る() {
+    let (mut e, id) = board();
+    let near = 5.0 / e.view().zoom;
+    e.pick(Tool::Line);
+    // 縁の少し外から
+    click(&mut e, pt(100.0 - near, 200.0));
+    click(&mut e, pt(180.0, 200.0));
+    assert_eq!(e.parts, [id]);
+    same_place(picked(&e).v[0].p, pt(100.0, 200.0));
+    // 角は、辺より先に吸い付く
+    e.pick(Tool::Line);
+    click(&mut e, pt(100.0 + near * 0.6, 100.0 + near * 0.5));
+    click(&mut e, pt(200.0, 170.0));
+    same_place(picked(&e).v[0].p, pt(100.0, 100.0));
+    e.go(Step::Output);
+    let j = e.job();
+    assert!(j.issues.is_empty(), "{:?}", j.issues);
+}
+
+#[test]
+fn 広げた外形では_広げた後の縁に吸い付く() {
+    let (mut e, id) = board();
+    e.select(id, false);
+    e.set(Field::Outer, 0, "5");
+    e.pick(Tool::Line);
+    click(&mut e, pt(95.0, 200.0));
+    click(&mut e, pt(180.0, 200.0));
+    same_place(picked(&e).v[0].p, pt(95.0, 200.0));
+    e.go(Step::Output);
+    assert!(e.job().issues.is_empty(), "{:?}", e.job().issues);
+}
+
+#[test]
+fn 円弧は_3_つ目の点を通る() {
+    for third in [pt(250.0, 170.0), pt(250.0, 260.0), pt(180.0, 230.0)] {
+        let (mut e, _) = board();
+        e.pick(Tool::Arc);
+        click(&mut e, pt(200.0, 200.0));
+        click(&mut e, pt(300.0, 200.0));
+        click(&mut e, third);
+        let l = picked(&e);
+        assert_eq!(l.v.len(), 2);
+        same_place(l.v[0].p, pt(200.0, 200.0));
+        same_place(l.v[1].p, pt(300.0, 200.0));
+        assert!(l.v[0].bulge != 0.0 && l.dist(third) < 1e-6, "{l:?}");
+    }
+    // 一直線に並んだら、直線
+    let (mut e, _) = board();
+    e.pick(Tool::Arc);
+    drag(&mut e, pt(200.0, 200.0), pt(300.0, 200.0));
+    assert_eq!(e.draft.len(), 2);
+    click(&mut e, pt(250.0, 200.0));
+    assert!((picked(&e).length() - 100.0).abs() < 1e-6);
+}
+
+#[test]
+fn 書きかけの直線は_同じ所の二度押しでは終わらず_やめられる() {
+    let (mut e, id) = board();
+    e.pick(Tool::Line);
+    double(&mut e, pt(200.0, 200.0));
+    assert_eq!(e.draft.len(), 1, "{}", e.message);
+    e.run(Cmd::Cancel, 0);
+    assert!(e.draft.is_empty() && e.tool == Tool::Line);
+    assert_eq!(e.doc.part(id).unwrap().lines.len(), 1);
+}
+
+#[test]
+fn shift_で水平にそろえて書ける() {
+    let (mut e, _) = board();
+    e.pick(Tool::Line);
+    click(&mut e, pt(200.0, 200.0));
+    let q = e.view().to_screen(pt(260.0, 206.0));
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    e.down(q, Button::Left, shift);
+    e.up(q);
+    same_place(picked(&e).v[1].p, pt(260.0, 200.0));
+}
+
+#[test]
+fn 直線は長さと角度でも置ける() {
+    let (mut e, id) = board();
+    e.select(id, false);
+    e.set(Field::LineLen, 0, "4cm");
+    e.set(Field::LineAngle, 0, "90");
+    e.run(Cmd::PutLine, 0);
+    let l = picked(&e);
+    // 90 度は上向き。板の真ん中に置く
+    same_place(l.v[0].p, pt(250.0, 220.0));
+    same_place(l.v[1].p, pt(250.0, 180.0));
+    // 部品を選んでいなければ、新しい部品になる
+    e.go(Step::Arrange);
+    e.parts.clear();
+    e.run(Cmd::PutLine, 0);
+    assert_eq!(e.doc.parts.len(), 2);
+}
+
+#[test]
+fn 切り込みを等間隔に並べ_ミシン目にできる() {
+    let (mut e, _) = board();
+    e.pick(Tool::Line);
+    drag(&mut e, pt(150.0, 200.0), pt(150.0, 260.0));
+    e.set(Field::RepeatGap, 0, "20");
+    e.set(Field::RepeatCount, 0, "5");
+    e.set(Field::RepeatAngle, 0, "0");
+    e.run(Cmd::Repeat, 0);
+    assert_eq!(e.lines.len(), 5, "{}", e.message);
+    let p = e.part().unwrap();
+    let last = p.line(e.lines[4]).unwrap().path.bounds().unwrap();
+    same_place(e.doc.to_sheet(p).apply(last.min), pt(230.0, 200.0));
+    e.set(Field::DashCut, 0, "5");
+    e.set(Field::DashKeep, 0, "2");
+    e.run(Cmd::Perforate, 0);
+    // 60 mm は (60 + 2) / 7 = 8.9 なので 9 本ずつ
+    assert_eq!(e.lines.len(), 45, "{}", e.message);
+    e.go(Step::Output);
+    assert!(e.job().issues.is_empty(), "{:?}", e.job().issues);
+    // 出力の画面では変えられない
+    let before = json(&e);
+    e.run(Cmd::Perforate, 0);
+    e.run(Cmd::Repeat, 0);
+    e.run(Cmd::PutLine, 0);
+    assert_eq!(json(&e), before);
+    e.go(Step::Shape);
+    // 外形はミシン目にしない
+    let outer = e.part().unwrap().lines[0].id;
+    e.lines = vec![outer];
+    e.run(Cmd::Perforate, 0);
+    assert!(e.alert && json(&e) == before);
+}
+
+#[test]
+fn 閉じていない線は_切り込みに変えられる() {
+    let (mut e, id) = board();
+    let l = Path::poly([pt(200.0, 200.0), pt(260.0, 200.0)], false);
+    let line = e.doc.add_line(id, &l).unwrap();
+    // 前の版で書いた折れ線は、外形のまま残っている
+    let lines = Arc::make_mut(&mut e.doc.part_mut(id).unwrap().lines);
+    lines[1].kind = LineKind::Outer;
+    e.stale();
+    e.go(Step::Output);
+    assert!(
+        e.job()
+            .issues
+            .iter()
+            .any(|i| i.text.contains("閉じていない線"))
+    );
+    e.go(Step::Shape);
+    e.select(id, false);
+    e.lines = vec![line];
+    let s = crate::state::state(&mut e);
+    assert!(s.line_open && !s.line_slit);
+    e.run(Cmd::LineKind, 0);
+    let s = crate::state::state(&mut e);
+    assert!(
+        s.line_slit && s.line_info.contains("切り込み"),
+        "{}",
+        s.line_info
+    );
+    e.go(Step::Output);
+    assert!(e.job().issues.is_empty());
+}
+
+#[test]
+fn 書き出した_dxf_を読むと_切り込みのまま戻る() {
+    let (mut e, _) = board();
+    e.pick(Tool::Line);
+    drag(&mut e, pt(150.0, 200.0), pt(250.0, 200.0));
+    e.go(Step::Output);
+    let text = dxf::write(&e.job().sheets[0].shapes);
+    let mut e = editor();
+    e.import_dxf("戻す.dxf", text.into_bytes(), None).unwrap();
+    let lines = &e.part().unwrap().lines;
+    let slit: Vec<_> = lines.iter().filter(|l| l.kind == LineKind::Slit).collect();
+    assert!(slit.len() == 1 && slit[0].on);
+}
+
+#[test]
+fn 初めはダークで_ライトに変えると覚える() {
+    let mut e = editor();
+    assert!(!crate::state::state(&mut e).light);
+    // 前の版の設定ファイルには、色の値がない
+    let mut old = serde_json::to_value(&e.set).unwrap();
+    old.as_object_mut().unwrap().remove("light");
+    assert!(!serde_json::from_value::<Settings>(old).unwrap().light);
+    e.run(Cmd::Theme, 1);
+    assert!(e.set_dirty && crate::state::state(&mut e).light);
+    let text = serde_json::to_string(&e.set).unwrap();
+    assert!(serde_json::from_str::<Settings>(&text).unwrap().light);
+    e.run(Cmd::Theme, 0);
+    assert!(!crate::state::state(&mut e).light);
+}
+
+#[test]
+fn 作業シートの色は_ダークとライトで変わり_紙の画面は白いまま() {
+    let (mut e, _) = board();
+    let (w, h) = e.size;
+    let at = |e: &mut Editor, q: Pt| {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        crate::draw::draw(e, &mut buf, w, h, 1.0);
+        let p = e.view().to_screen(q);
+        let i = (p.y as usize * w as usize + p.x as usize) * 4;
+        buf[i] as u32 + buf[i + 1] as u32 + buf[i + 2] as u32
+    };
+    // 目盛りと部品に掛からない所
+    let q = pt(433.0, 343.0);
+    assert!(at(&mut e, q) < 200);
+    e.run(Cmd::Theme, 1);
+    assert!(at(&mut e, q) > 700);
+    e.run(Cmd::Theme, 0);
+    e.go(Step::Output);
+    e.run(Cmd::OutPdf, 0);
+    assert!(at(&mut e, q) > 650);
+}

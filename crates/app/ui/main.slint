@@ -13,7 +13,7 @@ component StepTab inherits Rectangle {
     property <bool> on: App.s.step == root.step;
     height: 40px;
     min-width: t.preferred-width + 48px;
-    background: root.on ? Look.pale : touch.has-hover ? #eef1f5 : transparent;
+    background: root.on ? Look.pale : touch.has-hover ? Look.hover : transparent;
     border-radius: 6px;
     accessible-role: tab;
     accessible-label: root.text;
@@ -26,7 +26,7 @@ component StepTab inherits Rectangle {
                 width: 22px;
                 height: 22px;
                 border-radius: 11px;
-                background: root.on ? Look.main : #c3cad5;
+                background: root.on ? Look.main : Look.quiet;
                 Text { text: root.no; color: white; font-size: 12px; font-weight: 700; }
             }
         }
@@ -73,7 +73,10 @@ export component MainWindow inherits Window {
 
     public function focus-canvas() { keys.focus(); }
 
-    init => { Palette.color-scheme = ColorScheme.light; }
+    // 欄や一覧などの標準の部品の色も、同じ側にそろえる
+    property <bool> light: App.s.light;
+    changed light => { Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
+    init => { Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
     forward-focus: keys;
 
     keys := FocusScope {
@@ -174,7 +177,7 @@ export component MainWindow inherits Window {
                 canvas := Rectangle {
                     horizontal-stretch: 1;
                     clip: true;
-                    background: #e2e6ec;
+                    background: Look.desk;
                     changed width => { App.resized(self.width, self.height); }
                     changed height => { App.resized(self.width, self.height); }
                     // 拡大率の違うディスプレイへ移ると、幅と高さは同じまま画素の数だけが変わる

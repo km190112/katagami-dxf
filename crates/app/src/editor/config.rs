@@ -52,7 +52,7 @@ impl Editor {
 
     fn open_tab(&mut self, tab: usize) {
         self.dialog = Dialog::Settings;
-        self.set_tab = tab.min(3);
+        self.set_tab = tab.min(4);
         if self.set_tab == 3 {
             self.read_patterns();
         }

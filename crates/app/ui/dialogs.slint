@@ -45,7 +45,7 @@ component PdfDialog inherits Card {
             }
         }
         Rectangle {
-            background: #e2e6ec;
+            background: Look.desk;
             Image { width: parent.width - 12px; height: parent.height - 12px; source: App.page; image-fit: contain; }
         }
     }
@@ -95,7 +95,7 @@ component LensDialog inherits Card {
         Entry { horizontal-stretch: 1; number: false; value: App.s.lens-name; field: Field.lens-name; hint: "例: スマホ 1 倍"; }
     }
     Do { text: "格子の写真を選んで計算する…"; primary: true; cmd: Cmd.lens-photos; enabled: App.s.busy == ""; }
-    if App.s.busy != "": Text { text: App.s.busy; color: Look.main; }
+    if App.s.busy != "": Text { text: App.s.busy; color: Look.link; }
     if App.s.lens-result != "": Text { text: App.s.lens-result; wrap: word-wrap; }
     if App.saved-lenses.length > 0: Text { text: "保存した設定"; font-weight: 600; }
     for l[n] in App.saved-lenses: HorizontalLayout {
@@ -142,7 +142,7 @@ component SettingsDialog inherits Card {
             width: 170px;
             spacing: 6px;
             alignment: start;
-            for name[i] in ["カット範囲", "作業シート", "出力の初期値", "パターンの保存先"]: Do {
+            for name[i] in ["カット範囲", "作業シート", "出力の初期値", "パターンの保存先", "画面の色"]: Do {
                 text: name;
                 primary: App.s.settings-tab == i;
                 cmd: Cmd.settings-tab;
@@ -194,6 +194,15 @@ component SettingsDialog inherits Card {
                     Text { text: "PDF"; font-weight: 700; color: Look.ink; }
                     Text { text: App.s.pdf-default; wrap: word-wrap; font-size: 12px; color: Look.ink; }
                     Do { text: "今の作業の PDF の設定を初期値にする"; cmd: Cmd.keep-pdf; }
+                }
+                if App.s.settings-tab == 4: VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Do { text: "ダーク（暗い画面）"; primary: !App.s.light; cmd: Cmd.theme; n: 0; }
+                        Do { text: "ライト（明るい画面）"; primary: App.s.light; cmd: Cmd.theme; n: 1; }
+                    }
+                    Note { text: "すぐに変わり、次に開いたときも同じ色で始まります。紙に印刷する画面のシートは、刷り上がりが分かるように、どちらでも白で出します。"; }
                 }
                 if App.s.settings-tab == 3: VerticalLayout {
                     spacing: 8px;

@@ -2,16 +2,30 @@
 import { LineEdit, ComboBox } from "std-widgets.slint";
 import { App, Cmd, Field, Item, Step, Tool, PatternRow } from "types.slint";
 
+// 色。明るい画面と暗い画面の 2 組。シートの中の色は draw.rs にある
 export global Look {
-    out property <color> ink: #1f2733;
-    out property <color> soft: #5b6675;
-    out property <color> line: #d5dae2;
-    out property <color> panel: #f7f8fa;
-    out property <color> card: #ffffff;
-    out property <color> main: #1d5fd1;
-    out property <color> pale: #e4edfc;
-    out property <color> bad: #c62828;
-    out property <color> good: #1e7d45;
+    property <bool> light: App.s.light;
+    out property <color> ink: root.light ? #1f2733 : #e6eaf0;
+    out property <color> soft: root.light ? #5b6675 : #a7b1bf;
+    out property <color> line: root.light ? #d5dae2 : #3d4654;
+    out property <color> panel: root.light ? #f7f8fa : #191d23;
+    out property <color> card: root.light ? #ffffff : #22272f;
+    out property <color> main: root.light ? #1d5fd1 : #3a72d8;
+    out property <color> pale: root.light ? #e4edfc : #2b3d60;
+    out property <color> bad: root.light ? #c62828 : #ff8a80;
+    out property <color> good: root.light ? #1e7d45 : #6fd08c;
+    out property <color> hover: root.light ? #eef1f5 : #2d343f;
+    out property <color> press: root.light ? #d3e0f8 : #38507d;
+    out property <color> main-hover: root.light ? #2f6fe0 : #4a82e6;
+    out property <color> main-press: root.light ? #164ba6 : #2c5cb5;
+    out property <color> box: root.light ? #98a2b0 : #75808f;
+    out property <color> quiet: root.light ? #c3cad5 : #4b5563;
+    out property <color> desk: root.light ? #e2e6ec : #14171c;
+    out property <color> link: root.light ? #1d5fd1 : #8ab4ff;
+    out property <color> warn: root.light ? #a85b00 : #ffb74d;
+    out property <color> warn-line: root.light ? #e0a040 : #b07a2a;
+    out property <color> dim: root.light ? #5a6470 : #a7b1bf;
+    out property <color> cut: root.light ? #d62828 : #ff5c5c;
 }
 
 export component Note inherits Text {
@@ -116,8 +130,8 @@ export component Do inherits Rectangle {
     border-width: root.primary ? 0px : 1px;
     border-color: focus.has-focus ? Look.main : Look.line;
     opacity: root.enabled ? 1 : 0.45;
-    background: root.primary ? (touch.pressed ? #164ba6 : touch.has-hover ? #2f6fe0 : Look.main)
-        : touch.pressed ? #d3e0f8 : touch.has-hover ? Look.pale : Look.card;
+    background: root.primary ? (touch.pressed ? Look.main-press : touch.has-hover ? Look.main-hover : Look.main)
+        : touch.pressed ? Look.press : touch.has-hover ? Look.pale : Look.card;
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
@@ -205,7 +219,7 @@ export component Check inherits HorizontalLayout {
             height: 18px;
             border-radius: 4px;
             border-width: 1px;
-            border-color: root.on ? Look.main : #98a2b0;
+            border-color: root.on ? Look.main : Look.box;
             background: root.on ? Look.main : Look.card;
             if root.on: Tick { }
         }
@@ -275,7 +289,7 @@ export component Row inherits Rectangle {
     callback clicked();
     height: 42px;
     border-radius: 5px;
-    background: root.item.selected ? Look.pale : touch.has-hover ? #eef1f5 : transparent;
+    background: root.item.selected ? Look.pale : touch.has-hover ? Look.hover : transparent;
     accessible-role: list-item;
     accessible-label: root.item.name;
     touch := TouchArea { clicked => { root.clicked(); } }
@@ -295,7 +309,7 @@ export component PartLine inherits Rectangle {
     property <bool> editing: App.renaming == root.item.id;
     height: 42px;
     border-radius: 5px;
-    background: root.item.selected ? Look.pale : touch.has-hover ? #eef1f5 : transparent;
+    background: root.item.selected ? Look.pale : touch.has-hover ? Look.hover : transparent;
     accessible-role: list-item;
     accessible-label: root.item.name;
     touch := TouchArea {
@@ -316,7 +330,7 @@ export component PartLine inherits Rectangle {
             height: 18px;
             border-radius: 4px;
             border-width: 1px;
-            border-color: root.item.label ? Look.main : #98a2b0;
+            border-color: root.item.label ? Look.main : Look.box;
             background: root.item.label ? Look.main : Look.card;
             if root.item.label: Tick { }
         }
@@ -379,7 +393,7 @@ export component PatternItem inherits Rectangle {
     callback placed();
     height: 56px;
     border-radius: 5px;
-    background: root.row-data.selected ? Look.pale : touch.has-hover ? #eef1f5 : transparent;
+    background: root.row-data.selected ? Look.pale : touch.has-hover ? Look.hover : transparent;
     accessible-role: list-item;
     accessible-label: root.row-data.name;
     touch := TouchArea {
@@ -395,7 +409,7 @@ export component PatternItem inherits Rectangle {
         border-width: 1px;
         border-color: Look.line;
         border-radius: 4px;
-        background: #ffffff;
+        background: Look.card;
         if !root.row-data.broken: Path {
             width: 100%;
             height: 100%;
